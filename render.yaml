@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: after-hours-server
+    runtime: node
+    plan: starter
+    numInstances: 1
+    buildCommand: npm install && npm run build:backend
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

@@ -1,10 +1,9 @@
 import express, { type Request, type Response } from 'express';
-import http from 'node:http';
+import http, { type IncomingMessage } from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import 'dotenv/config';
 import { AfterHoursGameManager, type AuthSession } from './server/gameManager.ts';
 import { SupabasePersistenceStore } from './server/persistence/supabaseStore.ts';
@@ -13,16 +12,37 @@ import type { PersistenceRepository, VerifiedAuthUser } from './server/persisten
 import type { AvatarId, ChatChannel, Faction, PresetKey, RoleId } from './shared/types.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
 const SESSION_COOKIE = 'ah_session';
 const ROOM_COOKIE = 'ah_room';
+const BOOT_TIME = Date.now();
 
 const supabaseUrl = process.env.SUPABASE_URL?.trim();
-const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+// Support both Vercel Marketplace Supabase key (SUPABASE_SECRET_KEY) and legacy alias (SUPABASE_SERVICE_ROLE_KEY)
+const supabaseServerKey =
+  process.env.SUPABASE_SECRET_KEY?.trim() ||
+  process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+
+const allowInMemoryInProd = process.env.ALLOW_IN_MEMORY_PERSISTENCE === 'true';
+
+if (IS_PROD && (!supabaseUrl || !supabaseServerKey) && !allowInMemoryInProd) {
+  console.error(
+    '[Startup] Refusing to start in production without SUPABASE_URL and SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY). ' +
+      'Set these server environment variables to enable SupabasePersistenceStore.'
+  );
+  process.exit(1);
+}
 
 const persistence: PersistenceRepository =
-  supabaseUrl && supabaseServiceRoleKey
-    ? new SupabasePersistenceStore(supabaseUrl, supabaseServiceRoleKey)
+  supabaseUrl && supabaseServerKey
+    ? new SupabasePersistenceStore(supabaseUrl, supabaseServerKey)
     : new InMemoryPersistenceStore();
+
+const persistenceProvider =
+  persistence.mode === 'supabase' ? 'SupabasePersistenceStore' : 'InMemoryPersistenceStore';
+
+let recoveryStatus: 'ok' | 'degraded' | 'memory' =
+  persistence.mode === 'supabase' ? 'ok' : 'memory';
 
 const manager = new AfterHoursGameManager(persistence);
 
@@ -38,20 +58,23 @@ const extraAllowedOrigins = new Set(
 );
 
 // Strict origin validation (same-origin OR explicit ALLOWED_ORIGINS allowlist; never wildcard *)
-function isOriginAllowed(req: Request): boolean {
-  const origin = req.headers.origin;
+function isHeaderOriginAllowed(headers: IncomingMessage['headers']): boolean {
+  const origin = headers.origin;
   if (!origin) return true;
   const normalized = origin.replace(/\/$/, '');
   if (extraAllowedOrigins.has(normalized)) return true;
   try {
     const originHost = new URL(origin).host;
     const expectedHost =
-      (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0].trim() ||
-      req.headers.host;
+      (headers['x-forwarded-host'] as string | undefined)?.split(',')[0].trim() || headers.host;
     return originHost === expectedHost;
   } catch {
     return false;
   }
+}
+
+function isOriginAllowed(req: Request): boolean {
+  return isHeaderOriginAllowed(req.headers);
 }
 
 // Reflect explicitly allowlisted origins only (supports split Vercel frontend + persistent Node host)
@@ -231,10 +254,17 @@ manager.onRoomUpdate((room) => {
 
 // --- Health & Status Endpoint ---
 app.get('/api/health', (_req, res) => {
-  res.json({
-    ok: true,
+  const hasPersistError = Boolean(manager.getLastPersistError());
+  const healthy = recoveryStatus !== 'degraded';
+  res.status(healthy ? 200 : 503).json({
+    ok: healthy,
     persistence: manager.getPersistenceMode(),
+    persistenceProvider,
+    supabaseConfigured: Boolean(supabaseUrl && supabaseServerKey),
+    recoveryStatus,
+    hasPersistError,
     activeRooms: manager.getActiveRoomCount(),
+    uptimeSec: Math.floor((Date.now() - BOOT_TIME) / 1000),
   });
 });
 
@@ -246,7 +276,7 @@ app.get('/api/archive', async (req, res) => {
     const data = await persistence.loadUserArchive(user.id);
     return res.json(data);
   } catch (err) {
-    console.error('[Archive] Load failed:', err);
+    console.error('[Archive] Load failed:', err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: 'Unable to load match archive.' });
   }
 });
@@ -274,7 +304,7 @@ app.post('/api/archive/save', async (req, res) => {
     });
     return res.status(result.archived ? 201 : 200).json(result);
   } catch (err) {
-    console.error('[Archive] Save failed:', err);
+    console.error('[Archive] Save failed:', err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: 'Unable to save match archive.' });
   }
 });
@@ -286,7 +316,7 @@ app.delete('/api/archive/:id', async (req, res) => {
     const ok = await persistence.deleteArchivedMatch(user.id, req.params.id);
     return res.json({ ok });
   } catch (err) {
-    console.error('[Archive] Delete failed:', err);
+    console.error('[Archive] Delete failed:', err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: 'Unable to delete archived match.' });
   }
 });
@@ -521,7 +551,16 @@ app.post('/api/chat/send', (req, res) => {
 
 // --- HTTP + WebSocket Server ---
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  verifyClient: ({ req }, done) => {
+    if (!isHeaderOriginAllowed(req.headers)) {
+      return done(false, 403, 'Cross-origin WebSocket rejected.');
+    }
+    return done(true);
+  },
+});
 
 wss.on('connection', (ws, req) => {
   const cookies = parseCookies(req.headers.cookie);
@@ -594,22 +633,27 @@ async function boot() {
   try {
     const recovery = await manager.recoverFromPersistence();
     if (persistence.mode === 'supabase') {
+      recoveryStatus = 'ok';
       console.log(
-        `AFTER HOURS persistence: Supabase PostgreSQL (recovered ${recovery.recoveredRooms} active room(s), ${recovery.pausedRooms} paused, ${recovery.advancedRooms} advanced)`
+        `AFTER HOURS persistence: ${persistenceProvider} (recovered ${recovery.recoveredRooms} active room(s), ${recovery.pausedRooms} paused, ${recovery.advancedRooms} advanced)`
       );
     } else {
+      recoveryStatus = 'memory';
       console.log(
-        'AFTER HOURS persistence: in-memory fallback (set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY for PostgreSQL durability)'
+        `AFTER HOURS persistence: ${persistenceProvider} (dev fallback — set SUPABASE_URL and SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY for PostgreSQL durability)`
       );
     }
   } catch (err) {
+    if (persistence.mode === 'supabase') {
+      recoveryStatus = 'degraded';
+    }
     console.error('[Recovery] Error recovering active rooms on startup:', err);
   }
 
   manager.startScheduler();
 
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',
@@ -617,18 +661,26 @@ async function boot() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      if (req.path.startsWith('/api/')) {
-        return res.status(404).json({ error: 'Not found.' });
-      }
-      const indexFile = path.join(distPath, 'index.html');
-      if (fs.existsSync(indexFile)) {
+    const indexFile = path.join(distPath, 'index.html');
+    if (fs.existsSync(indexFile)) {
+      app.use(express.static(distPath));
+      app.get('*', (req, res) => {
+        if (req.path.startsWith('/api/')) {
+          return res.status(404).json({ error: 'Not found.' });
+        }
         res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build not found. Run npm run build.');
-      }
-    });
+      });
+    } else {
+      // Standalone API + WebSocket deployment (e.g., Railway / Render) where frontend is hosted on Vercel
+      app.get('/', (_req, res) => {
+        res.json({
+          service: 'after-hours-server',
+          ok: recoveryStatus !== 'degraded',
+          persistence: manager.getPersistenceMode(),
+          persistenceProvider,
+        });
+      });
+    }
   }
 
   server.listen(PORT, '0.0.0.0', () => {

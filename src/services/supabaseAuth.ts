@@ -1,12 +1,26 @@
 import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
 
-const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
-const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || '';
+declare const __AFTER_HOURS_SUPABASE_URL__: string | undefined;
+declare const __AFTER_HOURS_SUPABASE_CLIENT_KEY__: string | undefined;
 
-export const isSupabaseAuthConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+const mappedUrl =
+  typeof __AFTER_HOURS_SUPABASE_URL__ === 'string' ? __AFTER_HOURS_SUPABASE_URL__ : '';
+const mappedClientKey =
+  typeof __AFTER_HOURS_SUPABASE_CLIENT_KEY__ === 'string'
+    ? __AFTER_HOURS_SUPABASE_CLIENT_KEY__
+    : '';
+
+const supabaseUrl =
+  (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || mappedUrl.trim();
+const supabaseClientKey =
+  (import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string | undefined)?.trim() ||
+  (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() ||
+  mappedClientKey.trim();
+
+export const isSupabaseAuthConfigured = Boolean(supabaseUrl && supabaseClientKey);
 
 export const supabase: SupabaseClient | null = isSupabaseAuthConfigured
-  ? createClient(supabaseUrl, supabaseAnonKey, {
+  ? createClient(supabaseUrl, supabaseClientKey, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -23,7 +37,9 @@ export async function getSupabaseAccessToken(): Promise<string | null> {
 
 export async function signInWithSupabaseGoogle(): Promise<void> {
   if (!supabase) {
-    throw new Error('Supabase Auth is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');
+    throw new Error(
+      'Supabase Auth is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY (or VITE_SUPABASE_ANON_KEY).'
+    );
   }
   const { error } = await supabase.auth.signInWithOAuth({
     provider: 'google',

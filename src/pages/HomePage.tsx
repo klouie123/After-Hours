@@ -342,7 +342,7 @@ export function HomePage({
 
                 {!authConfigured ? (
                   <div className="p-3.5 rounded-xl bg-[#121216] border border-[#C9A45C]/30 text-xs text-[#DFD0AE] leading-relaxed">
-                    Cloud archive sign-in is not configured in this environment yet. Set <code className="text-[#F0EDE6]">VITE_SUPABASE_URL</code> and <code className="text-[#F0EDE6]">VITE_SUPABASE_ANON_KEY</code> to enable personal archives.
+                    Cloud archive sign-in is not configured in this environment yet. Set <code className="text-[#F0EDE6]">VITE_SUPABASE_URL</code> and <code className="text-[#F0EDE6]">VITE_SUPABASE_PUBLISHABLE_KEY</code> (or <code className="text-[#F0EDE6]">VITE_SUPABASE_ANON_KEY</code>) to enable personal archives.
                   </div>
                 ) : (
                   <div className="space-y-4">

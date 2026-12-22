@@ -696,6 +696,282 @@ test('Auth guards reject unsigned tokens and browser src/ never references SUPAB
   }
 });
 
+test('Deployment audit: non-partial SQL unique indexes, player_actions role_id recovery, WS origin guard, and Marketplace key isolation', () => {
+  const mig002 = fs.readFileSync('supabase/migrations/002_persistence_and_archive.sql', 'utf8');
+  assert.equal(mig002.includes('add column if not exists role_id text'), true);
+  assert.equal(mig002.includes('add column if not exists instinct_card_id text'), true);
+  assert.equal(
+    /where event_uid is not null/i.test(mig002),
+    false,
+    'event_uid unique index must be non-partial for PostgREST ON CONFLICT upserts'
+  );
+  assert.equal(
+    /where message_uid is not null/i.test(mig002),
+    false,
+    'message_uid unique index must be non-partial for PostgREST ON CONFLICT upserts'
+  );
+
+  const supaStoreSrc = fs.readFileSync('server/persistence/supabaseStore.ts', 'utf8');
+  assert.equal(supaStoreSrc.includes('role_id: a.roleId ?? null'), true);
+  assert.equal(supaStoreSrc.includes('instinct_card_id: a.instinctCardId ?? null'), true);
+  assert.equal(supaStoreSrc.includes('roleId: a.role_id'), true);
+  assert.equal(supaStoreSrc.includes('instinctCardId: a.instinct_card_id'), true);
+
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverSrc.includes('SUPABASE_SECRET_KEY'), true);
+  assert.equal(serverSrc.includes('verifyClient'), true);
+  assert.equal(serverSrc.includes('persistenceProvider'), true);
+  assert.equal(serverSrc.includes("Refusing to start in production without SUPABASE_URL"), true);
+
+  // Vite config must never reference privileged backend secrets
+  const viteSrc = fs.readFileSync('vite.config.ts', 'utf8');
+  const viteCodeLines = viteSrc
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('//'))
+    .join('\n');
+  assert.equal(viteCodeLines.includes('SUPABASE_SECRET_KEY'), false);
+  assert.equal(viteCodeLines.includes('SUPABASE_SERVICE_ROLE_KEY'), false);
+
+  // Browser src/ must never reference SUPABASE_SECRET_KEY either
+  const walk = (dir: string): string[] => {
+    const results: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) results.push(...walk(full));
+      else if (/\.(ts|tsx|js|jsx)$/.test(entry.name)) results.push(full);
+    }
+    return results;
+  };
+  for (const file of walk('src')) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert.equal(content.includes('SUPABASE_SECRET_KEY'), false, `Secret key in ${file}`);
+  }
+});
+
+test('Multi-room persistence & crash recovery isolates 3 concurrent rooms with zero cross-room leakage', async () => {
+  const store = new InMemoryPersistenceStore();
+  const baseTime = 5_000_000;
+  const gm1 = new AfterHoursGameManager(store);
+
+  const createFullRoom = (label: string) => {
+    const created = gm1.createRoom({ hostName: `${label}1`, hostAvatar: 'lantern', preset: 6, now: baseTime });
+    const tokens = [created.sessionToken];
+    for (let i = 2; i <= 6; i++) {
+      const joined = gm1.joinRoom({ roomCode: created.room.code, name: `${label}${i}`, avatar: 'mask', now: baseTime });
+      assert.equal(joined.ok, true);
+      if (joined.ok) tokens.push(joined.sessionToken);
+    }
+    return { room: created.room, hostToken: created.sessionToken, tokens };
+  };
+
+  const r1 = createFullRoom('Alpha');
+  const r2 = createFullRoom('Beta');
+  const r3 = createFullRoom('Gamma');
+
+  gm1.startMatch(gm1.authenticateToken(r1.room.code, r1.hostToken)!, baseTime);
+  gm1.startMatch(gm1.authenticateToken(r2.room.code, r2.hostToken)!, baseTime);
+  gm1.startMatch(gm1.authenticateToken(r3.room.code, r3.hostToken)!, baseTime);
+
+  // Pause Room 2 right away while Room 1 & 3 keep running
+  const r2PauseRes = gm1.pauseGame(gm1.authenticateToken(r2.room.code, r2.tokens[1])!, { now: baseTime + 2000 });
+  assert.equal(r2PauseRes.ok, true);
+
+  // Advance Room 1 & 3 to NIGHT_INTRO -> NIGHT_ACTIONS (Room 2 stays strictly paused in ROLE_ASSIGNMENT)
+  gm1.tick(r1.room.phaseDeadlineAt! + 10);
+  gm1.tick(r1.room.phaseDeadlineAt! + 10);
+  assert.equal(r1.room.phase, 'NIGHT_ACTIONS');
+  assert.equal(r2.room.phase, 'ROLE_ASSIGNMENT');
+  assert.equal(r2.room.pause.isPaused, true);
+  assert.equal(r3.room.phase, 'NIGHT_ACTIONS');
+
+  // Record distinct imposter messages in Room 1 and Room 3
+  const r1Imp = Array.from(r1.room.roles.entries()).find(([, r]) => ROLE_REGISTRY[r.roleId].faction === 'imposter')![0];
+  const r3Imp = Array.from(r3.room.roles.entries()).find(([, r]) => ROLE_REGISTRY[r.roleId].faction === 'imposter')![0];
+  assert.equal(gm1.sendChatMessage({ room: r1.room, player: r1.room.players.get(r1Imp)!, isDisplayMode: false }, { channel: 'imposter', body: 'ALPHA_SECRET', now: baseTime + 3000 }).ok, true);
+  assert.equal(gm1.sendChatMessage({ room: r3.room, player: r3.room.players.get(r3Imp)!, isDisplayMode: false }, { channel: 'imposter', body: 'GAMMA_SECRET', now: baseTime + 3000 }).ok, true);
+
+  await gm1.flushPendingWrites();
+
+  // Cold restart with brand new manager
+  const gm2 = new AfterHoursGameManager(store);
+  const rec = await gm2.recoverFromPersistence(r1.room.phaseStartedAt + 1000);
+  assert.equal(rec.recoveredRooms, 3);
+  assert.equal(rec.pausedRooms, 1);
+
+  const recR1 = gm2.getRoomByCode(r1.room.code)!;
+  const recR2 = gm2.getRoomByCode(r2.room.code)!;
+  const recR3 = gm2.getRoomByCode(r3.room.code)!;
+
+  assert.equal(recR1.phase, 'NIGHT_ACTIONS');
+  assert.equal(recR2.phase, 'ROLE_ASSIGNMENT');
+  assert.equal(recR2.pause.isPaused, true);
+  assert.equal(recR3.phase, 'NIGHT_ACTIONS');
+
+  // Verify strict room chat isolation post-recovery
+  const r1ImpState = gm2.buildClientState(recR1, recR1.players.get(r1Imp)!, false);
+  const r3ImpState = gm2.buildClientState(recR3, recR3.players.get(r3Imp)!, false);
+  assert.deepEqual(r1ImpState.chat.imposter.map((m) => m.body), ['ALPHA_SECRET']);
+  assert.deepEqual(r3ImpState.chat.imposter.map((m) => m.body), ['GAMMA_SECRET']);
+
+  // Token from Room 1 cannot authenticate into Room 3
+  assert.equal(gm2.authenticateToken(r3.room.code, r1.hostToken), null);
+});
+
+test('Simultaneous pause/resume and player action races enforce optimistic locking and prevent duplicates', async () => {
+  const store = new InMemoryPersistenceStore();
+  const baseTime = 6_000_000;
+  const gm = new AfterHoursGameManager(store);
+  const { room, sessionToken: hostToken } = gm.createRoom({ hostName: 'Host', hostAvatar: 'lantern', preset: 6, now: baseTime });
+  const tokens: string[] = [hostToken];
+  for (let i = 2; i <= 6; i++) {
+    const j = gm.joinRoom({ roomCode: room.code, name: `P${i}`, avatar: 'mask', now: baseTime });
+    if (j.ok) tokens.push(j.sessionToken);
+  }
+  gm.startMatch(gm.authenticateToken(room.code, hostToken)!, baseTime);
+
+  const s1 = gm.authenticateToken(room.code, tokens[1])!;
+  const s2 = gm.authenticateToken(room.code, tokens[2])!;
+  const hostSession = gm.authenticateToken(room.code, hostToken)!;
+
+  // Simultaneous pause attempts at version 0: exactly one wins, second gets 409
+  const initialVersion = room.pause.pauseVersion;
+  const pauseResults = [
+    gm.pauseGame(s1, { expectedPauseVersion: initialVersion, now: baseTime + 1000 }),
+    gm.pauseGame(s2, { expectedPauseVersion: initialVersion, now: baseTime + 1000 }),
+  ];
+  assert.equal(pauseResults.filter((r) => r.ok).length, 1);
+  const failedPause = pauseResults.find((r) => !r.ok);
+  assert.ok(failedPause && !failedPause.ok && failedPause.status === 409);
+
+  // Simultaneous resume attempts by initiator and host at same pauseVersion: exactly one wins, second gets 409
+  const activePauseVersion = room.pause.pauseVersion;
+  const resumeResults = [
+    gm.resumeGame(s1, { expectedPauseVersion: activePauseVersion, now: baseTime + 5000 }),
+    gm.resumeGame(hostSession, { expectedPauseVersion: activePauseVersion, now: baseTime + 5000 }),
+  ];
+  assert.equal(resumeResults.filter((r) => r.ok).length, 1);
+  const failedResume = resumeResults.find((r) => !r.ok);
+  assert.ok(failedResume && !failedResume.ok && failedResume.status === 409);
+
+  // Advance into NIGHT_ACTIONS & test simultaneous night action submissions
+  gm.tick(room.phaseDeadlineAt! + 10);
+  gm.tick(room.phaseDeadlineAt! + 10);
+  assert.equal(room.phase, 'NIGHT_ACTIONS');
+
+  const active = room.nightQueue[room.nightQueueIndex];
+  const actor = room.players.get(active.actorId)!;
+  const bystander = Array.from(room.players.values()).find((p) => p.id !== actor.id)!;
+  const target = Array.from(room.players.values()).find((p) => p.id !== actor.id && p.isAlive)!;
+
+  const unauthAction = gm.submitNightAction(
+    { room, player: bystander, isDisplayMode: false },
+    { promptId: active.promptId, targetId: target.id },
+    room.phaseStartedAt + 500
+  );
+  assert.equal(unauthAction.ok, false);
+  if (!unauthAction.ok) assert.equal(unauthAction.status, 403);
+
+  const firstSubmit = gm.submitNightAction(
+    { room, player: actor, isDisplayMode: false },
+    { promptId: active.promptId, targetId: target.id },
+    room.phaseStartedAt + 500
+  );
+  const dupSubmit = gm.submitNightAction(
+    { room, player: actor, isDisplayMode: false },
+    { promptId: active.promptId, targetId: target.id },
+    room.phaseStartedAt + 500
+  );
+  assert.equal(firstSubmit.ok, true);
+  assert.equal(dupSubmit.ok, false);
+  if (!dupSubmit.ok) assert.equal(dupSubmit.status, 409);
+  assert.equal(room.nightActions.length, 1);
+});
+
+test('Crash recovery never duplicates night resolution, vote executions, or leaks individual ballots; store checks all errors', async () => {
+  const store = new InMemoryPersistenceStore();
+  const baseTime = 7_000_000;
+  const gm1 = new AfterHoursGameManager(store);
+  const { room, sessionToken: hostToken } = gm1.createRoom({ hostName: 'Host', hostAvatar: 'lantern', preset: 6, now: baseTime });
+  const tokens = [hostToken];
+  for (let i = 2; i <= 6; i++) {
+    const j = gm1.joinRoom({ roomCode: room.code, name: `P${i}`, avatar: 'mask', now: baseTime });
+    if (j.ok) tokens.push(j.sessionToken);
+  }
+  const hostSession = gm1.authenticateToken(room.code, hostToken)!;
+  gm1.startMatch(hostSession, baseTime);
+
+  // Move to NIGHT_ACTIONS and step through queue cleanly to MORNING_ANNOUNCEMENT
+  gm1.tick(room.phaseDeadlineAt! + 10);
+  gm1.tick(room.phaseDeadlineAt! + 10);
+  assert.equal(room.phase, 'NIGHT_ACTIONS');
+
+  // Step through every remaining night turn via timeouts
+  let safety = 0;
+  while (room.phase === 'NIGHT_ACTIONS' && safety < 25) {
+    gm1.tick((room.nightStepDeadlineAt ?? Date.now()) + 10);
+    safety += 1;
+  }
+  assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+  const deadAfterNight = Array.from(room.players.values()).filter((p) => !p.isAlive).length;
+  const eventCountAfterNight = room.narratorHistory.length;
+  await gm1.flushPendingWrites();
+
+  // Recover twice — morning announcement must NOT re-run night resolution or add deaths
+  const gm2 = new AfterHoursGameManager(store);
+  await gm2.recoverFromPersistence(room.phaseStartedAt + 1000);
+  await gm2.recoverFromPersistence(room.phaseStartedAt + 1500);
+  const recRoom = gm2.getRoomByCode(room.code)!;
+  assert.equal(recRoom.phase, 'MORNING_ANNOUNCEMENT');
+  assert.equal(Array.from(recRoom.players.values()).filter((p) => !p.isAlive).length, deadAfterNight);
+  assert.equal(recRoom.narratorHistory.length, eventCountAfterNight);
+
+  // Move to DISCUSSION -> VOTING and confirm individual ballots never leak to other players or display
+  gm2.tick(recRoom.phaseDeadlineAt! + 10);
+  if ((recRoom.phase as string) === 'DISCUSSION') {
+    gm2.tick(recRoom.phaseDeadlineAt! + 10);
+  }
+  if ((recRoom.phase as string) === 'VOTING') {
+    const alive = Array.from(recRoom.players.values()).filter((p) => p.isAlive);
+    const voter = alive[0];
+    const target = alive[1];
+    const observer = alive[2];
+    assert.equal(gm2.submitVote({ room: recRoom, player: voter, isDisplayMode: false }, target.id, recRoom.phaseStartedAt + 500).ok, true);
+
+    const observerJson = JSON.stringify(gm2.buildClientState(recRoom, observer, false));
+    const displayJson = JSON.stringify(gm2.buildClientState(recRoom, null, true));
+    assert.equal(observerJson.includes(target.id) && observerJson.includes('"myVoteTargetId"'), true);
+    assert.equal(gm2.buildClientState(recRoom, observer, false).voteStatus?.myVoteTargetId, null);
+    assert.equal(gm2.buildClientState(recRoom, null, true).voteStatus?.myVoteTargetId, null);
+    assert.equal(displayJson.includes('"votes"'), false);
+
+    // Advance voting -> EXECUTION once
+    gm2.tick(recRoom.phaseDeadlineAt! + 10);
+    assert.equal(recRoom.phase, 'EXECUTION');
+    const summarySnapshot = JSON.stringify(recRoom.lastVoteSummary);
+    const deadAfterExec = Array.from(recRoom.players.values()).filter((p) => !p.isAlive).length;
+    await gm2.flushPendingWrites();
+
+    // Recover during EXECUTION — summary & death count must remain identical
+    const gm3 = new AfterHoursGameManager(store);
+    await gm3.recoverFromPersistence(recRoom.phaseStartedAt + 1000);
+    const recExec = gm3.getRoomByCode(room.code)!;
+    assert.equal(recExec.phase, 'EXECUTION');
+    assert.equal(JSON.stringify(recExec.lastVoteSummary), summarySnapshot);
+    assert.equal(Array.from(recExec.players.values()).filter((p) => !p.isAlive).length, deadAfterExec);
+  }
+
+  // Static check: SupabasePersistenceStore checks every recovery query error and uses atomic match_history upsert
+  const supaSrc = fs.readFileSync('server/persistence/supabaseStore.ts', 'utf8');
+  assert.equal(supaSrc.includes('ignoreDuplicates: true'), true);
+  assert.equal(supaSrc.includes('if (rolesRes.error)'), true);
+  assert.equal(supaSrc.includes('if (actionsRes.error)'), true);
+  assert.equal(supaSrc.includes('if (votesRes.error)'), true);
+  assert.equal(supaSrc.includes('if (playersRes.error)'), true);
+  assert.equal(supaSrc.includes('if (chatRes.error)'), true);
+  const mig002 = fs.readFileSync('supabase/migrations/002_persistence_and_archive.sql', 'utf8');
+  assert.equal(mig002.includes('idx_match_history_session_id'), true);
+});
+
 (async () => {
   for (const item of queue) {
     await item.fn();

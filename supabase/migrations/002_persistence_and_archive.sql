@@ -40,6 +40,10 @@ alter table public.player_roles
   add column if not exists last_used_night integer,
   add column if not exists promoted_to_assassin boolean not null default false;
 
+alter table public.player_actions
+  add column if not exists role_id text,
+  add column if not exists instinct_card_id text;
+
 alter table public.player_effects
   add column if not exists metadata jsonb not null default '{}'::jsonb;
 
@@ -47,29 +51,32 @@ alter table public.game_events
   add column if not exists event_uid text,
   add column if not exists scene text not null default 'manor_night';
 
+drop index if exists public.idx_game_events_session_uid;
 create unique index if not exists idx_game_events_session_uid
-  on public.game_events(session_id, event_uid)
-  where event_uid is not null;
+  on public.game_events(session_id, event_uid);
 
 alter table public.private_events
   add column if not exists event_uid text;
 
+drop index if exists public.idx_private_events_session_uid;
 create unique index if not exists idx_private_events_session_uid
-  on public.private_events(session_id, event_uid)
-  where event_uid is not null;
+  on public.private_events(session_id, event_uid);
 
 alter table public.chat_messages
   add column if not exists message_uid text,
   add column if not exists sender_avatar text not null default 'seal',
   add column if not exists is_system boolean not null default false;
 
+drop index if exists public.idx_chat_messages_room_uid;
 create unique index if not exists idx_chat_messages_room_uid
-  on public.chat_messages(room_id, message_uid)
-  where message_uid is not null;
+  on public.chat_messages(room_id, message_uid);
 
 alter table public.match_history
   add column if not exists session_id uuid references public.game_sessions(id) on delete set null,
   add column if not exists victory_summary jsonb;
+
+create unique index if not exists idx_match_history_session_id
+  on public.match_history(session_id);
 
 -- ============================================================================
 -- 2. Persistent player records, match archives & player statistics

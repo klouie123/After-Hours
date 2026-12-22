@@ -5,7 +5,6 @@ import path from "node:path";
 import fs from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
 import { z } from "zod";
-import { createServer as createViteServer } from "vite";
 import "dotenv/config";
 
 // server/gameManager.ts
@@ -3043,6 +3042,14 @@ var SupabasePersistenceStore = class {
       const { error: roleErr } = await this.client.from("player_roles").upsert(roleRows, { onConflict: "session_id,player_id" });
       if (roleErr) throw new Error(`Supabase player_roles upsert failed: ${roleErr.message}`);
     }
+    if (snapshot.phase === "LOBBY") {
+      await Promise.all([
+        this.client.from("player_roles").delete().eq("session_id", snapshot.sessionId),
+        this.client.from("player_actions").delete().eq("session_id", snapshot.sessionId),
+        this.client.from("player_effects").delete().eq("session_id", snapshot.sessionId),
+        this.client.from("votes").delete().eq("session_id", snapshot.sessionId)
+      ]);
+    }
     if (snapshot.nightActions.length > 0) {
       const actionRows = snapshot.nightActions.map((a) => ({
         id: stableUuid(a.id),
@@ -3050,6 +3057,8 @@ var SupabasePersistenceStore = class {
         night_number: a.nightNumber,
         actor_id: a.actorId,
         action_type: a.actionType,
+        role_id: a.roleId ?? null,
+        instinct_card_id: a.instinctCardId ?? null,
         target_id: a.targetId && isUuid(a.targetId) ? a.targetId : null,
         message: a.message ?? null,
         submitted_at: toIso(a.submittedAt)
@@ -3057,7 +3066,8 @@ var SupabasePersistenceStore = class {
       const { error: actErr } = await this.client.from("player_actions").upsert(actionRows, { onConflict: "session_id,night_number,actor_id,action_type" });
       if (actErr) throw new Error(`Supabase player_actions upsert failed: ${actErr.message}`);
     }
-    await this.client.from("player_effects").delete().eq("session_id", snapshot.sessionId).eq("night_number", snapshot.dayNumber).eq("effect_type", "silenced");
+    const { error: effDelErr } = await this.client.from("player_effects").delete().eq("session_id", snapshot.sessionId).eq("night_number", snapshot.dayNumber).eq("effect_type", "silenced");
+    if (effDelErr) throw new Error(`Supabase player_effects delete failed: ${effDelErr.message}`);
     if (snapshot.nightSilenceIds.length > 0) {
       const effectRows = snapshot.nightSilenceIds.map((playerId) => ({
         session_id: snapshot.sessionId,
@@ -3131,9 +3141,8 @@ var SupabasePersistenceStore = class {
       if (chatErr) throw new Error(`Supabase chat_messages upsert failed: ${chatErr.message}`);
     }
     if (snapshot.phase === "GAME_OVER" && snapshot.victory) {
-      const { data: existing } = await this.client.from("match_history").select("id").eq("session_id", snapshot.sessionId).limit(1);
-      if (!existing || existing.length === 0) {
-        await this.client.from("match_history").insert({
+      const { error: mhErr } = await this.client.from("match_history").upsert(
+        {
           session_id: snapshot.sessionId,
           room_code: snapshot.code,
           player_count: snapshot.players.length,
@@ -3142,8 +3151,10 @@ var SupabasePersistenceStore = class {
           reason: snapshot.victory.reason,
           victory_summary: snapshot.victory,
           ended_at: toIso(snapshot.victory.endedAt)
-        });
-      }
+        },
+        { onConflict: "session_id", ignoreDuplicates: true }
+      );
+      if (mhErr) throw new Error(`Supabase match_history upsert failed: ${mhErr.message}`);
     }
   }
   async loadActiveRoomSnapshots() {
@@ -3163,6 +3174,10 @@ var SupabasePersistenceStore = class {
         this.client.from("game_sessions").select("*").eq("room_id", r.id).maybeSingle(),
         this.client.from("chat_messages").select("*").eq("room_id", r.id).order("created_at", { ascending: true }).limit(400)
       ]);
+      if (playersRes.error) throw new Error(`Supabase recovery failed reading room_players for ${r.code}: ${playersRes.error.message}`);
+      if (dispRes.error) throw new Error(`Supabase recovery failed reading room_display_tokens for ${r.code}: ${dispRes.error.message}`);
+      if (sessionRes.error) throw new Error(`Supabase recovery failed reading game_sessions for ${r.code}: ${sessionRes.error.message}`);
+      if (chatRes.error) throw new Error(`Supabase recovery failed reading chat_messages for ${r.code}: ${chatRes.error.message}`);
       const sess = sessionRes.data;
       if (!sess) continue;
       const [rolesRes, actionsRes, effectsRes, votesRes, eventsRes, privRes] = await Promise.all([
@@ -3173,6 +3188,12 @@ var SupabasePersistenceStore = class {
         this.client.from("game_events").select("*").eq("session_id", sess.id).order("created_at", { ascending: true }).limit(40),
         this.client.from("private_events").select("*").eq("session_id", sess.id).order("created_at", { ascending: true }).limit(200)
       ]);
+      if (rolesRes.error) throw new Error(`Supabase recovery failed reading player_roles for ${r.code}: ${rolesRes.error.message}`);
+      if (actionsRes.error) throw new Error(`Supabase recovery failed reading player_actions for ${r.code}: ${actionsRes.error.message}`);
+      if (effectsRes.error) throw new Error(`Supabase recovery failed reading player_effects for ${r.code}: ${effectsRes.error.message}`);
+      if (votesRes.error) throw new Error(`Supabase recovery failed reading votes for ${r.code}: ${votesRes.error.message}`);
+      if (eventsRes.error) throw new Error(`Supabase recovery failed reading game_events for ${r.code}: ${eventsRes.error.message}`);
+      if (privRes.error) throw new Error(`Supabase recovery failed reading private_events for ${r.code}: ${privRes.error.message}`);
       const players = (playersRes.data ?? []).map((p) => ({
         id: String(p.id),
         name: String(p.display_name),
@@ -3289,6 +3310,8 @@ var SupabasePersistenceStore = class {
           nightNumber: Number(a.night_number),
           actorId: String(a.actor_id),
           actionType: String(a.action_type),
+          roleId: a.role_id ? String(a.role_id) : void 0,
+          instinctCardId: a.instinct_card_id ? String(a.instinct_card_id) : void 0,
           targetId: a.target_id ? String(a.target_id) : null,
           message: a.message ? String(a.message) : void 0,
           submittedAt: toMs(a.submitted_at) ?? Date.now()
@@ -3347,6 +3370,9 @@ var SupabasePersistenceStore = class {
       this.client.from("player_stats").select("*").eq("user_id", userId).maybeSingle(),
       this.client.from("match_archives").select("*").eq("owner_id", userId).order("played_at", { ascending: false }).limit(30)
     ]);
+    if (profileRes.error) throw new Error(`Supabase profiles read failed: ${profileRes.error.message}`);
+    if (statsRes.error) throw new Error(`Supabase player_stats read failed: ${statsRes.error.message}`);
+    if (matchesRes.error) throw new Error(`Supabase match_archives read failed: ${matchesRes.error.message}`);
     const rawCounts = statsRes.data?.role_counts ?? {};
     const stats = statsRes.data ? {
       matchesPlayed: Number(statsRes.data.matches_played ?? 0),
@@ -3477,11 +3503,22 @@ var InMemoryPersistenceStore = class {
 
 // server.ts
 var PORT = Number(process.env.PORT ?? 3e3);
+var IS_PROD = process.env.NODE_ENV === "production";
 var SESSION_COOKIE = "ah_session";
 var ROOM_COOKIE = "ah_room";
+var BOOT_TIME = Date.now();
 var supabaseUrl = process.env.SUPABASE_URL?.trim();
-var supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-var persistence = supabaseUrl && supabaseServiceRoleKey ? new SupabasePersistenceStore(supabaseUrl, supabaseServiceRoleKey) : new InMemoryPersistenceStore();
+var supabaseServerKey = process.env.SUPABASE_SECRET_KEY?.trim() || process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+var allowInMemoryInProd = process.env.ALLOW_IN_MEMORY_PERSISTENCE === "true";
+if (IS_PROD && (!supabaseUrl || !supabaseServerKey) && !allowInMemoryInProd) {
+  console.error(
+    "[Startup] Refusing to start in production without SUPABASE_URL and SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY). Set these server environment variables to enable SupabasePersistenceStore."
+  );
+  process.exit(1);
+}
+var persistence = supabaseUrl && supabaseServerKey ? new SupabasePersistenceStore(supabaseUrl, supabaseServerKey) : new InMemoryPersistenceStore();
+var persistenceProvider = persistence.mode === "supabase" ? "SupabasePersistenceStore" : "InMemoryPersistenceStore";
+var recoveryStatus = persistence.mode === "supabase" ? "ok" : "memory";
 var manager = new AfterHoursGameManager(persistence);
 var app = express();
 app.set("trust proxy", 1);
@@ -3489,18 +3526,21 @@ app.use(express.json({ limit: "64kb" }));
 var extraAllowedOrigins = new Set(
   (process.env.ALLOWED_ORIGINS ?? "").split(",").map((o) => o.trim().replace(/\/$/, "")).filter(Boolean)
 );
-function isOriginAllowed(req) {
-  const origin = req.headers.origin;
+function isHeaderOriginAllowed(headers) {
+  const origin = headers.origin;
   if (!origin) return true;
   const normalized = origin.replace(/\/$/, "");
   if (extraAllowedOrigins.has(normalized)) return true;
   try {
     const originHost = new URL(origin).host;
-    const expectedHost = req.headers["x-forwarded-host"]?.split(",")[0].trim() || req.headers.host;
+    const expectedHost = headers["x-forwarded-host"]?.split(",")[0].trim() || headers.host;
     return originHost === expectedHost;
   } catch {
     return false;
   }
+}
+function isOriginAllowed(req) {
+  return isHeaderOriginAllowed(req.headers);
 }
 app.use((req, res, next) => {
   const origin = req.headers.origin;
@@ -3671,10 +3711,17 @@ manager.onRoomUpdate((room) => {
   }
 });
 app.get("/api/health", (_req, res) => {
-  res.json({
-    ok: true,
+  const hasPersistError = Boolean(manager.getLastPersistError());
+  const healthy = recoveryStatus !== "degraded";
+  res.status(healthy ? 200 : 503).json({
+    ok: healthy,
     persistence: manager.getPersistenceMode(),
-    activeRooms: manager.getActiveRoomCount()
+    persistenceProvider,
+    supabaseConfigured: Boolean(supabaseUrl && supabaseServerKey),
+    recoveryStatus,
+    hasPersistError,
+    activeRooms: manager.getActiveRoomCount(),
+    uptimeSec: Math.floor((Date.now() - BOOT_TIME) / 1e3)
   });
 });
 app.get("/api/archive", async (req, res) => {
@@ -3684,7 +3731,7 @@ app.get("/api/archive", async (req, res) => {
     const data = await persistence.loadUserArchive(user.id);
     return res.json(data);
   } catch (err) {
-    console.error("[Archive] Load failed:", err);
+    console.error("[Archive] Load failed:", err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: "Unable to load match archive." });
   }
 });
@@ -3711,7 +3758,7 @@ app.post("/api/archive/save", async (req, res) => {
     });
     return res.status(result.archived ? 201 : 200).json(result);
   } catch (err) {
-    console.error("[Archive] Save failed:", err);
+    console.error("[Archive] Save failed:", err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: "Unable to save match archive." });
   }
 });
@@ -3722,7 +3769,7 @@ app.delete("/api/archive/:id", async (req, res) => {
     const ok = await persistence.deleteArchivedMatch(user.id, req.params.id);
     return res.json({ ok });
   } catch (err) {
-    console.error("[Archive] Delete failed:", err);
+    console.error("[Archive] Delete failed:", err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: "Unable to delete archived match." });
   }
 });
@@ -3927,7 +3974,16 @@ app.post("/api/chat/send", (req, res) => {
   return res.status(201).json({ message: result.message });
 });
 var server = http.createServer(app);
-var wss = new WebSocketServer({ server, path: "/ws" });
+var wss = new WebSocketServer({
+  server,
+  path: "/ws",
+  verifyClient: ({ req }, done) => {
+    if (!isHeaderOriginAllowed(req.headers)) {
+      return done(false, 403, "Cross-origin WebSocket rejected.");
+    }
+    return done(true);
+  }
+});
 wss.on("connection", (ws, req) => {
   const cookies = parseCookies(req.headers.cookie);
   let activeClient = null;
@@ -3989,20 +4045,25 @@ async function boot() {
   try {
     const recovery = await manager.recoverFromPersistence();
     if (persistence.mode === "supabase") {
+      recoveryStatus = "ok";
       console.log(
-        `AFTER HOURS persistence: Supabase PostgreSQL (recovered ${recovery.recoveredRooms} active room(s), ${recovery.pausedRooms} paused, ${recovery.advancedRooms} advanced)`
+        `AFTER HOURS persistence: ${persistenceProvider} (recovered ${recovery.recoveredRooms} active room(s), ${recovery.pausedRooms} paused, ${recovery.advancedRooms} advanced)`
       );
     } else {
+      recoveryStatus = "memory";
       console.log(
-        "AFTER HOURS persistence: in-memory fallback (set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY for PostgreSQL durability)"
+        `AFTER HOURS persistence: ${persistenceProvider} (dev fallback \u2014 set SUPABASE_URL and SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY for PostgreSQL durability)`
       );
     }
   } catch (err) {
+    if (persistence.mode === "supabase") {
+      recoveryStatus = "degraded";
+    }
     console.error("[Recovery] Error recovering active rooms on startup:", err);
   }
   manager.startScheduler();
-  const isProd = process.env.NODE_ENV === "production";
-  if (!isProd) {
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: "spa"
@@ -4010,18 +4071,25 @@ async function boot() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), "dist");
-    app.use(express.static(distPath));
-    app.get("*", (req, res) => {
-      if (req.path.startsWith("/api/")) {
-        return res.status(404).json({ error: "Not found." });
-      }
-      const indexFile = path.join(distPath, "index.html");
-      if (fs.existsSync(indexFile)) {
+    const indexFile = path.join(distPath, "index.html");
+    if (fs.existsSync(indexFile)) {
+      app.use(express.static(distPath));
+      app.get("*", (req, res) => {
+        if (req.path.startsWith("/api/")) {
+          return res.status(404).json({ error: "Not found." });
+        }
         res.sendFile(indexFile);
-      } else {
-        res.status(404).send("Build not found. Run npm run build.");
-      }
-    });
+      });
+    } else {
+      app.get("/", (_req, res) => {
+        res.json({
+          service: "after-hours-server",
+          ok: recoveryStatus !== "degraded",
+          persistence: manager.getPersistenceMode(),
+          persistenceProvider
+        });
+      });
+    }
   }
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`AFTER HOURS server listening on port ${PORT}`);

@@ -6,6 +6,7 @@ import type {
   ChatMessageDTO,
   Faction,
   GamePhase,
+  InstinctCardId,
   PrivateEvent,
   PublicNarratorEvent,
   RoleId,
@@ -50,7 +51,8 @@ function stableUuid(seed: string): string {
 
 /**
  * Production Supabase PostgreSQL persistence store.
- * Uses SUPABASE_SERVICE_ROLE_KEY strictly on the Node.js server — never exposed to browsers.
+ * Uses SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY strictly on the Node.js server
+ * — never exposed to browsers.
  */
 export class SupabasePersistenceStore implements PersistenceRepository {
   public readonly mode = 'supabase' as const;
@@ -180,7 +182,18 @@ export class SupabasePersistenceStore implements PersistenceRepository {
       if (roleErr) throw new Error(`Supabase player_roles upsert failed: ${roleErr.message}`);
     }
 
-    // 6. Upsert submitted night actions
+    // When a room returns to LOBBY, clear prior match roles/actions/effects/votes
+    // so a subsequent match in the same room never resurrects stale rows on recovery.
+    if (snapshot.phase === 'LOBBY') {
+      await Promise.all([
+        this.client.from('player_roles').delete().eq('session_id', snapshot.sessionId),
+        this.client.from('player_actions').delete().eq('session_id', snapshot.sessionId),
+        this.client.from('player_effects').delete().eq('session_id', snapshot.sessionId),
+        this.client.from('votes').delete().eq('session_id', snapshot.sessionId),
+      ]);
+    }
+
+    // 6. Upsert submitted night actions (preserving role_id & instinct_card_id for resolution after restart)
     if (snapshot.nightActions.length > 0) {
       const actionRows = snapshot.nightActions.map((a) => ({
         id: stableUuid(a.id),
@@ -188,6 +201,8 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         night_number: a.nightNumber,
         actor_id: a.actorId,
         action_type: a.actionType,
+        role_id: a.roleId ?? null,
+        instinct_card_id: a.instinctCardId ?? null,
         target_id: a.targetId && isUuid(a.targetId) ? a.targetId : null,
         message: a.message ?? null,
         submitted_at: toIso(a.submittedAt),
@@ -199,12 +214,13 @@ export class SupabasePersistenceStore implements PersistenceRepository {
     }
 
     // 7. Sync current night silence effects cleanly
-    await this.client
+    const { error: effDelErr } = await this.client
       .from('player_effects')
       .delete()
       .eq('session_id', snapshot.sessionId)
       .eq('night_number', snapshot.dayNumber)
       .eq('effect_type', 'silenced');
+    if (effDelErr) throw new Error(`Supabase player_effects delete failed: ${effDelErr.message}`);
 
     if (snapshot.nightSilenceIds.length > 0) {
       const effectRows = snapshot.nightSilenceIds.map((playerId) => ({
@@ -295,15 +311,10 @@ export class SupabasePersistenceStore implements PersistenceRepository {
       if (chatErr) throw new Error(`Supabase chat_messages upsert failed: ${chatErr.message}`);
     }
 
-    // 12. Record completed match summary in match_history once
+    // 12. Record completed match summary in match_history atomically (duplicate-proof by session_id)
     if (snapshot.phase === 'GAME_OVER' && snapshot.victory) {
-      const { data: existing } = await this.client
-        .from('match_history')
-        .select('id')
-        .eq('session_id', snapshot.sessionId)
-        .limit(1);
-      if (!existing || existing.length === 0) {
-        await this.client.from('match_history').insert({
+      const { error: mhErr } = await this.client.from('match_history').upsert(
+        {
           session_id: snapshot.sessionId,
           room_code: snapshot.code,
           player_count: snapshot.players.length,
@@ -312,8 +323,10 @@ export class SupabasePersistenceStore implements PersistenceRepository {
           reason: snapshot.victory.reason,
           victory_summary: snapshot.victory,
           ended_at: toIso(snapshot.victory.endedAt),
-        });
-      }
+        },
+        { onConflict: 'session_id', ignoreDuplicates: true }
+      );
+      if (mhErr) throw new Error(`Supabase match_history upsert failed: ${mhErr.message}`);
     }
   }
 
@@ -343,6 +356,11 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         this.client.from('chat_messages').select('*').eq('room_id', r.id).order('created_at', { ascending: true }).limit(400),
       ]);
 
+      if (playersRes.error) throw new Error(`Supabase recovery failed reading room_players for ${r.code}: ${playersRes.error.message}`);
+      if (dispRes.error) throw new Error(`Supabase recovery failed reading room_display_tokens for ${r.code}: ${dispRes.error.message}`);
+      if (sessionRes.error) throw new Error(`Supabase recovery failed reading game_sessions for ${r.code}: ${sessionRes.error.message}`);
+      if (chatRes.error) throw new Error(`Supabase recovery failed reading chat_messages for ${r.code}: ${chatRes.error.message}`);
+
       const sess = sessionRes.data;
       if (!sess) continue;
 
@@ -354,6 +372,13 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         this.client.from('game_events').select('*').eq('session_id', sess.id).order('created_at', { ascending: true }).limit(40),
         this.client.from('private_events').select('*').eq('session_id', sess.id).order('created_at', { ascending: true }).limit(200),
       ]);
+
+      if (rolesRes.error) throw new Error(`Supabase recovery failed reading player_roles for ${r.code}: ${rolesRes.error.message}`);
+      if (actionsRes.error) throw new Error(`Supabase recovery failed reading player_actions for ${r.code}: ${actionsRes.error.message}`);
+      if (effectsRes.error) throw new Error(`Supabase recovery failed reading player_effects for ${r.code}: ${effectsRes.error.message}`);
+      if (votesRes.error) throw new Error(`Supabase recovery failed reading votes for ${r.code}: ${votesRes.error.message}`);
+      if (eventsRes.error) throw new Error(`Supabase recovery failed reading game_events for ${r.code}: ${eventsRes.error.message}`);
+      if (privRes.error) throw new Error(`Supabase recovery failed reading private_events for ${r.code}: ${privRes.error.message}`);
 
       const players: PersistedPlayer[] = (playersRes.data ?? []).map((p) => ({
         id: String(p.id),
@@ -484,6 +509,8 @@ export class SupabasePersistenceStore implements PersistenceRepository {
           nightNumber: Number(a.night_number),
           actorId: String(a.actor_id),
           actionType: String(a.action_type) as 'role_ability' | 'instinct_card',
+          roleId: a.role_id ? (String(a.role_id) as RoleId) : undefined,
+          instinctCardId: a.instinct_card_id ? (String(a.instinct_card_id) as InstinctCardId) : undefined,
           targetId: a.target_id ? String(a.target_id) : null,
           message: a.message ? String(a.message) : undefined,
           submittedAt: toMs(a.submitted_at) ?? Date.now(),
@@ -559,6 +586,10 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         .order('played_at', { ascending: false })
         .limit(30),
     ]);
+
+    if (profileRes.error) throw new Error(`Supabase profiles read failed: ${profileRes.error.message}`);
+    if (statsRes.error) throw new Error(`Supabase player_stats read failed: ${statsRes.error.message}`);
+    if (matchesRes.error) throw new Error(`Supabase match_archives read failed: ${matchesRes.error.message}`);
 
     const rawCounts = (statsRes.data?.role_counts ?? {}) as Record<string, number>;
     const stats = statsRes.data

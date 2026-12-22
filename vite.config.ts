@@ -2,10 +2,42 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const env = loadEnv(mode, process.cwd(), '');
+
+  // Safe PUBLIC-ONLY mappings so Vercel Marketplace Supabase variables work out of the box.
+  // Never reference privileged backend keys (SUPABASE_SECRET_KEY / SUPABASE_SERVICE_ROLE_KEY) here.
+  const publicSupabaseUrl = (
+    process.env.VITE_SUPABASE_URL ||
+    env.VITE_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    env.NEXT_PUBLIC_SUPABASE_URL ||
+    process.env.SUPABASE_URL ||
+    env.SUPABASE_URL ||
+    ''
+  ).trim();
+
+  const publicSupabaseClientKey = (
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    env.VITE_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    env.SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim();
+
   return {
+    define: {
+      __AFTER_HOURS_SUPABASE_URL__: JSON.stringify(publicSupabaseUrl),
+      __AFTER_HOURS_SUPABASE_CLIENT_KEY__: JSON.stringify(publicSupabaseClientKey),
+    },
     plugins: [
       react(),
       tailwindcss(),
