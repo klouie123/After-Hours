@@ -1,0 +1,6 @@
+{
+  "name": "AFTER HOURS",
+  "description": "Trust no one. Survive the night. A cinematic mobile-first multiplayer social deduction party game for 6–20 players with private role cards, neutral automated narration, universal pause, and isolated faction chats.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

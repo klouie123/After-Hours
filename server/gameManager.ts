@@ -1,0 +1,1960 @@
+import crypto from 'node:crypto';
+import type {
+  AvatarId,
+  ChatChannel,
+  ChatMessageDTO,
+  ClientGameState,
+  Faction,
+  GamePhase,
+  PrivateActionPrompt,
+  PrivateEvent,
+  PrivateRolePayload,
+  PublicNarratorEvent,
+  PublicPlayer,
+  RoleId,
+  RoomSettings,
+  VictorySummaryDTO,
+  VoteStatusDTO,
+} from '../shared/types.ts';
+import {
+  resolveNight,
+  tallyVotes,
+  type SubmittedNightAction,
+  type VoteRecord,
+} from '../game/engine/actionResolver.ts';
+import {
+  applyPause,
+  applyResume,
+  canPlayerResume,
+  createInitialPauseRecord,
+  type PauseRecord,
+} from '../game/engine/pauseManager.ts';
+import {
+  distributeRoles,
+  maybePromoteAssassin,
+  type AssignedRoleRecord,
+} from '../game/engine/roleDistributor.ts';
+import {
+  assertTransition,
+  canPauseInPhase,
+  isMatchActive,
+} from '../game/engine/stateMachine.ts';
+import {
+  buildVictorySummary,
+  evaluateVictory,
+} from '../game/engine/victoryChecker.ts';
+import {
+  buildDiscussionNarration,
+  buildExecutionNarration,
+  buildGameOverNarration,
+  buildLobbyNarration,
+  buildMorningAnnouncementNarration,
+  buildNeutralNightActionNarration,
+  buildNightIntroNarration,
+  buildPauseNarration,
+  buildRoleAssignmentNarration,
+  buildVotingNarration,
+} from '../game/narration/narratorTemplates.ts';
+import {
+  createDefaultSettings,
+  INSTINCT_CARD_REGISTRY,
+  ROLE_PRESETS,
+  ROLE_REGISTRY,
+  validateRoleSetup,
+} from '../game/roles/roleRegistry.ts';
+import type {
+  PersistedRoomSnapshot,
+  PersistenceRepository,
+} from './persistence/repository.ts';
+
+const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateRoomCode(): string {
+  const bytes = crypto.randomBytes(6);
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += ROOM_CODE_ALPHABET[bytes[i] % ROOM_CODE_ALPHABET.length];
+  }
+  return code;
+}
+
+function generateToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function safeTokenEqual(aHash: string, bHash: string): boolean {
+  const aBuf = Buffer.from(aHash, 'hex');
+  const bBuf = Buffer.from(bHash, 'hex');
+  if (aBuf.length !== bBuf.length) return false;
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+
+function secureRandomFloat(): number {
+  return crypto.randomBytes(4).readUInt32BE(0) / 0x100000000;
+}
+
+export interface ServerPlayer {
+  id: string;
+  name: string;
+  avatar: AvatarId;
+  tokenHash: string;
+  isHost: boolean;
+  isReady: boolean;
+  isAlive: boolean;
+  isConnected: boolean;
+  seatIndex: number;
+  joinedAt: number;
+  lastSeenAt: number;
+  revealedRole?: RoleId;
+  revealedFaction?: Faction;
+  eliminationReason?: 'night_attack' | 'day_vote' | 'bodyguard_sacrifice';
+  eliminatedDay?: number;
+}
+
+interface NightQueueItem {
+  actorId: string;
+  actionType: 'role_ability' | 'instinct_card';
+  priority: number;
+  promptId: string;
+}
+
+export interface ServerRoom {
+  id: string;
+  sessionId: string;
+  code: string;
+  createdAt: number;
+  phase: GamePhase;
+  dayNumber: number;
+  revision: number;
+  recoveryLockVersion: number;
+  phaseStartedAt: number;
+  phaseDeadlineAt: number | null;
+  cameFromMorning: boolean;
+  settings: RoomSettings;
+  players: Map<string, ServerPlayer>;
+  displayTokenHashes: Set<string>;
+  roles: Map<string, AssignedRoleRecord>;
+  pause: PauseRecord;
+  narrator: PublicNarratorEvent;
+  narratorHistory: PublicNarratorEvent[];
+  privateEvents: Map<string, PrivateEvent[]>;
+  nightQueue: NightQueueItem[];
+  nightQueueIndex: number;
+  nightStepDeadlineAt: number | null;
+  nightActions: SubmittedNightAction[];
+  nightPulseCounter: number;
+  nightSilenceIds: Set<string>;
+  lastNightSummaryClue: string;
+  votes: Map<string, VoteRecord>;
+  lastVoteSummary?: VoteStatusDTO['tallySummary'];
+  independentWinners: VictorySummaryDTO['independentWinners'];
+  victory: VictorySummaryDTO | null;
+  chat: Record<ChatChannel, ChatMessageDTO[]>;
+  idempotencyKeys: Set<string>;
+  hostDisconnectedAt: number | null;
+  pendingAdvanceAfterSubmitTimer?: number | null;
+}
+
+export interface AuthSession {
+  room: ServerRoom;
+  player: ServerPlayer | null; // null if display mode
+  isDisplayMode: boolean;
+}
+
+export type BroadcastListener = (room: ServerRoom) => void;
+
+export class AfterHoursGameManager {
+  private roomsById = new Map<string, ServerRoom>();
+  private roomIdByCode = new Map<string, string>();
+  private listeners = new Set<BroadcastListener>();
+  private schedulerHandle: NodeJS.Timeout | null = null;
+  private eventCounter = 0;
+  private persistence: PersistenceRepository | null;
+  private writeChains = new Map<string, Promise<void>>();
+  private lastPersistError: string | null = null;
+
+  constructor(persistence?: PersistenceRepository | null) {
+    this.persistence = persistence ?? null;
+  }
+
+  public getPersistenceMode(): 'supabase' | 'memory' | 'none' {
+    return this.persistence ? this.persistence.mode : 'none';
+  }
+
+  public getLastPersistError(): string | null {
+    return this.lastPersistError;
+  }
+
+  public getActiveRoomCount(): number {
+    return this.roomsById.size;
+  }
+
+  private nextId(prefix: string): string {
+    this.eventCounter += 1;
+    return `${prefix}-${Date.now()}-${this.eventCounter}`;
+  }
+
+  public onRoomUpdate(listener: BroadcastListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private serializeRoom(room: ServerRoom): PersistedRoomSnapshot {
+    const privateEvents: PersistedRoomSnapshot['privateEvents'] = [];
+    for (const [playerId, list] of room.privateEvents.entries()) {
+      for (const ev of list) {
+        privateEvents.push({ playerId, event: ev });
+      }
+    }
+
+    return {
+      id: room.id,
+      sessionId: room.sessionId,
+      code: room.code,
+      createdAt: room.createdAt,
+      phase: room.phase,
+      dayNumber: room.dayNumber,
+      revision: room.revision,
+      recoveryLockVersion: room.recoveryLockVersion,
+      phaseStartedAt: room.phaseStartedAt,
+      phaseDeadlineAt: room.phaseDeadlineAt,
+      cameFromMorning: room.cameFromMorning,
+      settings: room.settings,
+      players: Array.from(room.players.values()).map((p) => ({ ...p })),
+      displayTokenHashes: Array.from(room.displayTokenHashes),
+      roles: Array.from(room.roles.values()).map((r) => ({ ...r })),
+      pause: { ...room.pause },
+      narrator: room.narrator,
+      narratorHistory: [...room.narratorHistory],
+      privateEvents,
+      nightQueue: room.nightQueue.map((q) => ({ ...q })),
+      nightQueueIndex: room.nightQueueIndex,
+      nightStepDeadlineAt: room.nightStepDeadlineAt,
+      nightActions: room.nightActions.map((a) => ({ ...a })),
+      nightPulseCounter: room.nightPulseCounter,
+      nightSilenceIds: Array.from(room.nightSilenceIds),
+      lastNightSummaryClue: room.lastNightSummaryClue,
+      votes: Array.from(room.votes.values()).map((v) => ({ ...v })),
+      lastVoteSummary: room.lastVoteSummary ? { ...room.lastVoteSummary } : undefined,
+      independentWinners: room.independentWinners.map((w) => ({ ...w })),
+      victory: room.victory ? { ...room.victory } : null,
+      chat: {
+        lobby: [...room.chat.lobby],
+        public: [...room.chat.public],
+        imposter: [...room.chat.imposter],
+        ghost: [...room.chat.ghost],
+      },
+      idempotencyKeys: Array.from(room.idempotencyKeys).slice(-250),
+      hostDisconnectedAt: room.hostDisconnectedAt,
+      pendingAdvanceAfterSubmitTimer: room.pendingAdvanceAfterSubmitTimer ?? null,
+    };
+  }
+
+  private hydrateRoom(snapshot: PersistedRoomSnapshot): ServerRoom {
+    const players = new Map<string, ServerPlayer>();
+    for (const p of snapshot.players) {
+      players.set(p.id, { ...p });
+    }
+    const roles = new Map<string, AssignedRoleRecord>();
+    for (const r of snapshot.roles) {
+      roles.set(r.playerId, { ...r });
+    }
+    const privateEvents = new Map<string, PrivateEvent[]>();
+    for (const item of snapshot.privateEvents) {
+      const list = privateEvents.get(item.playerId) ?? [];
+      list.push(item.event);
+      privateEvents.set(item.playerId, list);
+    }
+    const votes = new Map<string, VoteRecord>();
+    for (const v of snapshot.votes) {
+      votes.set(v.voterId, { ...v });
+    }
+
+    return {
+      id: snapshot.id,
+      sessionId: snapshot.sessionId,
+      code: snapshot.code,
+      createdAt: snapshot.createdAt,
+      phase: snapshot.phase,
+      dayNumber: snapshot.dayNumber,
+      revision: snapshot.revision,
+      recoveryLockVersion: snapshot.recoveryLockVersion,
+      phaseStartedAt: snapshot.phaseStartedAt,
+      phaseDeadlineAt: snapshot.phaseDeadlineAt,
+      cameFromMorning: snapshot.cameFromMorning,
+      settings: snapshot.settings,
+      players,
+      displayTokenHashes: new Set(snapshot.displayTokenHashes),
+      roles,
+      pause: { ...snapshot.pause },
+      narrator: snapshot.narrator,
+      narratorHistory: [...snapshot.narratorHistory],
+      privateEvents,
+      nightQueue: snapshot.nightQueue.map((q) => ({ ...q })),
+      nightQueueIndex: snapshot.nightQueueIndex,
+      nightStepDeadlineAt: snapshot.nightStepDeadlineAt,
+      nightActions: snapshot.nightActions.map((a) => ({ ...a })),
+      nightPulseCounter: snapshot.nightPulseCounter,
+      nightSilenceIds: new Set(snapshot.nightSilenceIds),
+      lastNightSummaryClue: snapshot.lastNightSummaryClue,
+      votes,
+      lastVoteSummary: snapshot.lastVoteSummary ? { ...snapshot.lastVoteSummary } : undefined,
+      independentWinners: snapshot.independentWinners.map((w) => ({ ...w })),
+      victory: snapshot.victory ? { ...snapshot.victory } : null,
+      chat: {
+        lobby: [...snapshot.chat.lobby],
+        public: [...snapshot.chat.public],
+        imposter: [...snapshot.chat.imposter],
+        ghost: [...snapshot.chat.ghost],
+      },
+      idempotencyKeys: new Set(snapshot.idempotencyKeys),
+      hostDisconnectedAt: snapshot.hostDisconnectedAt,
+      pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer,
+    };
+  }
+
+  /**
+   * Serializes writes per room so concurrent updates never overwrite newer state out-of-order.
+   */
+  public persistRoom(room: ServerRoom): void {
+    if (!this.persistence) return;
+    const repo = this.persistence;
+    const snapshot = this.serializeRoom(room);
+    const prev = this.writeChains.get(room.id) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        await repo.saveRoomSnapshot(snapshot);
+        this.lastPersistError = null;
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        this.lastPersistError = message;
+        console.error(`[Persistence] Failed saving room ${room.code}:`, message);
+      });
+    this.writeChains.set(room.id, next);
+  }
+
+  public async flushPendingWrites(): Promise<void> {
+    await Promise.allSettled(Array.from(this.writeChains.values()));
+  }
+
+  /**
+   * Safely recovers all active (non-GAME_OVER) rooms on server startup.
+   * - Preserves paused matches strictly frozen (never auto-advances!).
+   * - Increments recoveryLockVersion to guard against duplicate recovery transitions.
+   * - Resets stale sockets (`isConnected = false`) while keeping host ownership intact.
+   */
+  public async recoverFromPersistence(now = Date.now()): Promise<{
+    recoveredRooms: number;
+    pausedRooms: number;
+    advancedRooms: number;
+  }> {
+    if (!this.persistence) {
+      return { recoveredRooms: 0, pausedRooms: 0, advancedRooms: 0 };
+    }
+
+    const snapshots = await this.persistence.loadActiveRoomSnapshots();
+    let recoveredRooms = 0;
+    let pausedRooms = 0;
+    let advancedRooms = 0;
+
+    for (const snap of snapshots) {
+      // Never duplicate an already-loaded room on repeated recovery calls
+      if (this.roomsById.has(snap.id)) continue;
+
+      const room = this.hydrateRoom(snap);
+      room.recoveryLockVersion += 1;
+
+      // Ensure every player starts disconnected until their WebSocket reconnects
+      for (const p of room.players.values()) {
+        p.isConnected = false;
+      }
+
+      this.roomsById.set(room.id, room);
+      this.roomIdByCode.set(room.code, room.id);
+      recoveredRooms += 1;
+
+      if (room.pause.isPaused) {
+        // HARD GUARANTEE: Paused matches never advance on recovery
+        pausedRooms += 1;
+        this.persistRoom(room);
+        continue;
+      }
+
+      // If a non-paused room missed its deadline during downtime, perform at most ONE
+      // clean idempotent transition (with a brief grace window on night actions to avoid
+      // prematurely skipping an active player whose phone was reconnecting).
+      const beforePhase = room.phase;
+      const beforeNightIdx = room.nightQueueIndex;
+      if (room.phase === 'NIGHT_ACTIONS' && room.nightStepDeadlineAt && room.nightStepDeadlineAt < now) {
+        if (room.pendingAdvanceAfterSubmitTimer && room.pendingAdvanceAfterSubmitTimer <= now) {
+          this.tickRoom(room, now);
+        } else {
+          // Give the active player a fresh minimum grace window (10s) after a server restart
+          room.nightStepDeadlineAt = now + 10_000;
+          room.phaseDeadlineAt = now + Math.max(10_000, (room.nightQueue.length - room.nightQueueIndex) * room.settings.nightActionDurationSec * 1000);
+        }
+      } else if (room.phaseDeadlineAt && room.phaseDeadlineAt <= now) {
+        this.tickRoom(room, now);
+      }
+
+      if (room.phase !== beforePhase || room.nightQueueIndex !== beforeNightIdx) {
+        advancedRooms += 1;
+      }
+      this.persistRoom(room);
+    }
+
+    return { recoveredRooms, pausedRooms, advancedRooms };
+  }
+
+  private emit(room: ServerRoom): void {
+    room.revision += 1;
+    this.persistRoom(room);
+    for (const listener of this.listeners) {
+      listener(room);
+    }
+  }
+
+  public startScheduler(): void {
+    if (this.schedulerHandle) return;
+    this.schedulerHandle = setInterval(() => {
+      this.tick(Date.now());
+    }, 500);
+  }
+
+  public stopScheduler(): void {
+    if (this.schedulerHandle) {
+      clearInterval(this.schedulerHandle);
+      this.schedulerHandle = null;
+    }
+  }
+
+  private pushNarrator(room: ServerRoom, event: PublicNarratorEvent): void {
+    room.narrator = event;
+    room.narratorHistory.push(event);
+    if (room.narratorHistory.length > 40) {
+      room.narratorHistory.shift();
+    }
+  }
+
+  private recordIdempotency(room: ServerRoom, key?: string): boolean {
+    if (!key) return true;
+    if (room.idempotencyKeys.has(key)) return false;
+    room.idempotencyKeys.add(key);
+    if (room.idempotencyKeys.size > 500) {
+      const first = room.idempotencyKeys.values().next().value;
+      if (first) room.idempotencyKeys.delete(first);
+    }
+    return true;
+  }
+
+  public getRoomByCode(codeRaw: string): ServerRoom | null {
+    const code = codeRaw.trim().toUpperCase();
+    const id = this.roomIdByCode.get(code);
+    if (!id) return null;
+    return this.roomsById.get(id) ?? null;
+  }
+
+  public getRoomById(id: string): ServerRoom | null {
+    return this.roomsById.get(id) ?? null;
+  }
+
+  public authenticateToken(roomCodeOrId: string | undefined, rawToken: string | undefined): AuthSession | null {
+    if (!rawToken || rawToken.length < 32) return null;
+    const tokenHash = hashToken(rawToken);
+
+    const searchRooms = roomCodeOrId
+      ? [this.getRoomByCode(roomCodeOrId) ?? this.getRoomById(roomCodeOrId)].filter(
+          (r): r is ServerRoom => r !== null
+        )
+      : Array.from(this.roomsById.values());
+
+    for (const room of searchRooms) {
+      for (const player of room.players.values()) {
+        if (safeTokenEqual(player.tokenHash, tokenHash)) {
+          return { room, player, isDisplayMode: false };
+        }
+      }
+      for (const dispHash of room.displayTokenHashes) {
+        if (safeTokenEqual(dispHash, tokenHash)) {
+          return { room, player: null, isDisplayMode: true };
+        }
+      }
+    }
+    return null;
+  }
+
+  public createRoom(params: {
+    hostName: string;
+    hostAvatar: AvatarId;
+    preset?: 6 | 8 | 10 | 12 | 15 | 20;
+    now?: number;
+  }): { room: ServerRoom; host: ServerPlayer; sessionToken: string } {
+    const now = params.now ?? Date.now();
+    let code = generateRoomCode();
+    let guard = 0;
+    while (this.roomIdByCode.has(code) && guard < 20) {
+      code = generateRoomCode();
+      guard += 1;
+    }
+
+    const roomId = crypto.randomUUID();
+    const sessionId = crypto.randomUUID();
+    const hostId = crypto.randomUUID();
+    const sessionToken = generateToken();
+
+    const host: ServerPlayer = {
+      id: hostId,
+      name: params.hostName.trim().slice(0, 24),
+      avatar: params.hostAvatar,
+      tokenHash: hashToken(sessionToken),
+      isHost: true,
+      isReady: true,
+      isAlive: true,
+      isConnected: true,
+      seatIndex: 0,
+      joinedAt: now,
+      lastSeenAt: now,
+    };
+
+    const settings = createDefaultSettings(params.preset ?? 6);
+    const room: ServerRoom = {
+      id: roomId,
+      sessionId,
+      code,
+      createdAt: now,
+      phase: 'LOBBY',
+      dayNumber: 0,
+      revision: 1,
+      recoveryLockVersion: 0,
+      phaseStartedAt: now,
+      phaseDeadlineAt: null,
+      cameFromMorning: false,
+      settings,
+      players: new Map([[hostId, host]]),
+      displayTokenHashes: new Set(),
+      roles: new Map(),
+      pause: createInitialPauseRecord(),
+      narrator: buildLobbyNarration(this.nextId('nar'), code),
+      narratorHistory: [],
+      privateEvents: new Map(),
+      nightQueue: [],
+      nightQueueIndex: 0,
+      nightStepDeadlineAt: null,
+      nightActions: [],
+      nightPulseCounter: 0,
+      nightSilenceIds: new Set(),
+      lastNightSummaryClue: 'The gathering has only just begun.',
+      votes: new Map(),
+      independentWinners: [],
+      victory: null,
+      chat: { lobby: [], public: [], imposter: [], ghost: [] },
+      idempotencyKeys: new Set(),
+      hostDisconnectedAt: null,
+      pendingAdvanceAfterSubmitTimer: null,
+    };
+    room.narratorHistory.push(room.narrator);
+
+    this.roomsById.set(roomId, room);
+    this.roomIdByCode.set(code, roomId);
+    this.persistRoom(room);
+    return { room, host, sessionToken };
+  }
+
+  public joinDisplay(roomCode: string): { ok: true; room: ServerRoom; displayToken: string } | { ok: false; status: number; error: string } {
+    const room = this.getRoomByCode(roomCode);
+    if (!room) return { ok: false, status: 404, error: 'Room not found.' };
+    const displayToken = generateToken();
+    room.displayTokenHashes.add(hashToken(displayToken));
+    this.persistRoom(room);
+    return { ok: true, room, displayToken };
+  }
+
+  public joinRoom(params: {
+    roomCode: string;
+    name: string;
+    avatar: AvatarId;
+    now?: number;
+  }): { ok: true; room: ServerRoom; player: ServerPlayer; sessionToken: string } | { ok: false; status: number; error: string } {
+    const now = params.now ?? Date.now();
+    const room = this.getRoomByCode(params.roomCode);
+    if (!room) {
+      return { ok: false, status: 404, error: 'Room not found. Check the 6-character code.' };
+    }
+
+    if (room.phase !== 'LOBBY' && !room.settings.allowLateJoin) {
+      return { ok: false, status: 403, error: 'This match is already in progress.' };
+    }
+
+    if (room.players.size >= room.settings.maxPlayers) {
+      return { ok: false, status: 409, error: `This room is full (${room.settings.maxPlayers} players max).` };
+    }
+
+    const cleanName = params.name.trim().slice(0, 24);
+    if (!cleanName) {
+      return { ok: false, status: 400, error: 'Please enter a display name.' };
+    }
+
+    // Prevent duplicate display names inside the same room (case-insensitive)
+    for (const p of room.players.values()) {
+      if (p.name.toLowerCase() === cleanName.toLowerCase()) {
+        return { ok: false, status: 409, error: 'That name is already taken in this room.' };
+      }
+    }
+
+    // Assign lowest free seat index atomically
+    const usedSeats = new Set(Array.from(room.players.values()).map((p) => p.seatIndex));
+    let seatIndex = 0;
+    while (usedSeats.has(seatIndex)) seatIndex += 1;
+
+    const playerId = crypto.randomUUID();
+    const sessionToken = generateToken();
+    const player: ServerPlayer = {
+      id: playerId,
+      name: cleanName,
+      avatar: params.avatar,
+      tokenHash: hashToken(sessionToken),
+      isHost: false,
+      isReady: false,
+      isAlive: true,
+      isConnected: true,
+      seatIndex,
+      joinedAt: now,
+      lastSeenAt: now,
+    };
+
+    room.players.set(playerId, player);
+    room.chat.lobby.push({
+      id: this.nextId('msg'),
+      channel: 'lobby',
+      senderId: 'system',
+      senderName: 'Room',
+      senderAvatar: 'seal',
+      body: `${player.name} joined the gathering.`,
+      timestamp: now,
+      isSystem: true,
+    });
+
+    this.emit(room);
+    return { ok: true, room, player, sessionToken };
+  }
+
+  public setReady(
+    session: AuthSession,
+    ready: boolean
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    if (!session.player) return { ok: false, status: 403, error: 'Display mode cannot mark ready.' };
+    if (session.room.phase !== 'LOBBY') {
+      return { ok: false, status: 400, error: 'Ready status can only change in the lobby.' };
+    }
+    session.player.isReady = Boolean(ready);
+    this.emit(session.room);
+    return { ok: true };
+  }
+
+  public updateSettings(
+    session: AuthSession,
+    patch: Partial<RoomSettings>
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    if (!session.player?.isHost) {
+      return { ok: false, status: 403, error: 'Only the host can change room settings.' };
+    }
+    const room = session.room;
+    if (room.phase !== 'LOBBY') {
+      return { ok: false, status: 400, error: 'Settings can only be updated in the lobby.' };
+    }
+
+    const next: RoomSettings = { ...room.settings };
+    if (patch.preset && ROLE_PRESETS[patch.preset]) {
+      next.preset = patch.preset;
+      next.roleCounts = { ...ROLE_PRESETS[patch.preset].roleCounts };
+      next.enabledRoles = Object.keys(next.roleCounts) as RoleId[];
+    }
+    if (patch.roleCounts && typeof patch.roleCounts === 'object') {
+      const sanitizedCounts: Partial<Record<RoleId, number>> = {};
+      for (const [k, v] of Object.entries(patch.roleCounts)) {
+        if (k in ROLE_REGISTRY && typeof v === 'number' && Number.isFinite(v)) {
+          sanitizedCounts[k as RoleId] = Math.max(0, Math.min(20, Math.floor(v)));
+        }
+      }
+      next.roleCounts = sanitizedCounts;
+      next.enabledRoles = Object.entries(sanitizedCounts)
+        .filter(([, c]) => (c ?? 0) > 0)
+        .map(([k]) => k as RoleId);
+    }
+
+    const clamp = (val: number | undefined, min: number, max: number, fallback: number) =>
+      typeof val === 'number' && Number.isFinite(val)
+        ? Math.max(min, Math.min(max, Math.round(val)))
+        : fallback;
+
+    next.minPlayers = clamp(patch.minPlayers, 6, 20, next.minPlayers);
+    next.maxPlayers = clamp(patch.maxPlayers, next.minPlayers, 20, next.maxPlayers);
+    next.discussionDurationSec = clamp(patch.discussionDurationSec, 30, 600, next.discussionDurationSec);
+    next.votingDurationSec = clamp(patch.votingDurationSec, 20, 300, next.votingDurationSec);
+    next.nightActionDurationSec = clamp(patch.nightActionDurationSec, 15, 120, next.nightActionDurationSec);
+    next.morningDurationSec = clamp(patch.morningDurationSec, 6, 45, next.morningDurationSec);
+    next.executionDurationSec = clamp(patch.executionDurationSec, 6, 45, next.executionDurationSec);
+    next.roleRevealDurationSec = clamp(patch.roleRevealDurationSec, 10, 60, next.roleRevealDurationSec);
+    next.nightIntroDurationSec = clamp(patch.nightIntroDurationSec, 5, 30, next.nightIntroDurationSec);
+
+    if (patch.narratorTextSpeed && ['slow', 'normal', 'instant'].includes(patch.narratorTextSpeed)) {
+      next.narratorTextSpeed = patch.narratorTextSpeed;
+    }
+    if (typeof patch.revealRoleOnElimination === 'boolean') {
+      next.revealRoleOnElimination = patch.revealRoleOnElimination;
+    }
+    if (typeof patch.tieEliminatesNobody === 'boolean') {
+      next.tieEliminatesNobody = patch.tieEliminatesNobody;
+    }
+    if (typeof patch.imposterChatEnabled === 'boolean') {
+      next.imposterChatEnabled = patch.imposterChatEnabled;
+    }
+    if (typeof patch.allowInstinctCards === 'boolean') {
+      next.allowInstinctCards = patch.allowInstinctCards;
+    }
+    if (typeof patch.audioEnabled === 'boolean') next.audioEnabled = patch.audioEnabled;
+    if (typeof patch.soundEffectsEnabled === 'boolean') {
+      next.soundEffectsEnabled = patch.soundEffectsEnabled;
+    }
+    if (typeof patch.captionsEnabled === 'boolean') next.captionsEnabled = patch.captionsEnabled;
+
+    room.settings = next;
+    this.emit(room);
+    return { ok: true };
+  }
+
+  public transferHost(
+    session: AuthSession,
+    targetPlayerId: string
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    if (!session.player?.isHost) {
+      return { ok: false, status: 403, error: 'Only the host can transfer ownership.' };
+    }
+    const target = session.room.players.get(targetPlayerId);
+    if (!target) return { ok: false, status: 404, error: 'Player not found.' };
+    if (target.id === session.player.id) return { ok: true };
+
+    session.player.isHost = false;
+    target.isHost = true;
+    session.room.hostDisconnectedAt = null;
+    this.emit(session.room);
+    return { ok: true };
+  }
+
+  public markConnection(session: AuthSession, connected: boolean, now = Date.now()): void {
+    if (!session.player) return;
+    const room = session.room;
+    session.player.isConnected = connected;
+    session.player.lastSeenAt = now;
+
+    if (!connected && session.player.isHost) {
+      room.hostDisconnectedAt = now;
+      // Deterministic host migration so room (and pause resume!) is never permanently locked
+      this.migrateHostDeterministically(room, session.player.id);
+    } else if (connected && session.player.isHost) {
+      room.hostDisconnectedAt = null;
+    }
+
+    this.emit(room);
+  }
+
+  private migrateHostDeterministically(room: ServerRoom, departingHostId: string): ServerPlayer | null {
+    const candidates = Array.from(room.players.values())
+      .filter((p) => p.id !== departingHostId && p.isConnected)
+      .sort((a, b) => {
+        if (a.isAlive !== b.isAlive) return a.isAlive ? -1 : 1;
+        return a.joinedAt - b.joinedAt;
+      });
+    if (candidates.length === 0) return null;
+
+    const departing = room.players.get(departingHostId);
+    if (departing) departing.isHost = false;
+    const nextHost = candidates[0];
+    nextHost.isHost = true;
+    room.hostDisconnectedAt = null;
+    return nextHost;
+  }
+
+  public startMatch(
+    session: AuthSession,
+    now = Date.now()
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    if (!session.player?.isHost) {
+      return { ok: false, status: 403, error: 'Only the host can start the match.' };
+    }
+    const room = session.room;
+    if (room.phase !== 'LOBBY') {
+      return { ok: false, status: 400, error: 'A match is already active.' };
+    }
+
+    const playerCount = room.players.size;
+    if (playerCount < room.settings.minPlayers) {
+      return {
+        ok: false,
+        status: 400,
+        error: `At least ${room.settings.minPlayers} players are required to begin (currently ${playerCount}).`,
+      };
+    }
+
+    // Validate exact role setup if matching preset count; otherwise buildBalancedRolePool handles adaptation cleanly
+    const exactTotal = Object.values(room.settings.roleCounts).reduce(
+      (sum, n) => sum + (n ?? 0),
+      0
+    );
+    if (exactTotal === playerCount) {
+      const check = validateRoleSetup(playerCount, room.settings.roleCounts);
+      if (!check.valid) {
+        return { ok: false, status: 400, error: check.errors[0] };
+      }
+    }
+
+    // Reset match state cleanly
+    for (const p of room.players.values()) {
+      p.isAlive = true;
+      p.revealedRole = undefined;
+      p.revealedFaction = undefined;
+      p.eliminationReason = undefined;
+      p.eliminatedDay = undefined;
+    }
+
+    const playerIds = Array.from(room.players.keys());
+    room.roles = distributeRoles({
+      playerIds,
+      preferredCounts: room.settings.roleCounts,
+      allowInstinctCards: room.settings.allowInstinctCards,
+      rng: secureRandomFloat,
+    });
+    room.privateEvents = new Map();
+    room.nightActions = [];
+    room.nightQueue = [];
+    room.nightQueueIndex = 0;
+    room.nightStepDeadlineAt = null;
+    room.nightSilenceIds = new Set();
+    room.lastNightSummaryClue = 'The previous night passed without incident.';
+    room.votes = new Map();
+    room.lastVoteSummary = undefined;
+    room.independentWinners = [];
+    room.victory = null;
+    room.pause = createInitialPauseRecord();
+    room.chat.public = [];
+    room.chat.imposter = [];
+    room.chat.ghost = [];
+    room.dayNumber = 1;
+    room.cameFromMorning = false;
+
+    assertTransition(room.phase, 'ROLE_ASSIGNMENT');
+    room.phase = 'ROLE_ASSIGNMENT';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = now + room.settings.roleRevealDurationSec * 1000;
+    this.pushNarrator(room, buildRoleAssignmentNarration(this.nextId('nar')));
+    this.emit(room);
+    return { ok: true };
+  }
+
+  public restartToLobby(
+    session: AuthSession,
+    now = Date.now()
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    if (!session.player?.isHost) {
+      return { ok: false, status: 403, error: 'Only the host can return to the lobby.' };
+    }
+    const room = session.room;
+    room.phase = 'LOBBY';
+    room.dayNumber = 0;
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = null;
+    room.pause = createInitialPauseRecord();
+    room.roles = new Map();
+    room.privateEvents = new Map();
+    room.nightActions = [];
+    room.nightQueue = [];
+    room.nightQueueIndex = 0;
+    room.nightStepDeadlineAt = null;
+    room.votes = new Map();
+    room.lastVoteSummary = undefined;
+    room.independentWinners = [];
+    room.victory = null;
+    room.pendingAdvanceAfterSubmitTimer = null;
+
+    for (const p of room.players.values()) {
+      p.isAlive = true;
+      p.isReady = p.isHost;
+      p.revealedRole = undefined;
+      p.revealedFaction = undefined;
+      p.eliminationReason = undefined;
+      p.eliminatedDay = undefined;
+    }
+
+    this.pushNarrator(room, buildLobbyNarration(this.nextId('nar'), room.code));
+    this.emit(room);
+    return { ok: true };
+  }
+
+  public endMatchByHost(
+    session: AuthSession,
+    now = Date.now()
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    if (!session.player?.isHost) {
+      return { ok: false, status: 403, error: 'Only the host can end the match.' };
+    }
+    const room = session.room;
+    if (room.phase === 'LOBBY' || room.phase === 'GAME_OVER') {
+      return { ok: false, status: 400, error: 'No active match to end.' };
+    }
+    room.pause = createInitialPauseRecord();
+    room.phase = 'GAME_OVER';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = null;
+    room.nightStepDeadlineAt = null;
+    room.pendingAdvanceAfterSubmitTimer = null;
+
+    const result = {
+      isGameOver: true,
+      winningFaction: 'none' as const,
+      reason: 'The host concluded the gathering early.',
+      independentWinners: room.independentWinners,
+    };
+    room.victory = buildVictorySummary({
+      players: Array.from(room.players.values()),
+      roles: room.roles,
+      result,
+      totalDays: room.dayNumber,
+      endedAt: now,
+    });
+    for (const p of room.players.values()) {
+      const rec = room.roles.get(p.id);
+      if (rec) {
+        p.revealedRole = rec.roleId;
+        p.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
+      }
+    }
+    this.pushNarrator(
+      room,
+      buildGameOverNarration(this.nextId('nar'), 'none', result.reason, room.dayNumber)
+    );
+    this.emit(room);
+    return { ok: true };
+  }
+
+  public pauseGame(
+    session: AuthSession,
+    options?: { expectedPauseVersion?: number; idempotencyKey?: string; now?: number }
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    if (!session.player) {
+      return { ok: false, status: 403, error: 'Shared display cannot pause the match.' };
+    }
+    const room = session.room;
+    if (!this.recordIdempotency(room, options?.idempotencyKey)) {
+      return { ok: true };
+    }
+    const now = options?.now ?? Date.now();
+    const res = applyPause({
+      current: room.pause,
+      phase: room.phase,
+      phaseDeadlineAt: room.phaseDeadlineAt,
+      nightStepDeadlineAt: room.nightStepDeadlineAt,
+      actorPlayerId: session.player.id,
+      actorName: session.player.name,
+      expectedPauseVersion: options?.expectedPauseVersion,
+      now,
+    });
+    if (!res.ok) return res;
+
+    room.pause = res.next;
+    room.phaseDeadlineAt = null;
+    room.nightStepDeadlineAt = null;
+    room.pendingAdvanceAfterSubmitTimer = null;
+    this.pushNarrator(
+      room,
+      buildPauseNarration(this.nextId('nar'), session.player.name, room.dayNumber, room.phase)
+    );
+    this.emit(room);
+    return { ok: true };
+  }
+
+  public resumeGame(
+    session: AuthSession,
+    options?: { expectedPauseVersion?: number; idempotencyKey?: string; now?: number }
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    if (!session.player) {
+      return { ok: false, status: 403, error: 'Shared display cannot resume the match.' };
+    }
+    const room = session.room;
+    if (!this.recordIdempotency(room, options?.idempotencyKey)) {
+      return { ok: true };
+    }
+    const now = options?.now ?? Date.now();
+    const res = applyResume({
+      current: room.pause,
+      actorPlayerId: session.player.id,
+      actorIsHost: session.player.isHost,
+      expectedPauseVersion: options?.expectedPauseVersion,
+      now,
+    });
+    if (!res.ok) return res;
+
+    room.pause = res.next;
+    room.phaseDeadlineAt = res.restoredPhaseDeadlineAt;
+    room.nightStepDeadlineAt = res.restoredNightStepDeadlineAt;
+
+    // Restore neutral narrator text so no secret leaks on resume
+    if (room.phase === 'NIGHT_ACTIONS') {
+      room.nightPulseCounter += 1;
+      this.pushNarrator(
+        room,
+        buildNeutralNightActionNarration(
+          this.nextId('nar'),
+          room.dayNumber,
+          room.nightPulseCounter
+        )
+      );
+    } else if (room.phase === 'DISCUSSION') {
+      this.pushNarrator(room, buildDiscussionNarration(this.nextId('nar'), room.dayNumber));
+    } else if (room.phase === 'VOTING') {
+      this.pushNarrator(room, buildVotingNarration(this.nextId('nar'), room.dayNumber));
+    }
+    this.emit(room);
+    return { ok: true };
+  }
+
+  public submitNightAction(
+    session: AuthSession,
+    payload: {
+      promptId: string;
+      targetId: string | null;
+      message?: string;
+      idempotencyKey?: string;
+    },
+    now = Date.now()
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    const player = session.player;
+    const room = session.room;
+    if (!player) return { ok: false, status: 403, error: 'Display mode cannot act.' };
+    if (!player.isAlive) return { ok: false, status: 403, error: 'Eliminated players cannot act.' };
+    if (room.pause.isPaused) return { ok: false, status: 409, error: 'The match is paused.' };
+    if (room.phase !== 'NIGHT_ACTIONS') {
+      return { ok: false, status: 400, error: 'Night actions are not currently open.' };
+    }
+    if (!this.recordIdempotency(room, payload.idempotencyKey)) {
+      return { ok: true };
+    }
+
+    const active = room.nightQueue[room.nightQueueIndex];
+    if (!active || active.actorId !== player.id || active.promptId !== payload.promptId) {
+      return { ok: false, status: 403, error: 'No active night action is assigned to you right now.' };
+    }
+
+    if (room.nightStepDeadlineAt && now > room.nightStepDeadlineAt) {
+      return { ok: false, status: 408, error: 'The window for this action has expired.' };
+    }
+
+    // Reject duplicate action submissions
+    const duplicate = room.nightActions.some(
+      (a) =>
+        a.nightNumber === room.dayNumber &&
+        a.actorId === player.id &&
+        a.actionType === active.actionType
+    );
+    if (duplicate) {
+      return { ok: false, status: 409, error: 'You have already submitted this action.' };
+    }
+
+    const rec = room.roles.get(player.id);
+    if (!rec) return { ok: false, status: 400, error: 'Role assignment missing.' };
+
+    // Validate target eligibility server-side
+    if (payload.targetId !== null) {
+      const target = room.players.get(payload.targetId);
+      if (!target) return { ok: false, status: 400, error: 'Selected target does not exist.' };
+
+      if (active.actionType === 'role_ability') {
+        const def = ROLE_REGISTRY[rec.roleId];
+        if (def.targetRequirement === 'dead_any') {
+          if (target.isAlive) return { ok: false, status: 400, error: 'Select an eliminated player.' };
+        } else {
+          if (!target.isAlive) return { ok: false, status: 400, error: 'Select a living player.' };
+          if (def.targetRequirement === 'alive_other' && target.id === player.id) {
+            return { ok: false, status: 400, error: 'You cannot select yourself.' };
+          }
+        }
+        if (def.noConsecutiveRepeat && rec.lastProtectedTargetId === payload.targetId) {
+          return {
+            ok: false,
+            status: 400,
+            error: 'You cannot protect the same player on consecutive nights.',
+          };
+        }
+      } else if (active.actionType === 'instinct_card' && rec.instinctCardId) {
+        const card = INSTINCT_CARD_REGISTRY[rec.instinctCardId];
+        if (card.requiresTarget) {
+          if (!target.isAlive || target.id === player.id) {
+            return { ok: false, status: 400, error: 'Select another living player.' };
+          }
+        }
+      }
+    }
+
+    room.nightActions.push({
+      id: this.nextId('act'),
+      nightNumber: room.dayNumber,
+      actorId: player.id,
+      actionType: active.actionType,
+      roleId: active.actionType === 'role_ability' ? rec.roleId : undefined,
+      instinctCardId: active.actionType === 'instinct_card' ? rec.instinctCardId : undefined,
+      targetId: payload.targetId,
+      message: payload.message ? String(payload.message).trim().slice(0, 180) : undefined,
+      submittedAt: now,
+    });
+
+    // Update cooldown / usage counters only if action wasn't skipped
+    if (active.actionType === 'role_ability' && payload.targetId !== null) {
+      const def = ROLE_REGISTRY[rec.roleId];
+      if (def.noConsecutiveRepeat) rec.lastProtectedTargetId = payload.targetId;
+      if (def.usesPerMatch !== undefined && rec.usesRemaining !== undefined) {
+        rec.usesRemaining = Math.max(0, rec.usesRemaining - 1);
+      }
+      if (def.cooldownNights) rec.lastUsedNight = room.dayNumber;
+    } else if (active.actionType === 'instinct_card' && payload.targetId !== undefined) {
+      if (
+        rec.instinctCardId === 'self_defense' ||
+        rec.instinctCardId === 'last_witness' ||
+        payload.targetId !== null
+      ) {
+        rec.instinctCardUsed = true;
+      }
+    }
+
+    // Privacy beat: delay advancing to next queued actor slightly (1.2s)
+    // so response timing cannot betray which player/role acted immediately.
+    room.pendingAdvanceAfterSubmitTimer = now + 1200;
+    this.emit(room);
+    return { ok: true };
+  }
+
+  public submitVote(
+    session: AuthSession,
+    targetId: string | null,
+    now = Date.now()
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    const player = session.player;
+    const room = session.room;
+    if (!player) return { ok: false, status: 403, error: 'Display mode cannot vote.' };
+    if (!player.isAlive) return { ok: false, status: 403, error: 'Eliminated players cannot vote.' };
+    if (room.pause.isPaused) return { ok: false, status: 409, error: 'The match is paused.' };
+    if (room.phase !== 'VOTING') {
+      return { ok: false, status: 400, error: 'Voting is not currently open.' };
+    }
+    if (room.phaseDeadlineAt && now > room.phaseDeadlineAt) {
+      return { ok: false, status: 408, error: 'Voting has closed.' };
+    }
+
+    if (targetId !== null) {
+      const target = room.players.get(targetId);
+      if (!target || !target.isAlive) {
+        return { ok: false, status: 400, error: 'Invalid vote target.' };
+      }
+      if (target.id === player.id) {
+        return { ok: false, status: 400, error: 'You cannot vote for yourself.' };
+      }
+    }
+
+    const rec = room.roles.get(player.id);
+    const weight = rec ? ROLE_REGISTRY[rec.roleId].voteWeight : 1;
+
+    room.votes.set(player.id, {
+      voterId: player.id,
+      targetId,
+      weight,
+    });
+
+    // If all living players have voted, close voting gracefully after 1.5s
+    const aliveCount = Array.from(room.players.values()).filter((p) => p.isAlive).length;
+    if (room.votes.size >= aliveCount && room.phaseDeadlineAt) {
+      room.phaseDeadlineAt = Math.min(room.phaseDeadlineAt, now + 1500);
+    }
+
+    this.emit(room);
+    return { ok: true };
+  }
+
+  public sendChatMessage(
+    session: AuthSession,
+    params: { channel: ChatChannel; body: string; now?: number }
+  ): { ok: true; message: ChatMessageDTO } | { ok: false; status: number; error: string } {
+    const player = session.player;
+    const room = session.room;
+    if (!player) return { ok: false, status: 403, error: 'Display mode cannot send chat messages.' };
+
+    const body = params.body.trim().slice(0, 400);
+    if (!body) return { ok: false, status: 400, error: 'Message cannot be empty.' };
+
+    const allowedWrite = this.getWritableChatChannels(room, player);
+    if (!allowedWrite.includes(params.channel)) {
+      return { ok: false, status: 403, error: 'You do not have permission to send messages in this channel.' };
+    }
+
+    const message: ChatMessageDTO = {
+      id: this.nextId('msg'),
+      channel: params.channel,
+      senderId: player.id,
+      senderName: player.name,
+      senderAvatar: player.avatar,
+      body,
+      timestamp: params.now ?? Date.now(),
+    };
+
+    room.chat[params.channel].push(message);
+    if (room.chat[params.channel].length > 200) {
+      room.chat[params.channel].shift();
+    }
+
+    this.emit(room);
+    return { ok: true, message };
+  }
+
+  public requestAdvance(
+    session: AuthSession,
+    now = Date.now()
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    const room = session.room;
+    if (!session.player?.isHost) {
+      return { ok: false, status: 403, error: 'Only the host can request an early phase advance.' };
+    }
+    if (room.pause.isPaused) {
+      return { ok: false, status: 409, error: 'Cannot advance while the match is paused.' };
+    }
+    // Host may only hurry DISCUSSION or ROLE_ASSIGNMENT (never skip NIGHT_ACTIONS or bypass VOTING rules!)
+    if (room.phase === 'DISCUSSION' || room.phase === 'ROLE_ASSIGNMENT' || room.phase === 'MORNING_ANNOUNCEMENT') {
+      room.phaseDeadlineAt = now;
+      this.tick(now);
+      return { ok: true };
+    }
+    return { ok: false, status: 400, error: 'This phase advances automatically on the server schedule.' };
+  }
+
+  private getAllowedReadChatChannels(room: ServerRoom, player: ServerPlayer | null): ChatChannel[] {
+    if (!player) {
+      // Shared display sees only lobby/public
+      return room.phase === 'LOBBY' ? ['lobby'] : ['public'];
+    }
+    if (room.phase === 'LOBBY') return ['lobby'];
+    if (room.phase === 'GAME_OVER') return ['lobby', 'public', 'imposter', 'ghost'];
+
+    if (!player.isAlive) {
+      return ['public', 'ghost'];
+    }
+
+    const channels: ChatChannel[] = ['public'];
+    const rec = room.roles.get(player.id);
+    if (
+      rec &&
+      ROLE_REGISTRY[rec.roleId].faction === 'imposter' &&
+      room.settings.imposterChatEnabled
+    ) {
+      channels.push('imposter');
+    }
+    return channels;
+  }
+
+  private getWritableChatChannels(room: ServerRoom, player: ServerPlayer): ChatChannel[] {
+    if (room.phase === 'LOBBY') return ['lobby'];
+    if (room.phase === 'GAME_OVER') return ['public', 'lobby'];
+    if (!player.isAlive) return ['ghost'];
+
+    const channels: ChatChannel[] = [];
+    // Public chat open during Discussion, Voting, Morning, Execution, and ALWAYS while Paused!
+    if (
+      room.pause.isPaused ||
+      room.phase === 'DISCUSSION' ||
+      room.phase === 'VOTING' ||
+      room.phase === 'MORNING_ANNOUNCEMENT' ||
+      room.phase === 'EXECUTION'
+    ) {
+      channels.push('public');
+    }
+
+    const rec = room.roles.get(player.id);
+    if (
+      rec &&
+      ROLE_REGISTRY[rec.roleId].faction === 'imposter' &&
+      room.settings.imposterChatEnabled
+    ) {
+      channels.push('imposter');
+    }
+    return channels;
+  }
+
+  private buildNightQueue(room: ServerRoom): NightQueueItem[] {
+    const queue: NightQueueItem[] = [];
+    const hasDeadPlayers = Array.from(room.players.values()).some((p) => !p.isAlive);
+
+    for (const player of room.players.values()) {
+      if (!player.isAlive) continue;
+      const rec = room.roles.get(player.id);
+      if (!rec) continue;
+      const def = ROLE_REGISTRY[rec.roleId];
+
+      if (rec.roleId === 'crew_member') {
+        if (rec.instinctCardId && !rec.instinctCardUsed && room.settings.allowInstinctCards) {
+          queue.push({
+            actorId: player.id,
+            actionType: 'instinct_card',
+            priority: def.nightPriority,
+            promptId: this.nextId('prm'),
+          });
+        }
+        continue;
+      }
+
+      if (!def.actsAtNight) continue;
+      if (def.usesPerMatch !== undefined && (rec.usesRemaining ?? 0) <= 0) continue;
+      if (def.cooldownNights && rec.lastUsedNight !== undefined) {
+        if (room.dayNumber - rec.lastUsedNight <= def.cooldownNights) continue;
+      }
+      if (def.targetRequirement === 'dead_any' && !hasDeadPlayers) continue;
+
+      queue.push({
+        actorId: player.id,
+        actionType: 'role_ability',
+        priority: def.nightPriority,
+        promptId: this.nextId('prm'),
+      });
+    }
+
+    // Sort by configured role priority, tie-break with seatIndex for determinism
+    queue.sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      const seatA = room.players.get(a.actorId)?.seatIndex ?? 0;
+      const seatB = room.players.get(b.actorId)?.seatIndex ?? 0;
+      return seatA - seatB;
+    });
+    return queue;
+  }
+
+  private addPrivateEvent(room: ServerRoom, playerId: string, ev: PrivateEvent): void {
+    const list = room.privateEvents.get(playerId) ?? [];
+    list.push(ev);
+    if (list.length > 50) list.shift();
+    room.privateEvents.set(playerId, list);
+  }
+
+  /**
+   * Authoritative server tick. Strictly respects pause state.
+   */
+  public tick(now = Date.now()): void {
+    for (const room of this.roomsById.values()) {
+      this.tickRoom(room, now);
+    }
+  }
+
+  private tickRoom(room: ServerRoom, now: number): void {
+    if (!isMatchActive(room.phase)) return;
+    if (room.pause.isPaused) return; // HARD GUARANTEE: nothing ticks while paused!
+
+    if (room.phase === 'NIGHT_ACTIONS') {
+        const shouldAdvanceStep =
+          (room.pendingAdvanceAfterSubmitTimer && now >= room.pendingAdvanceAfterSubmitTimer) ||
+          (room.nightStepDeadlineAt && now >= room.nightStepDeadlineAt);
+
+        if (shouldAdvanceStep) {
+          room.pendingAdvanceAfterSubmitTimer = null;
+          room.nightQueueIndex += 1;
+          room.nightPulseCounter += 1;
+
+          if (room.nightQueueIndex >= room.nightQueue.length) {
+            this.enterNightResolution(room, now);
+          } else {
+            room.nightStepDeadlineAt = now + room.settings.nightActionDurationSec * 1000;
+            this.pushNarrator(
+              room,
+              buildNeutralNightActionNarration(
+                this.nextId('nar'),
+                room.dayNumber,
+                room.nightPulseCounter
+              )
+            );
+            this.emit(room);
+          }
+        }
+        return;
+      }
+
+      if (!room.phaseDeadlineAt || now < room.phaseDeadlineAt) return;
+
+      switch (room.phase) {
+        case 'ROLE_ASSIGNMENT':
+          this.enterNightIntro(room, now);
+          break;
+        case 'NIGHT_INTRO':
+          this.enterNightActions(room, now);
+          break;
+        case 'MORNING_ANNOUNCEMENT':
+          this.checkVictoryAfterMorning(room, now);
+          break;
+        case 'DISCUSSION':
+          this.enterVoting(room, now);
+          break;
+        case 'VOTING':
+          this.enterExecution(room, now);
+          break;
+        case 'EXECUTION':
+          this.checkVictoryAfterExecution(room, now);
+          break;
+        default:
+          break;
+      }
+  }
+
+  private enterNightIntro(room: ServerRoom, now: number): void {
+    assertTransition(room.phase, 'NIGHT_INTRO');
+    room.phase = 'NIGHT_INTRO';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = now + room.settings.nightIntroDurationSec * 1000;
+    room.nightActions = [];
+    room.nightSilenceIds = new Set();
+    room.cameFromMorning = false;
+    this.pushNarrator(room, buildNightIntroNarration(this.nextId('nar'), room.dayNumber));
+    this.emit(room);
+  }
+
+  private enterNightActions(room: ServerRoom, now: number): void {
+    assertTransition(room.phase, 'NIGHT_ACTIONS');
+    room.phase = 'NIGHT_ACTIONS';
+    room.phaseStartedAt = now;
+    room.nightQueue = this.buildNightQueue(room);
+    room.nightQueueIndex = 0;
+    room.nightPulseCounter += 1;
+    room.pendingAdvanceAfterSubmitTimer = null;
+
+    if (room.nightQueue.length === 0) {
+      this.enterNightResolution(room, now);
+      return;
+    }
+
+    const totalEstimateMs =
+      room.nightQueue.length * room.settings.nightActionDurationSec * 1000;
+    room.phaseDeadlineAt = now + totalEstimateMs;
+    room.nightStepDeadlineAt = now + room.settings.nightActionDurationSec * 1000;
+
+    this.pushNarrator(
+      room,
+      buildNeutralNightActionNarration(this.nextId('nar'), room.dayNumber, room.nightPulseCounter)
+    );
+    this.emit(room);
+  }
+
+  private enterNightResolution(room: ServerRoom, now: number): void {
+    assertTransition(room.phase, 'NIGHT_RESOLUTION');
+    room.phase = 'NIGHT_RESOLUTION';
+    room.nightStepDeadlineAt = null;
+    room.pendingAdvanceAfterSubmitTimer = null;
+
+    const resolution = resolveNight({
+      nightNumber: room.dayNumber,
+      players: Array.from(room.players.values()).map((p) => ({
+        id: p.id,
+        name: p.name,
+        isAlive: p.isAlive,
+      })),
+      roles: room.roles,
+      actions: room.nightActions,
+      revealRoleOnElimination: room.settings.revealRoleOnElimination,
+      lastNightClueFallback: room.lastNightSummaryClue,
+      now,
+    });
+
+    room.lastNightSummaryClue = resolution.lastNightSummaryClue;
+    room.nightSilenceIds = resolution.silencedPlayerIds;
+
+    // Apply deaths
+    for (const d of resolution.deaths) {
+      const target = room.players.get(d.playerId);
+      const rec = room.roles.get(d.playerId);
+      if (!target) continue;
+      target.isAlive = false;
+      target.eliminationReason = d.reason;
+      target.eliminatedDay = room.dayNumber;
+      if (room.settings.revealRoleOnElimination && rec) {
+        target.revealedRole = rec.roleId;
+        target.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
+      }
+    }
+
+    // Deliver private results strictly to authorized recipients
+    for (const [playerId, events] of resolution.privateEventsByPlayer.entries()) {
+      for (const ev of events) {
+        this.addPrivateEvent(room, playerId, ev);
+      }
+    }
+
+    // Handle Assassin leadership succession silently
+    const aliveIds = new Set(
+      Array.from(room.players.values())
+        .filter((p) => p.isAlive)
+        .map((p) => p.id)
+    );
+    const promotedId = maybePromoteAssassin({ roles: room.roles, alivePlayerIds: aliveIds });
+    if (promotedId) {
+      this.addPrivateEvent(room, promotedId, {
+        id: this.nextId('pe'),
+        type: 'promotion',
+        title: 'Succession',
+        message: 'The former Assassin has fallen. You now command the Imposter faction.',
+        nightNumber: room.dayNumber,
+        timestamp: now,
+      });
+    }
+
+    // Move directly to MORNING_ANNOUNCEMENT
+    assertTransition('NIGHT_RESOLUTION', 'MORNING_ANNOUNCEMENT');
+    room.phase = 'MORNING_ANNOUNCEMENT';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = now + room.settings.morningDurationSec * 1000;
+    room.cameFromMorning = true;
+
+    this.pushNarrator(
+      room,
+      buildMorningAnnouncementNarration(
+        this.nextId('nar'),
+        room.dayNumber,
+        resolution.deaths.map((d) => ({
+          name: d.playerName,
+          revealedRoleName: d.revealedRoleName,
+          reason: d.reason,
+        }))
+      )
+    );
+    this.emit(room);
+  }
+
+  private checkVictoryAfterMorning(room: ServerRoom, now: number): void {
+    const result = evaluateVictory({
+      players: Array.from(room.players.values()),
+      roles: room.roles,
+      priorIndependentWinners: room.independentWinners,
+    });
+    room.independentWinners = result.independentWinners;
+
+    if (result.isGameOver) {
+      this.finalizeGameOver(room, result, now);
+      return;
+    }
+
+    assertTransition('MORNING_ANNOUNCEMENT', 'DISCUSSION');
+    room.phase = 'DISCUSSION';
+    room.cameFromMorning = false;
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = now + room.settings.discussionDurationSec * 1000;
+    this.pushNarrator(room, buildDiscussionNarration(this.nextId('nar'), room.dayNumber));
+    this.emit(room);
+  }
+
+  private enterVoting(room: ServerRoom, now: number): void {
+    assertTransition(room.phase, 'VOTING');
+    room.phase = 'VOTING';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = now + room.settings.votingDurationSec * 1000;
+    room.votes = new Map();
+    room.lastVoteSummary = undefined;
+    this.pushNarrator(room, buildVotingNarration(this.nextId('nar'), room.dayNumber));
+    this.emit(room);
+  }
+
+  private enterExecution(room: ServerRoom, now: number): void {
+    assertTransition(room.phase, 'EXECUTION');
+    room.phase = 'EXECUTION';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = now + room.settings.executionDurationSec * 1000;
+
+    const aliveIds = new Set(
+      Array.from(room.players.values())
+        .filter((p) => p.isAlive)
+        .map((p) => p.id)
+    );
+    const tally = tallyVotes({
+      votes: Array.from(room.votes.values()),
+      alivePlayerIds: aliveIds,
+      tieEliminatesNobody: room.settings.tieEliminatesNobody,
+    });
+
+    let eliminatedInfo: {
+      name: string;
+      revealedRoleName?: string;
+      revealedFaction?: Faction;
+    } | null = null;
+
+    if (tally.eliminatedPlayerId) {
+      const victim = room.players.get(tally.eliminatedPlayerId);
+      const rec = room.roles.get(tally.eliminatedPlayerId);
+      if (victim && rec) {
+        victim.isAlive = false;
+        victim.eliminationReason = 'day_vote';
+        victim.eliminatedDay = room.dayNumber;
+        if (room.settings.revealRoleOnElimination) {
+          victim.revealedRole = rec.roleId;
+          victim.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
+        }
+        eliminatedInfo = {
+          name: victim.name,
+          revealedRoleName: room.settings.revealRoleOnElimination
+            ? ROLE_REGISTRY[rec.roleId].name
+            : undefined,
+          revealedFaction: room.settings.revealRoleOnElimination
+            ? ROLE_REGISTRY[rec.roleId].faction
+            : undefined,
+        };
+      }
+    }
+
+    room.lastVoteSummary = {
+      eliminatedPlayerId: tally.eliminatedPlayerId,
+      eliminatedPlayerName: eliminatedInfo?.name ?? null,
+      revealedRoleName: eliminatedInfo?.revealedRoleName,
+      revealedFaction: eliminatedInfo?.revealedFaction,
+      wasTie: tally.wasTie,
+      totalVotes: tally.totalVotes,
+      abstainCount: tally.abstainCount,
+    };
+
+    // Check independent Joker / Executioner objectives right after daytime elimination
+    const victoryCheck = evaluateVictory({
+      players: Array.from(room.players.values()),
+      roles: room.roles,
+      votedOutPlayerId: tally.eliminatedPlayerId,
+      priorIndependentWinners: room.independentWinners,
+    });
+    room.independentWinners = victoryCheck.independentWinners;
+
+    if (victoryCheck.jokerJustWonPlayerId) {
+      this.addPrivateEvent(room, victoryCheck.jokerJustWonPlayerId, {
+        id: this.nextId('pe'),
+        type: 'victory_status',
+        title: 'Last Laugh Achieved',
+        message: 'The council voted you out. You have fulfilled your independent objective.',
+        nightNumber: room.dayNumber,
+        timestamp: now,
+      });
+    }
+
+    // Check Assassin succession after daytime vote
+    const newAliveIds = new Set(
+      Array.from(room.players.values())
+        .filter((p) => p.isAlive)
+        .map((p) => p.id)
+    );
+    const promotedId = maybePromoteAssassin({ roles: room.roles, alivePlayerIds: newAliveIds });
+    if (promotedId) {
+      this.addPrivateEvent(room, promotedId, {
+        id: this.nextId('pe'),
+        type: 'promotion',
+        title: 'Succession',
+        message: 'The former Assassin was eliminated. You now command the Imposter faction.',
+        nightNumber: room.dayNumber,
+        timestamp: now,
+      });
+    }
+
+    this.pushNarrator(
+      room,
+      buildExecutionNarration(this.nextId('nar'), room.dayNumber, eliminatedInfo, tally.wasTie)
+    );
+    this.emit(room);
+  }
+
+  private checkVictoryAfterExecution(room: ServerRoom, now: number): void {
+    const result = evaluateVictory({
+      players: Array.from(room.players.values()),
+      roles: room.roles,
+      priorIndependentWinners: room.independentWinners,
+    });
+    room.independentWinners = result.independentWinners;
+
+    if (result.isGameOver) {
+      this.finalizeGameOver(room, result, now);
+      return;
+    }
+
+    room.dayNumber += 1;
+    this.enterNightIntro(room, now);
+  }
+
+  private finalizeGameOver(
+    room: ServerRoom,
+    result: ReturnType<typeof evaluateVictory>,
+    now: number
+  ): void {
+    room.phase = 'GAME_OVER';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = null;
+    room.nightStepDeadlineAt = null;
+    room.pendingAdvanceAfterSubmitTimer = null;
+    room.pause = createInitialPauseRecord();
+
+    // Reveal all identities strictly at GAME_OVER
+    for (const p of room.players.values()) {
+      const rec = room.roles.get(p.id);
+      if (rec) {
+        p.revealedRole = rec.roleId;
+        p.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
+      }
+    }
+
+    room.victory = buildVictorySummary({
+      players: Array.from(room.players.values()),
+      roles: room.roles,
+      result,
+      totalDays: room.dayNumber,
+      endedAt: now,
+    });
+    this.pushNarrator(
+      room,
+      buildGameOverNarration(this.nextId('nar'), result.winningFaction, result.reason, room.dayNumber)
+    );
+    this.emit(room);
+  }
+
+  private toPublicPlayer(p: ServerPlayer): PublicPlayer {
+    const pub: PublicPlayer = {
+      id: p.id,
+      name: p.name,
+      avatar: p.avatar,
+      isHost: p.isHost,
+      isReady: p.isReady,
+      isAlive: p.isAlive,
+      isConnected: p.isConnected,
+      seatIndex: p.seatIndex,
+      joinedAt: p.joinedAt,
+    };
+    if (p.revealedRole) pub.revealedRole = p.revealedRole;
+    if (p.revealedFaction) pub.revealedFaction = p.revealedFaction;
+    if (p.eliminationReason) pub.eliminationReason = p.eliminationReason;
+    if (p.eliminatedDay !== undefined) pub.eliminatedDay = p.eliminatedDay;
+    return pub;
+  }
+
+  /**
+   * Builds a strictly privacy-isolated ClientGameState tailored for one specific viewer.
+   * NO secret role, NO active night actor, NO unauthorized chat, NO individual vote leaks!
+   */
+  public buildClientState(
+    room: ServerRoom,
+    player: ServerPlayer | null,
+    isDisplayMode: boolean,
+    now = Date.now()
+  ): ClientGameState {
+    const players = Array.from(room.players.values())
+      .sort((a, b) => a.seatIndex - b.seatIndex)
+      .map((p) => this.toPublicPlayer(p));
+
+    const self = player ? this.toPublicPlayer(player) : null;
+
+    // Private role ONLY for self, NEVER in Lobby, NEVER for Display mode, NEVER for other players
+    let privateRole: PrivateRolePayload | null = null;
+    if (player && !isDisplayMode && room.phase !== 'LOBBY') {
+      const rec = room.roles.get(player.id);
+      if (rec) {
+        const def = ROLE_REGISTRY[rec.roleId];
+        privateRole = {
+          roleId: rec.roleId,
+          roleName: def.name,
+          faction: def.faction,
+          description: def.description,
+          abilityName: def.abilityName,
+          abilityDescription: def.abilityDescription,
+          winCondition: def.winCondition,
+          specialInstructions: def.specialInstructions,
+          usesRemaining: rec.usesRemaining,
+          lastProtectedTargetId: rec.lastProtectedTargetId,
+          silencedThisNight: room.nightSilenceIds.has(player.id),
+          promotedToAssassin: rec.promotedToAssassin,
+        };
+        if (rec.instinctCardId) {
+          const card = INSTINCT_CARD_REGISTRY[rec.instinctCardId];
+          privateRole.instinctCard = {
+            id: card.id,
+            name: card.name,
+            description: card.description,
+            used: rec.instinctCardUsed,
+          };
+        }
+        if (rec.executionerTargetId) {
+          privateRole.executionerTargetId = rec.executionerTargetId;
+          privateRole.executionerTargetName = room.players.get(rec.executionerTargetId)?.name;
+        }
+        if (def.faction === 'imposter') {
+          privateRole.fellowImposters = Array.from(room.players.values())
+            .filter((other) => {
+              if (other.id === player.id) return false;
+              const oRec = room.roles.get(other.id);
+              return oRec && ROLE_REGISTRY[oRec.roleId].faction === 'imposter';
+            })
+            .map((other) => {
+              const oRec = room.roles.get(other.id)!;
+              return {
+                id: other.id,
+                name: other.name,
+                roleId: oRec.roleId,
+                roleName: ROLE_REGISTRY[oRec.roleId].name,
+                isAlive: other.isAlive,
+              };
+            });
+        }
+      }
+    }
+
+    // Active private night prompt ONLY for the currently queued actor
+    let activePrompt: PrivateActionPrompt | null = null;
+    if (
+      player &&
+      !isDisplayMode &&
+      player.isAlive &&
+      room.phase === 'NIGHT_ACTIONS' &&
+      !room.pause.isPaused
+    ) {
+      const current = room.nightQueue[room.nightQueueIndex];
+      if (current && current.actorId === player.id) {
+        const rec = room.roles.get(player.id);
+        if (rec) {
+          const alreadySubmitted = room.nightActions.find(
+            (a) =>
+              a.nightNumber === room.dayNumber &&
+              a.actorId === player.id &&
+              a.actionType === current.actionType
+          );
+
+          if (current.actionType === 'role_ability') {
+            const def = ROLE_REGISTRY[rec.roleId];
+            const eligibleTargets = Array.from(room.players.values())
+              .filter((t) => {
+                if (def.targetRequirement === 'dead_any') return !t.isAlive;
+                if (!t.isAlive) return false;
+                if (def.targetRequirement === 'alive_other' && t.id === player.id) return false;
+                if (def.noConsecutiveRepeat && rec.lastProtectedTargetId === t.id) return false;
+                return true;
+              })
+              .sort((a, b) => a.seatIndex - b.seatIndex)
+              .map((t) => ({ id: t.id, name: t.name, avatar: t.avatar }));
+
+            activePrompt = {
+              promptId: current.promptId,
+              nightNumber: room.dayNumber,
+              actionType: 'role_ability',
+              roleId: rec.roleId,
+              title: def.abilityName,
+              instruction: def.abilityDescription,
+              deadlineAt: room.nightStepDeadlineAt,
+              eligibleTargets,
+              requiresTarget: def.targetRequirement !== 'none',
+              allowsSkip: true,
+              submitted: Boolean(alreadySubmitted),
+              submittedTargetId: alreadySubmitted?.targetId ?? null,
+            };
+          } else if (current.actionType === 'instinct_card' && rec.instinctCardId) {
+            const card = INSTINCT_CARD_REGISTRY[rec.instinctCardId];
+            const eligibleTargets = card.requiresTarget
+              ? Array.from(room.players.values())
+                  .filter((t) => t.isAlive && t.id !== player.id)
+                  .sort((a, b) => a.seatIndex - b.seatIndex)
+                  .map((t) => ({ id: t.id, name: t.name, avatar: t.avatar }))
+              : [];
+
+            activePrompt = {
+              promptId: current.promptId,
+              nightNumber: room.dayNumber,
+              actionType: 'instinct_card',
+              instinctCardId: card.id,
+              title: `Instinct Card · ${card.name}`,
+              instruction: card.description,
+              deadlineAt: room.nightStepDeadlineAt,
+              eligibleTargets,
+              requiresTarget: card.requiresTarget,
+              allowsSkip: true,
+              allowMessage: card.id === 'anonymous_tip',
+              submitted: Boolean(alreadySubmitted),
+              submittedTargetId: alreadySubmitted?.targetId ?? null,
+            };
+          }
+        }
+      }
+    }
+
+    // Isolated chat channels
+    const allowedChatChannels = this.getAllowedReadChatChannels(room, player);
+    const chat: Record<ChatChannel, ChatMessageDTO[]> = {
+      lobby: allowedChatChannels.includes('lobby') ? room.chat.lobby : [],
+      public: allowedChatChannels.includes('public') ? room.chat.public : [],
+      imposter: allowedChatChannels.includes('imposter') ? room.chat.imposter : [],
+      ghost: allowedChatChannels.includes('ghost') ? room.chat.ghost : [],
+    };
+
+    // Pause permissions strictly computed on server
+    const initiatorConnected = room.pause.pausedByPlayerId
+      ? room.players.get(room.pause.pausedByPlayerId)?.isConnected ?? false
+      : false;
+
+    const pauseDTO = {
+      isPaused: room.pause.isPaused,
+      pausedByPlayerId: room.pause.pausedByPlayerId,
+      pausedByName: room.pause.pausedByName,
+      pausedAt: room.pause.pausedAt,
+      pausedFromPhase: room.pause.pausedFromPhase,
+      pausedRemainingMs: room.pause.pausedRemainingMs,
+      pauseVersion: room.pause.pauseVersion,
+      canResume: player
+        ? canPlayerResume({ pause: room.pause, playerId: player.id, isHost: player.isHost })
+        : false,
+      initiatorConnected,
+    };
+
+    // Secret voting status (NEVER reveals who voted for whom)
+    let voteStatus: VoteStatusDTO | null = null;
+    if (room.phase === 'VOTING' || room.phase === 'EXECUTION' || room.phase === 'GAME_OVER') {
+      const aliveCount = Array.from(room.players.values()).filter((p) => p.isAlive).length;
+      const myVote = player ? room.votes.get(player.id) : undefined;
+      const rec = player ? room.roles.get(player.id) : undefined;
+      voteStatus = {
+        votingOpen: room.phase === 'VOTING' && !room.pause.isPaused,
+        myVoteTargetId: myVote?.targetId ?? null,
+        hasVoted: Boolean(myVote),
+        votesCastCount: room.votes.size,
+        eligibleVotersCount: aliveCount,
+        voteWeight: rec ? ROLE_REGISTRY[rec.roleId].voteWeight : 1,
+        tallySummary: room.phase !== 'VOTING' ? room.lastVoteSummary : undefined,
+      };
+    }
+
+    return {
+      roomCode: room.code,
+      roomId: room.id,
+      phase: room.phase,
+      dayNumber: room.dayNumber,
+      revision: room.revision,
+      serverTime: now,
+      phaseStartedAt: room.phaseStartedAt,
+      phaseDeadlineAt: room.pause.isPaused ? null : room.phaseDeadlineAt,
+      isDisplayMode,
+      settings: room.settings,
+      players,
+      self,
+      pause: pauseDTO,
+      narrator: room.narrator,
+      narratorHistory: room.narratorHistory,
+      privateRole,
+      activePrompt,
+      privateEvents: player && !isDisplayMode ? room.privateEvents.get(player.id) ?? [] : [],
+      voteStatus,
+      allowedChatChannels,
+      chat,
+      victory: room.phase === 'GAME_OVER' ? room.victory : null,
+      // Neutral boolean ONLY for the player who owns activePrompt (never exposed for others!)
+      hasNightActionPending: Boolean(activePrompt && !activePrompt.submitted),
+    };
+  }
+}
+
+export const canPauseNow = canPauseInPhase;
