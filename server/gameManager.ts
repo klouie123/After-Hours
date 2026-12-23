@@ -1651,6 +1651,11 @@ export class AfterHoursGameManager {
   }
 
   private checkVictoryAfterMorning(room: ServerRoom, now: number): void {
+    assertTransition(room.phase, 'VICTORY_CHECK');
+    room.phase = 'VICTORY_CHECK';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = null;
+
     const result = evaluateVictory({
       players: Array.from(room.players.values()),
       roles: room.roles,
@@ -1659,11 +1664,12 @@ export class AfterHoursGameManager {
     room.independentWinners = result.independentWinners;
 
     if (result.isGameOver) {
+      assertTransition('VICTORY_CHECK', 'GAME_OVER');
       this.finalizeGameOver(room, result, now);
       return;
     }
 
-    assertTransition('MORNING_ANNOUNCEMENT', 'DISCUSSION');
+    assertTransition('VICTORY_CHECK', 'DISCUSSION');
     room.phase = 'DISCUSSION';
     room.cameFromMorning = false;
     room.phaseStartedAt = now;
@@ -1785,6 +1791,11 @@ export class AfterHoursGameManager {
   }
 
   private checkVictoryAfterExecution(room: ServerRoom, now: number): void {
+    assertTransition(room.phase, 'VICTORY_CHECK');
+    room.phase = 'VICTORY_CHECK';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = null;
+
     const result = evaluateVictory({
       players: Array.from(room.players.values()),
       roles: room.roles,
@@ -1793,12 +1804,21 @@ export class AfterHoursGameManager {
     room.independentWinners = result.independentWinners;
 
     if (result.isGameOver) {
+      assertTransition('VICTORY_CHECK', 'GAME_OVER');
       this.finalizeGameOver(room, result, now);
       return;
     }
 
     room.dayNumber += 1;
-    this.enterNightIntro(room, now);
+    assertTransition('VICTORY_CHECK', 'NIGHT_INTRO');
+    room.phase = 'NIGHT_INTRO';
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = now + room.settings.nightIntroDurationSec * 1000;
+    room.nightActions = [];
+    room.nightSilenceIds = new Set();
+    room.cameFromMorning = false;
+    this.pushNarrator(room, buildNightIntroNarration(this.nextId('nar'), room.dayNumber));
+    this.emit(room);
   }
 
   private finalizeGameOver(
@@ -1806,6 +1826,7 @@ export class AfterHoursGameManager {
     result: ReturnType<typeof evaluateVictory>,
     now: number
   ): void {
+    assertTransition(room.phase, 'GAME_OVER');
     room.phase = 'GAME_OVER';
     room.phaseStartedAt = now;
     room.phaseDeadlineAt = null;

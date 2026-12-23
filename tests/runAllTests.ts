@@ -2156,6 +2156,64 @@ test('Atomic archive deletion decrements stats safely, blocks cross-user/repeat/
   );
 });
 
+test('Execution and Morning phase transition regression: routes through VICTORY_CHECK to NIGHT_INTRO, DISCUSSION, or GAME_OVER', () => {
+  const gm = new AfterHoursGameManager();
+
+  // 1. Nonterminal execution -> VICTORY_CHECK -> NIGHT_INTRO
+  const r1 = gm.createRoom({ hostName: 'Host1', hostAvatar: 'lantern', preset: 6 });
+  for (let i = 2; i <= 6; i++) { gm.joinRoom({ roomCode: r1.room.code, name: `R1P${i}`, avatar: 'mask' }); }
+  const s1 = gm.authenticateToken(r1.room.code, r1.sessionToken)!;
+  assert.equal(gm.startMatch(s1).ok, true);
+  r1.room.phase = 'EXECUTION';
+  r1.room.phaseStartedAt = Date.now() - 10000;
+  r1.room.phaseDeadlineAt = Date.now() - 1;
+  gm.tick();
+  assert.equal(r1.room.phase, 'NIGHT_INTRO');
+
+  // 2. Terminal execution -> VICTORY_CHECK -> GAME_OVER
+  const r2 = gm.createRoom({ hostName: 'Host2', hostAvatar: 'lantern', preset: 6 });
+  for (let i = 2; i <= 6; i++) { gm.joinRoom({ roomCode: r2.room.code, name: `R2P${i}`, avatar: 'mask' }); }
+  const s2 = gm.authenticateToken(r2.room.code, r2.sessionToken)!;
+  assert.equal(gm.startMatch(s2).ok, true);
+  r2.room.phase = 'EXECUTION';
+  r2.room.phaseStartedAt = Date.now() - 10000;
+  r2.room.phaseDeadlineAt = Date.now() - 1;
+  for (const [id, rec] of r2.room.roles.entries()) {
+    if (ROLE_REGISTRY[rec.roleId].faction === 'imposter') {
+      r2.room.players.get(id)!.isAlive = false;
+    }
+  }
+  gm.tick();
+  assert.equal(r2.room.phase, 'GAME_OVER');
+
+  // 3. Nonterminal morning -> VICTORY_CHECK -> DISCUSSION
+  const r3 = gm.createRoom({ hostName: 'Host3', hostAvatar: 'lantern', preset: 6 });
+  for (let i = 2; i <= 6; i++) { gm.joinRoom({ roomCode: r3.room.code, name: `R3P${i}`, avatar: 'mask' }); }
+  const s3 = gm.authenticateToken(r3.room.code, r3.sessionToken)!;
+  assert.equal(gm.startMatch(s3).ok, true);
+  r3.room.phase = 'MORNING_ANNOUNCEMENT';
+  r3.room.phaseStartedAt = Date.now() - 10000;
+  r3.room.phaseDeadlineAt = Date.now() - 1;
+  gm.tick();
+  assert.equal(r3.room.phase, 'DISCUSSION');
+
+  // 4. Terminal morning -> VICTORY_CHECK -> GAME_OVER
+  const r4 = gm.createRoom({ hostName: 'Host4', hostAvatar: 'lantern', preset: 6 });
+  for (let i = 2; i <= 6; i++) { gm.joinRoom({ roomCode: r4.room.code, name: `R4P${i}`, avatar: 'mask' }); }
+  const s4 = gm.authenticateToken(r4.room.code, r4.sessionToken)!;
+  assert.equal(gm.startMatch(s4).ok, true);
+  r4.room.phase = 'MORNING_ANNOUNCEMENT';
+  r4.room.phaseStartedAt = Date.now() - 10000;
+  r4.room.phaseDeadlineAt = Date.now() - 1;
+  for (const [id, rec] of r4.room.roles.entries()) {
+    if (ROLE_REGISTRY[rec.roleId].faction === 'imposter') {
+      r4.room.players.get(id)!.isAlive = false;
+    }
+  }
+  gm.tick();
+  assert.equal(r4.room.phase, 'GAME_OVER');
+});
+
 (async () => {
   for (const item of queue) {
     await item.fn();

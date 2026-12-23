@@ -870,7 +870,7 @@ var ALLOWED_TRANSITIONS = {
   DISCUSSION: ["VOTING"],
   VOTING: ["EXECUTION"],
   EXECUTION: ["VICTORY_CHECK"],
-  VICTORY_CHECK: ["GAME_OVER", "NIGHT_INTRO"],
+  VICTORY_CHECK: ["GAME_OVER", "NIGHT_INTRO", "DISCUSSION"],
   GAME_OVER: ["LOBBY"]
 };
 function canTransition(from, to) {
@@ -2634,6 +2634,10 @@ var AfterHoursGameManager = class {
     this.emit(room);
   }
   checkVictoryAfterMorning(room, now) {
+    assertTransition(room.phase, "VICTORY_CHECK");
+    room.phase = "VICTORY_CHECK";
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = null;
     const result = evaluateVictory({
       players: Array.from(room.players.values()),
       roles: room.roles,
@@ -2641,10 +2645,11 @@ var AfterHoursGameManager = class {
     });
     room.independentWinners = result.independentWinners;
     if (result.isGameOver) {
+      assertTransition("VICTORY_CHECK", "GAME_OVER");
       this.finalizeGameOver(room, result, now);
       return;
     }
-    assertTransition("MORNING_ANNOUNCEMENT", "DISCUSSION");
+    assertTransition("VICTORY_CHECK", "DISCUSSION");
     room.phase = "DISCUSSION";
     room.cameFromMorning = false;
     room.phaseStartedAt = now;
@@ -2741,6 +2746,10 @@ var AfterHoursGameManager = class {
     this.emit(room);
   }
   checkVictoryAfterExecution(room, now) {
+    assertTransition(room.phase, "VICTORY_CHECK");
+    room.phase = "VICTORY_CHECK";
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = null;
     const result = evaluateVictory({
       players: Array.from(room.players.values()),
       roles: room.roles,
@@ -2748,13 +2757,23 @@ var AfterHoursGameManager = class {
     });
     room.independentWinners = result.independentWinners;
     if (result.isGameOver) {
+      assertTransition("VICTORY_CHECK", "GAME_OVER");
       this.finalizeGameOver(room, result, now);
       return;
     }
     room.dayNumber += 1;
-    this.enterNightIntro(room, now);
+    assertTransition("VICTORY_CHECK", "NIGHT_INTRO");
+    room.phase = "NIGHT_INTRO";
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = now + room.settings.nightIntroDurationSec * 1e3;
+    room.nightActions = [];
+    room.nightSilenceIds = /* @__PURE__ */ new Set();
+    room.cameFromMorning = false;
+    this.pushNarrator(room, buildNightIntroNarration(this.nextId("nar"), room.dayNumber));
+    this.emit(room);
   }
   finalizeGameOver(room, result, now) {
+    assertTransition(room.phase, "GAME_OVER");
     room.phase = "GAME_OVER";
     room.phaseStartedAt = now;
     room.phaseDeadlineAt = null;
