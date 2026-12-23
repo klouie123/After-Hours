@@ -41,6 +41,10 @@
     font-family: var(--font-serif);
     text-wrap: balance;
   }
+  button,
+  a {
+    touch-action: manipulation;
+  }
 }
 
 /* Cinematic card perspective & flip */
@@ -87,13 +91,34 @@
   }
 }
 
-/* Subtle mobile safe area helpers */
+/* Android & iOS safe area helpers */
 .pb-safe {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }
 
 .pt-safe {
   padding-top: max(0.5rem, env(safe-area-inset-top));
+}
+
+.px-safe {
+  padding-left: max(1rem, env(safe-area-inset-left));
+  padding-right: max(1rem, env(safe-area-inset-right));
+}
+
+.pb-mobile-nav {
+  padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+}
+
+/* Compact chrome on short mobile landscape screens */
+@media (orientation: landscape) and (max-height: 520px) {
+  .landscape-compact-card {
+    min-height: 220px !important;
+    padding: 1rem !important;
+  }
+
+  .landscape-compact-role {
+    min-height: 300px !important;
+  }
 }
 
 /* Subtle film grain overlay (non-blocking, compositor only) */

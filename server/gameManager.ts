@@ -167,6 +167,12 @@ export interface AuthSession {
 
 export type BroadcastListener = (room: ServerRoom) => void;
 
+export const DEFAULT_HOST_DISCONNECT_GRACE_MS = 60_000;
+
+export interface GameManagerOptions {
+  hostDisconnectGraceMs?: number;
+}
+
 export class AfterHoursGameManager {
   private roomsById = new Map<string, ServerRoom>();
   private roomIdByCode = new Map<string, string>();
@@ -176,9 +182,19 @@ export class AfterHoursGameManager {
   private persistence: PersistenceRepository | null;
   private writeChains = new Map<string, Promise<void>>();
   private lastPersistError: string | null = null;
+  private readonly hostDisconnectGraceMs: number;
 
-  constructor(persistence?: PersistenceRepository | null) {
+  constructor(persistence?: PersistenceRepository | null, options?: GameManagerOptions) {
     this.persistence = persistence ?? null;
+    const envGrace = Number(process.env.HOST_DISCONNECT_GRACE_MS);
+    const configured =
+      options?.hostDisconnectGraceMs ??
+      (Number.isFinite(envGrace) && envGrace > 0 ? envGrace : DEFAULT_HOST_DISCONNECT_GRACE_MS);
+    this.hostDisconnectGraceMs = Math.max(0, configured);
+  }
+
+  public getHostDisconnectGraceMs(): number {
+    return this.hostDisconnectGraceMs;
   }
 
   public getPersistenceMode(): 'supabase' | 'memory' | 'none' {
@@ -739,28 +755,125 @@ export class AfterHoursGameManager {
     if (!target) return { ok: false, status: 404, error: 'Player not found.' };
     if (target.id === session.player.id) return { ok: true };
 
-    session.player.isHost = false;
-    target.isHost = true;
-    session.room.hostDisconnectedAt = null;
+    for (const p of session.room.players.values()) {
+      p.isHost = p.id === target.id;
+    }
+    session.room.hostDisconnectedAt = target.isConnected ? null : Date.now();
     this.emit(session.room);
     return { ok: true };
   }
 
+  /**
+   * Updates live socket connectivity without prematurely transferring host ownership.
+   * Backgrounding a browser tab or suffering a transient network drop starts a grace timer
+   * instead of immediately migrating host away from the returning owner.
+   */
   public markConnection(session: AuthSession, connected: boolean, now = Date.now()): void {
     if (!session.player) return;
     const room = session.room;
+    const prevConnected = session.player.isConnected;
+    const prevHostDisconnectedAt = room.hostDisconnectedAt;
+
     session.player.isConnected = connected;
     session.player.lastSeenAt = now;
 
     if (!connected && session.player.isHost) {
-      room.hostDisconnectedAt = now;
-      // Deterministic host migration so room (and pause resume!) is never permanently locked
-      this.migrateHostDeterministically(room, session.player.id);
+      // Preserve earliest disconnect timestamp so repeated close events never extend grace indefinitely
+      room.hostDisconnectedAt = room.hostDisconnectedAt ?? now;
     } else if (connected && session.player.isHost) {
+      // Host returned before grace expiry — clear timer and retain ownership
       room.hostDisconnectedAt = null;
     }
 
+    const changed =
+      prevConnected !== connected || prevHostDisconnectedAt !== room.hostDisconnectedAt;
+    if (changed) {
+      this.emit(room);
+    }
+  }
+
+  /**
+   * Explicit user-initiated room departure (button press).
+   * Unlike tab backgrounding or transient WS drops, an explicit host departure
+   * immediately elects a new connected host deterministically.
+   */
+  public leaveRoom(
+    session: AuthSession,
+    now = Date.now()
+  ): { ok: true; migratedToHostId: string | null } {
+    if (!session.player) return { ok: true, migratedToHostId: null };
+    const room = session.room;
+    session.player.isConnected = false;
+    session.player.lastSeenAt = now;
+
+    let migratedToHostId: string | null = null;
+    if (session.player.isHost) {
+      const nextHost = this.migrateHostDeterministically(room, session.player.id);
+      if (nextHost) {
+        migratedToHostId = nextHost.id;
+      } else {
+        room.hostDisconnectedAt = room.hostDisconnectedAt ?? now;
+      }
+    }
+
     this.emit(room);
+    return { ok: true, migratedToHostId };
+  }
+
+  private checkHostGraceExpiry(room: ServerRoom, now: number): boolean {
+    const hosts = Array.from(room.players.values()).filter((p) => p.isHost);
+
+    // Defensive invariant repair: strictly one host whenever players exist
+    if (hosts.length > 1) {
+      const keep =
+        hosts
+          .slice()
+          .sort((a, b) => {
+            if (a.isConnected !== b.isConnected) return a.isConnected ? -1 : 1;
+            if (a.isAlive !== b.isAlive) return a.isAlive ? -1 : 1;
+            return a.joinedAt - b.joinedAt;
+          })[0] ?? hosts[0];
+      for (const p of room.players.values()) {
+        p.isHost = p.id === keep.id;
+      }
+      room.hostDisconnectedAt = keep.isConnected ? null : room.hostDisconnectedAt ?? now;
+      this.emit(room);
+      return true;
+    }
+
+    const host = hosts[0] ?? null;
+    if (!host) {
+      const elected = this.migrateHostDeterministically(room, '');
+      if (elected) {
+        this.emit(room);
+        return true;
+      }
+      return false;
+    }
+
+    if (host.isConnected) {
+      if (room.hostDisconnectedAt !== null) {
+        room.hostDisconnectedAt = null;
+        this.emit(room);
+        return true;
+      }
+      return false;
+    }
+
+    if (room.hostDisconnectedAt === null) {
+      return false;
+    }
+
+    if (now - room.hostDisconnectedAt < this.hostDisconnectGraceMs) {
+      return false;
+    }
+
+    const migrated = this.migrateHostDeterministically(room, host.id);
+    if (migrated) {
+      this.emit(room);
+      return true;
+    }
+    return false;
   }
 
   private migrateHostDeterministically(room: ServerRoom, departingHostId: string): ServerPlayer | null {
@@ -772,10 +885,10 @@ export class AfterHoursGameManager {
       });
     if (candidates.length === 0) return null;
 
-    const departing = room.players.get(departingHostId);
-    if (departing) departing.isHost = false;
     const nextHost = candidates[0];
-    nextHost.isHost = true;
+    for (const p of room.players.values()) {
+      p.isHost = p.id === nextHost.id;
+    }
     room.hostDisconnectedAt = null;
     return nextHost;
   }
@@ -1353,6 +1466,11 @@ export class AfterHoursGameManager {
   }
 
   private tickRoom(room: ServerRoom, now: number): void {
+    // Check host disconnect grace expiry even in LOBBY or while PAUSED so a genuinely
+    // departed host never permanently locks lobby start or pause resume.
+    // This NEVER advances phase timers, night queues, or game progression.
+    this.checkHostGraceExpiry(room, now);
+
     if (!isMatchActive(room.phase)) return;
     if (room.pause.isPaused) return; // HARD GUARANTEE: nothing ticks while paused!
 

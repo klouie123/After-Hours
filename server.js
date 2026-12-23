@@ -1438,8 +1438,9 @@ function safeTokenEqual(aHash, bHash) {
 function secureRandomFloat() {
   return crypto.randomBytes(4).readUInt32BE(0) / 4294967296;
 }
+var DEFAULT_HOST_DISCONNECT_GRACE_MS = 6e4;
 var AfterHoursGameManager = class {
-  constructor(persistence2) {
+  constructor(persistence2, options) {
     this.roomsById = /* @__PURE__ */ new Map();
     this.roomIdByCode = /* @__PURE__ */ new Map();
     this.listeners = /* @__PURE__ */ new Set();
@@ -1448,6 +1449,12 @@ var AfterHoursGameManager = class {
     this.writeChains = /* @__PURE__ */ new Map();
     this.lastPersistError = null;
     this.persistence = persistence2 ?? null;
+    const envGrace = Number(process.env.HOST_DISCONNECT_GRACE_MS);
+    const configured = options?.hostDisconnectGraceMs ?? (Number.isFinite(envGrace) && envGrace > 0 ? envGrace : DEFAULT_HOST_DISCONNECT_GRACE_MS);
+    this.hostDisconnectGraceMs = Math.max(0, configured);
+  }
+  getHostDisconnectGraceMs() {
+    return this.hostDisconnectGraceMs;
   }
   getPersistenceMode() {
     return this.persistence ? this.persistence.mode : "none";
@@ -1912,24 +1919,101 @@ var AfterHoursGameManager = class {
     const target = session.room.players.get(targetPlayerId);
     if (!target) return { ok: false, status: 404, error: "Player not found." };
     if (target.id === session.player.id) return { ok: true };
-    session.player.isHost = false;
-    target.isHost = true;
-    session.room.hostDisconnectedAt = null;
+    for (const p of session.room.players.values()) {
+      p.isHost = p.id === target.id;
+    }
+    session.room.hostDisconnectedAt = target.isConnected ? null : Date.now();
     this.emit(session.room);
     return { ok: true };
   }
+  /**
+   * Updates live socket connectivity without prematurely transferring host ownership.
+   * Backgrounding a browser tab or suffering a transient network drop starts a grace timer
+   * instead of immediately migrating host away from the returning owner.
+   */
   markConnection(session, connected, now = Date.now()) {
     if (!session.player) return;
     const room = session.room;
+    const prevConnected = session.player.isConnected;
+    const prevHostDisconnectedAt = room.hostDisconnectedAt;
     session.player.isConnected = connected;
     session.player.lastSeenAt = now;
     if (!connected && session.player.isHost) {
-      room.hostDisconnectedAt = now;
-      this.migrateHostDeterministically(room, session.player.id);
+      room.hostDisconnectedAt = room.hostDisconnectedAt ?? now;
     } else if (connected && session.player.isHost) {
       room.hostDisconnectedAt = null;
     }
+    const changed = prevConnected !== connected || prevHostDisconnectedAt !== room.hostDisconnectedAt;
+    if (changed) {
+      this.emit(room);
+    }
+  }
+  /**
+   * Explicit user-initiated room departure (button press).
+   * Unlike tab backgrounding or transient WS drops, an explicit host departure
+   * immediately elects a new connected host deterministically.
+   */
+  leaveRoom(session, now = Date.now()) {
+    if (!session.player) return { ok: true, migratedToHostId: null };
+    const room = session.room;
+    session.player.isConnected = false;
+    session.player.lastSeenAt = now;
+    let migratedToHostId = null;
+    if (session.player.isHost) {
+      const nextHost = this.migrateHostDeterministically(room, session.player.id);
+      if (nextHost) {
+        migratedToHostId = nextHost.id;
+      } else {
+        room.hostDisconnectedAt = room.hostDisconnectedAt ?? now;
+      }
+    }
     this.emit(room);
+    return { ok: true, migratedToHostId };
+  }
+  checkHostGraceExpiry(room, now) {
+    const hosts = Array.from(room.players.values()).filter((p) => p.isHost);
+    if (hosts.length > 1) {
+      const keep = hosts.slice().sort((a, b) => {
+        if (a.isConnected !== b.isConnected) return a.isConnected ? -1 : 1;
+        if (a.isAlive !== b.isAlive) return a.isAlive ? -1 : 1;
+        return a.joinedAt - b.joinedAt;
+      })[0] ?? hosts[0];
+      for (const p of room.players.values()) {
+        p.isHost = p.id === keep.id;
+      }
+      room.hostDisconnectedAt = keep.isConnected ? null : room.hostDisconnectedAt ?? now;
+      this.emit(room);
+      return true;
+    }
+    const host = hosts[0] ?? null;
+    if (!host) {
+      const elected = this.migrateHostDeterministically(room, "");
+      if (elected) {
+        this.emit(room);
+        return true;
+      }
+      return false;
+    }
+    if (host.isConnected) {
+      if (room.hostDisconnectedAt !== null) {
+        room.hostDisconnectedAt = null;
+        this.emit(room);
+        return true;
+      }
+      return false;
+    }
+    if (room.hostDisconnectedAt === null) {
+      return false;
+    }
+    if (now - room.hostDisconnectedAt < this.hostDisconnectGraceMs) {
+      return false;
+    }
+    const migrated = this.migrateHostDeterministically(room, host.id);
+    if (migrated) {
+      this.emit(room);
+      return true;
+    }
+    return false;
   }
   migrateHostDeterministically(room, departingHostId) {
     const candidates = Array.from(room.players.values()).filter((p) => p.id !== departingHostId && p.isConnected).sort((a, b) => {
@@ -1937,10 +2021,10 @@ var AfterHoursGameManager = class {
       return a.joinedAt - b.joinedAt;
     });
     if (candidates.length === 0) return null;
-    const departing = room.players.get(departingHostId);
-    if (departing) departing.isHost = false;
     const nextHost = candidates[0];
-    nextHost.isHost = true;
+    for (const p of room.players.values()) {
+      p.isHost = p.id === nextHost.id;
+    }
     room.hostDisconnectedAt = null;
     return nextHost;
   }
@@ -2396,6 +2480,7 @@ var AfterHoursGameManager = class {
     }
   }
   tickRoom(room, now) {
+    this.checkHostGraceExpiry(room, now);
     if (!isMatchActive(room.phase)) return;
     if (room.pause.isPaused) return;
     if (room.phase === "NIGHT_ACTIONS") {
@@ -3837,6 +3922,21 @@ app.post("/api/rooms/display", (req, res) => {
   });
 });
 app.post("/api/rooms/leave", (req, res) => {
+  const session = extractAuth(req, req.body?.roomCode);
+  if (session?.player) {
+    const leavingRoomId = session.room.id;
+    const leavingPlayerId = session.player.id;
+    manager.leaveRoom(session);
+    for (const client of Array.from(clients)) {
+      if (client.roomId === leavingRoomId && client.playerId === leavingPlayerId) {
+        clients.delete(client);
+        try {
+          client.ws.close(1e3, "Left room");
+        } catch {
+        }
+      }
+    }
+  }
   clearSessionCookies(req, res);
   return res.json({ ok: true });
 });
@@ -3949,9 +4049,15 @@ app.post("/api/game/advance", (req, res) => {
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });
 app.post("/api/game/reconnect", (req, res) => {
-  const session = requireAuth(req, res, req.body?.roomCode);
+  const requestedCode = typeof req.body?.roomCode === "string" ? req.body.roomCode.trim().toUpperCase() : void 0;
+  const session = requireAuth(req, res, requestedCode);
   if (!session) return;
   manager.markConnection(session, true);
+  const cookies = parseCookies(req.headers.cookie);
+  const activeToken = extractBearer(req) || cookies[SESSION_COOKIE];
+  if (activeToken) {
+    setSessionCookies(req, res, activeToken, session.room.code);
+  }
   return res.json({
     roomCode: session.room.code,
     state: manager.buildClientState(session.room, session.player, session.isDisplayMode)
@@ -3984,6 +4090,32 @@ var wss = new WebSocketServer({
     return done(true);
   }
 });
+var WS_HEARTBEAT_INTERVAL_MS = 25e3;
+var WS_STALE_TIMEOUT_MS = 75e3;
+var wsHeartbeatHandle = setInterval(() => {
+  const now = Date.now();
+  for (const client of Array.from(clients)) {
+    if (client.ws.readyState !== WebSocket.OPEN) {
+      clients.delete(client);
+      continue;
+    }
+    if (now - client.lastPongAt > WS_STALE_TIMEOUT_MS) {
+      try {
+        client.ws.terminate();
+      } catch {
+      }
+      continue;
+    }
+    try {
+      client.ws.ping();
+    } catch {
+    }
+  }
+}, WS_HEARTBEAT_INTERVAL_MS);
+wsHeartbeatHandle.unref?.();
+wss.on("close", () => {
+  clearInterval(wsHeartbeatHandle);
+});
 wss.on("connection", (ws, req) => {
   const cookies = parseCookies(req.headers.cookie);
   let activeClient = null;
@@ -3997,18 +4129,27 @@ wss.on("connection", (ws, req) => {
       ws.close(4401, "Unauthorized");
       return;
     }
+    const nextPlayerId = session.player?.id ?? null;
+    if (activeClient && activeClient.roomId === session.room.id && activeClient.playerId === nextPlayerId && activeClient.isDisplayMode === session.isDisplayMode) {
+      activeClient.lastPongAt = Date.now();
+      pushStateToSocket(activeClient);
+      return;
+    }
     if (activeClient) clients.delete(activeClient);
     activeClient = {
       ws,
       roomId: session.room.id,
-      playerId: session.player?.id ?? null,
+      playerId: nextPlayerId,
       isDisplayMode: session.isDisplayMode,
-      sessionToken: rawToken || cookies[SESSION_COOKIE] || ""
+      lastPongAt: Date.now()
     };
     clients.add(activeClient);
     manager.markConnection(session, true);
     pushStateToSocket(activeClient);
   };
+  ws.on("pong", () => {
+    if (activeClient) activeClient.lastPongAt = Date.now();
+  });
   if (cookies[SESSION_COOKIE]) {
     attachSession(cookies[SESSION_COOKIE], cookies[ROOM_COOKIE]);
   }
@@ -4018,6 +4159,7 @@ wss.on("connection", (ws, req) => {
       if (msg.type === "auth") {
         attachSession(msg.token, msg.roomCode);
       } else if (msg.type === "ping") {
+        if (activeClient) activeClient.lastPongAt = Date.now();
         ws.send(JSON.stringify({ type: "pong", serverTime: Date.now() }));
       }
     } catch {
@@ -4097,6 +4239,7 @@ async function boot() {
 }
 async function shutdown(signal) {
   console.log(`Received ${signal}, flushing persistence queue...`);
+  clearInterval(wsHeartbeatHandle);
   manager.stopScheduler();
   await manager.flushPendingWrites();
   server.close(() => process.exit(0));

@@ -10,6 +10,15 @@ import { NEUTRAL_NIGHT_WHISPERS } from '../game/narration/narratorTemplates.ts';
 import { ROLE_PRESETS, ROLE_REGISTRY, validateRoleSetup } from '../game/roles/roleRegistry.ts';
 import type { AssignedRoleRecord } from '../game/engine/roleDistributor.ts';
 import { buildApiUrl, buildWsUrl, normalizeApiOrigin } from '../src/services/apiConfig.ts';
+import {
+  DEFAULT_RECONNECT_TIMEOUT_MS,
+  MAX_WAKE_RETRY_WINDOW_MS,
+  isSessionRejectedError,
+  isTransientNetworkError,
+  reconnectWithWakeRetry,
+  type ApiError,
+  type WakeRetryProgress,
+} from '../src/services/gameApi.ts';
 
 let passed = 0;
 const queue: Array<{ name: string; fn: () => void | Promise<void> }> = [];
@@ -329,13 +338,21 @@ test('Global pause freezes timers, allows live chat, enforces host/initiator res
   assert.equal(room.pause.isPaused, false);
   assert.equal(room.phaseDeadlineAt, resumeTime + expectedRemaining);
 
-  // Verify host migration when host disconnects during pause
-  gm.pauseGame(bystanderSession, { now: resumeTime + 1000 });
+  // Verify host stays owner during brief disconnect grace window, then migrates ONLY after expiry during pause
+  const pauseBeforeHostDrop = resumeTime + 1000;
+  gm.pauseGame(bystanderSession, { now: pauseBeforeHostDrop });
+  const frozenRemaining = room.pause.pausedRemainingMs;
   gm.markConnection(hostSession, false, resumeTime + 2000);
+  // Immediately after disconnect (e.g., backgrounded phone), host MUST still own room
+  assert.equal(host.isHost, true, 'Brief disconnect must NOT prematurely migrate host');
+  // Tick past grace period: host migrates deterministically so pause resume is never locked, while phase stays frozen
+  gm.tick(resumeTime + 2000 + gm.getHostDisconnectGraceMs() + 10);
+  assert.equal(room.pause.isPaused, true, 'Grace-expiry host migration must never unpause match');
+  assert.equal(room.pause.pausedRemainingMs, frozenRemaining, 'Paused timer must remain frozen');
   const newHost = Array.from(room.players.values()).find((p) => p.isHost);
-  assert.ok(newHost && newHost.id !== host.id, 'Host must migrate deterministically');
+  assert.ok(newHost && newHost.id !== host.id, 'Host must migrate deterministically after grace expiry');
   const migratedSession = { room, player: newHost!, isDisplayMode: false };
-  const afterMigrateResume = gm.resumeGame(migratedSession, { now: resumeTime + 3000 });
+  const afterMigrateResume = gm.resumeGame(migratedSession, { now: resumeTime + 3000 + gm.getHostDisconnectGraceMs() });
   assert.equal(afterMigrateResume.ok, true);
 });
 
@@ -1028,6 +1045,404 @@ test('Production API & WebSocket URL resolution constructs exact backend reconne
   // Backend route check: exact POST /api/game/reconnect route exists on Express server
   const serverSrc = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverSrc.includes("app.post('/api/game/reconnect'"), true);
+});
+
+test('Reconnection regression: host & non-host backgrounding, grace window, duplicate/simultaneous reconnects, and no stolen ownership after migration', async () => {
+  const store = new InMemoryPersistenceStore();
+  const graceMs = 30_000;
+  const gm = new AfterHoursGameManager(store, { hostDisconnectGraceMs: graceMs });
+  const t0 = 5_000_000;
+
+  // Scenario 1: Host creates room -> backgrounds browser -> Player B joins -> Host returns -> keeps ownership!
+  const { room, host, sessionToken: hostToken } = gm.createRoom({
+    hostName: 'AlphaHost',
+    hostAvatar: 'lantern',
+    preset: 6,
+    now: t0,
+  });
+  const hostSession = gm.authenticateToken(room.code, hostToken)!;
+  gm.markConnection(hostSession, false, t0 + 1000);
+  assert.equal(host.isConnected, false);
+  assert.equal(host.isHost, true, 'Backgrounding host must NOT lose ownership immediately');
+  assert.equal(room.hostDisconnectedAt, t0 + 1000);
+
+  // Player B joins while host is backgrounded
+  const joinB = gm.joinRoom({ roomCode: room.code, name: 'BetaGuest', avatar: 'mask', now: t0 + 2000 });
+  assert.equal(joinB.ok, true);
+  if (!joinB.ok) return;
+  assert.equal(host.isHost, true, 'Player B joining must NOT steal host ownership');
+  assert.equal(joinB.player.isHost, false);
+
+  // Tick BEFORE grace expiry — host must remain owner
+  gm.tick(t0 + 1000 + graceMs - 500);
+  assert.equal(host.isHost, true);
+  assert.equal(joinB.player.isHost, false);
+
+  // Host returns before grace expiry
+  gm.markConnection(hostSession, true, t0 + 1000 + graceMs - 100);
+  assert.equal(host.isConnected, true);
+  assert.equal(host.isHost, true);
+  assert.equal(room.hostDisconnectedAt, null);
+
+  // Tick past original disconnect + grace — host MUST still be owner because timer was cleared
+  gm.tick(t0 + 1000 + graceMs + 5000);
+  assert.equal(host.isHost, true);
+  assert.equal(Array.from(room.players.values()).filter((p) => p.isHost).length, 1);
+
+  // Scenario 2: Non-host player backgrounds and returns — identity & seat unchanged, no duplicates
+  const bSession = gm.authenticateToken(room.code, joinB.sessionToken)!;
+  const origBId = joinB.player.id;
+  const origBSeat = joinB.player.seatIndex;
+  gm.markConnection(bSession, false, t0 + 40_000);
+  gm.markConnection(bSession, true, t0 + 45_000);
+  assert.equal(room.players.size, 2, 'No duplicate room_players allowed');
+  assert.equal(room.players.get(origBId)?.seatIndex, origBSeat);
+  assert.equal(room.players.get(origBId)?.isHost, false);
+
+  // Scenario 3: Duplicate & simultaneous reconnect calls are idempotent and do not bump revisions needlessly
+  const revBeforeDup = room.revision;
+  gm.markConnection(hostSession, true, t0 + 46_000);
+  gm.markConnection(bSession, true, t0 + 46_000);
+  assert.equal(room.revision, revBeforeDup, 'Already-connected duplicate reconnects must be idempotent');
+
+  // Scenario 4: Temporary network loss for host followed by reconnect before grace expiry
+  gm.markConnection(hostSession, false, t0 + 50_000);
+  gm.markConnection(hostSession, false, t0 + 55_000); // Repeated close must NOT reset disconnect timestamp
+  assert.equal(room.hostDisconnectedAt, t0 + 50_000);
+  gm.tick(t0 + 50_000 + graceMs - 1);
+  assert.equal(host.isHost, true);
+
+  // Scenario 5: Grace period expires while host is truly gone -> deterministic migration to BetaGuest
+  gm.tick(t0 + 50_000 + graceMs + 1);
+  assert.equal(host.isHost, false);
+  assert.equal(joinB.player.isHost, true);
+  assert.equal(Array.from(room.players.values()).filter((p) => p.isHost).length, 1);
+
+  // Scenario 6: Original host returns AFTER legitimate migration -> stays in room, does NOT steal host back!
+  gm.markConnection(hostSession, true, t0 + 90_000);
+  assert.equal(host.isConnected, true);
+  assert.equal(host.isHost, false, 'Returning former host must NOT steal ownership back after migration');
+  assert.equal(joinB.player.isHost, true);
+  const hostViewAfterReturn = gm.buildClientState(room, host, false);
+  assert.equal(hostViewAfterReturn.self?.id, host.id);
+  assert.equal(hostViewAfterReturn.self?.isHost, false);
+  assert.equal(hostViewAfterReturn.players.length, 2);
+
+  // Scenario 7: Explicit leaveRoom by current host (BetaGuest) migrates immediately to connected AlphaHost
+  const leaveRes = gm.leaveRoom(bSession, t0 + 95_000);
+  assert.equal(leaveRes.ok, true);
+  assert.equal(leaveRes.migratedToHostId, host.id);
+  assert.equal(host.isHost, true);
+  assert.equal(joinB.player.isHost, false);
+  assert.equal(Array.from(room.players.values()).filter((p) => p.isHost).length, 1);
+
+  // Scenario 8: Verify persisted snapshot contains zero duplicate players and exact single host
+  await gm.flushPendingWrites();
+  const snaps = await store.loadActiveRoomSnapshots();
+  assert.equal(snaps.length, 1);
+  const uniqueIds = new Set(snaps[0].players.map((p) => p.id));
+  assert.equal(uniqueIds.size, snaps[0].players.length);
+  assert.equal(snaps[0].players.filter((p) => p.isHost).length, 1);
+  assert.equal(snaps[0].players.find((p) => p.isHost)?.id, host.id);
+});
+
+test('Reconnection regression: refresh, backend restart, paused room safety, multi-room isolation, and frontend lifecycle guards', async () => {
+  const store = new InMemoryPersistenceStore();
+  const graceMs = 20_000;
+  const gm1 = new AfterHoursGameManager(store, { hostDisconnectGraceMs: graceMs });
+  const t0 = 6_000_000;
+
+  // Create two independent rooms
+  const r1 = gm1.createRoom({ hostName: 'R1Host', hostAvatar: 'lantern', preset: 6, now: t0 });
+  const r2 = gm1.createRoom({ hostName: 'R2Host', hostAvatar: 'owl', preset: 6, now: t0 });
+  const r1GuestTokens: string[] = [];
+  for (let i = 2; i <= 6; i++) {
+    const j = gm1.joinRoom({ roomCode: r1.room.code, name: `R1P${i}`, avatar: 'mask', now: t0 });
+    assert.equal(j.ok, true);
+    if (j.ok) r1GuestTokens.push(j.sessionToken);
+  }
+  const r2Guest = gm1.joinRoom({ roomCode: r2.room.code, name: 'R2P2', avatar: 'key', now: t0 });
+  assert.equal(r2Guest.ok, true);
+
+  // Start match in room 1, pause it, and flush to persistence
+  const r1HostSession = gm1.authenticateToken(r1.room.code, r1.sessionToken)!;
+  assert.equal(gm1.startMatch(r1HostSession, t0 + 1000).ok, true);
+  assert.equal(gm1.pauseGame(r1HostSession, { now: t0 + 2000 }).ok, true);
+  const frozenDeadline = r1.room.pause.pausedRemainingMs;
+  const origR1HostRole = r1.room.roles.get(r1.host.id)!.roleId;
+  await gm1.flushPendingWrites();
+
+  // Simulate backend restart into brand new manager
+  const gm2 = new AfterHoursGameManager(store, { hostDisconnectGraceMs: graceMs });
+  const rec = await gm2.recoverFromPersistence(t0 + 10_000);
+  assert.equal(rec.recoveredRooms, 2);
+  assert.equal(rec.pausedRooms, 1);
+
+  // Both rooms recover cleanly and independently; cross-room tokens are rejected
+  assert.equal(gm2.authenticateToken(r1.room.code, r2.sessionToken), null);
+  assert.equal(gm2.authenticateToken(r2.room.code, r1.sessionToken), null);
+
+  // Refresh reconnect restores exact player identity, role, host status, and frozen pause state
+  const r1RestoredHost = gm2.authenticateToken(r1.room.code, r1.sessionToken)!;
+  assert.ok(r1RestoredHost && r1RestoredHost.player?.id === r1.host.id);
+  gm2.markConnection(r1RestoredHost, true, t0 + 12_000);
+  const r1State = gm2.buildClientState(r1RestoredHost.room, r1RestoredHost.player, false);
+  assert.equal(r1State.roomCode, r1.room.code);
+  assert.equal(r1State.self?.isHost, true);
+  assert.equal(r1State.privateRole?.roleId, origR1HostRole);
+  assert.equal(r1State.pause.isPaused, true);
+  assert.equal(r1State.pause.pausedRemainingMs, frozenDeadline);
+  // Zero leak of other players' secret roles during reconnect
+  assert.equal(r1State.players.every((p) => p.revealedRole === undefined), true);
+
+  // Independent room 2 reconnect works without affecting room 1
+  const r2RestoredHost = gm2.authenticateToken(r2.room.code, r2.sessionToken)!;
+  assert.ok(r2RestoredHost && r2RestoredHost.player?.id === r2.host.id);
+  gm2.markConnection(r2RestoredHost, true, t0 + 12_500);
+  assert.equal(r2RestoredHost.room.phase, 'LOBBY');
+  assert.equal(r1RestoredHost.room.pause.isPaused, true);
+
+  // Verify no duplicate players & room remains intact
+  assert.equal(r1RestoredHost.room.players.size, 6);
+  assert.equal(r2RestoredHost.room.players.size, 2);
+
+  // Static contract checks for frontend lifecycle handlers (visibilitychange, pageshow, pagehide, online, dedupe, recovery UI)
+  const realtimeSrc = fs.readFileSync('src/services/realtime.ts', 'utf8');
+  assert.equal(realtimeSrc.includes("addEventListener('visibilitychange'"), true);
+  assert.equal(realtimeSrc.includes("addEventListener('pageshow'"), true);
+  assert.equal(realtimeSrc.includes("addEventListener('pagehide'"), true);
+  assert.equal(realtimeSrc.includes("addEventListener('online'"), true);
+  assert.equal(realtimeSrc.includes('PONG_STALE_TIMEOUT_MS'), true);
+  assert.equal(realtimeSrc.includes('onAuthError'), true);
+
+  const apiSrc = fs.readFileSync('src/services/gameApi.ts', 'utf8');
+  assert.equal(apiSrc.includes('reconnectInFlight'), true);
+  assert.equal(apiSrc.includes('isSessionRejectedError'), true);
+  assert.equal(apiSrc.includes('AbortController'), true);
+  // Confirm NO bearer token is ever persisted in localStorage/sessionStorage
+  assert.equal(/localStorage\.(setItem|getItem|removeItem)/.test(apiSrc), false);
+  assert.equal(/sessionStorage\.setItem\([^)]*token/i.test(apiSrc), false);
+  assert.equal(apiSrc.includes('setItem(LAST_ROOM_HINT_KEY'), true);
+
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appSrc.includes('Retry Connection'), true);
+  assert.equal(appSrc.includes('next.revision >= prev.revision'), true);
+  assert.equal(appSrc.includes('onResume: () =>'), true);
+
+  // Server WebSocket dedupe & heartbeat check
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverSrc.includes('WS_HEARTBEAT_INTERVAL_MS'), true);
+  assert.equal(serverSrc.includes("ws.on('pong'"), true);
+  assert.equal(serverSrc.includes('manager.leaveRoom(session)'), true);
+  assert.equal(serverSrc.includes('activeClient.playerId === nextPlayerId'), true);
+  // Confirm server never logs raw tokens
+  assert.equal(/console\.log.*sessionToken|console\.error.*sessionToken/.test(serverSrc), false);
+});
+
+test('Responsive viewport contract checks across mobile portrait/landscape, tablet, and desktop layouts', () => {
+  const indexHtml = fs.readFileSync('index.html', 'utf8');
+  assert.equal(indexHtml.includes('viewport-fit=cover'), true, 'Safe-area viewport-fit=cover required');
+
+  const css = fs.readFileSync('src/index.css', 'utf8');
+  assert.equal(css.includes('env(safe-area-inset-bottom)'), true);
+  assert.equal(css.includes('env(safe-area-inset-top)'), true);
+  assert.equal(css.includes('env(safe-area-inset-left)'), true);
+  assert.equal(css.includes('@media (orientation: landscape)'), true);
+  assert.equal(css.includes('overflow-x: hidden'), true);
+
+  const gamePage = fs.readFileSync('src/pages/GamePage.tsx', 'utf8');
+  assert.equal(gamePage.includes('min-h-[100dvh]'), true);
+  assert.equal(gamePage.includes('pb-mobile-nav'), true);
+  assert.equal(gamePage.includes('md:grid-cols-12'), true, 'Tablet 2-column grid required');
+  assert.equal(gamePage.includes('xl:col-span-8'), true, 'Desktop wide workspace ratio required');
+  assert.equal(gamePage.includes('md:hidden fixed bottom-0'), true, 'Mobile thumb bottom nav required');
+  assert.equal(gamePage.includes('setIsRoleRevealed(false)'), true, 'Role auto-conceal privacy preserved');
+
+  const lobbyPage = fs.readFileSync('src/pages/LobbyPage.tsx', 'utf8');
+  assert.equal(lobbyPage.includes('min-h-[100dvh]'), true);
+  assert.equal(lobbyPage.includes('md:grid-cols-12'), true);
+  assert.equal(lobbyPage.includes('overflow-x-auto'), true);
+
+  const chatPanel = fs.readFileSync('src/components/chat/ChatPanel.tsx', 'utf8');
+  assert.equal(chatPanel.includes('text-base sm:text-sm'), true, '16px mobile input prevents iOS auto-zoom');
+  assert.equal(chatPanel.includes('enterKeyHint="send"'), true);
+
+  const votingPanel = fs.readFileSync('src/components/voting/VotingPanel.tsx', 'utf8');
+  assert.equal(votingPanel.includes('min-[380px]:grid-cols-2'), true);
+
+  const nightPanel = fs.readFileSync('src/components/player/NightActionPanel.tsx', 'utf8');
+  assert.equal(nightPanel.includes('min-[380px]:grid-cols-2'), true);
+  assert.equal(nightPanel.includes('text-base sm:text-sm'), true);
+
+  const pauseOverlay = fs.readFileSync('src/components/pause/PauseOverlay.tsx', 'utf8');
+  assert.equal(pauseOverlay.includes('lg:grid-cols-12'), true);
+
+  const roleCard = fs.readFileSync('src/components/roles/PrivateRoleCard.tsx', 'utf8');
+  assert.equal(roleCard.includes('overflow-y-auto'), true);
+  assert.equal(roleCard.includes('landscape-compact-role'), true);
+});
+
+test('Render Free cold start (45s–60s): timeouts never invalidate session, retries recover exact room & host identity without duplicates', async () => {
+  // Sanity: wake retry window must cover prolonged 45–60s Render Free cold starts
+  assert.ok(DEFAULT_RECONNECT_TIMEOUT_MS <= 30_000);
+  assert.ok(MAX_WAKE_RETRY_WINDOW_MS >= 60_000, 'Wake retry window must exceed 60s cold start');
+
+  const store = new InMemoryPersistenceStore();
+  const gm = new AfterHoursGameManager(store, { hostDisconnectGraceMs: 60_000 });
+  const t0 = 7_000_000;
+  const { room, host, sessionToken: hostToken } = gm.createRoom({
+    hostName: 'ColdStartHost',
+    hostAvatar: 'lantern',
+    preset: 6,
+    now: t0,
+  });
+  const guest = gm.joinRoom({ roomCode: room.code, name: 'WarmGuest', avatar: 'mask', now: t0 + 100 });
+  assert.equal(guest.ok, true);
+  if (!guest.ok) return;
+
+  // Host session drops transiently while Render Free instance sleeps
+  const hostSession = gm.authenticateToken(room.code, hostToken)!;
+  gm.markConnection(hostSession, false, t0 + 1000);
+  assert.equal(host.isHost, true);
+  await gm.flushPendingWrites();
+
+  // Helper: simulate virtual-clock backend taking `wakeAtMs` milliseconds to wake up
+  const runColdStartScenario = async (wakeAtMs: number) => {
+    let virtualNow = 0;
+    let calls = 0;
+    const progressEvents: WakeRetryProgress[] = [];
+
+    const restored = await reconnectWithWakeRetry({
+      nowFn: () => virtualNow,
+      sleepFn: async (ms) => {
+        virtualNow += ms;
+      },
+      onProgress: (p) => progressEvents.push(p),
+      attemptFn: async () => {
+        calls += 1;
+        // Simulate 25s frontend timeout abort while server is still asleep
+        if (virtualNow + DEFAULT_RECONNECT_TIMEOUT_MS < wakeAtMs) {
+          virtualNow += DEFAULT_RECONNECT_TIMEOUT_MS;
+          const timeoutErr = new Error('Timeout waiting for sleeping server') as ApiError;
+          timeoutErr.isTransient = true;
+          timeoutErr.isTimeout = true;
+          throw timeoutErr;
+        }
+        // Simulate brief 503 Bad Gateway right before server completes boot
+        if (virtualNow < wakeAtMs) {
+          virtualNow = wakeAtMs;
+          const bootErr = new Error('Service Unavailable') as ApiError;
+          bootErr.status = 503;
+          bootErr.isTransient = true;
+          throw bootErr;
+        }
+        // Server is awake! Authenticate existing token & restore exact session
+        const session = gm.authenticateToken(room.code, hostToken);
+        assert.ok(session && session.player?.id === host.id, 'Session must remain valid after timeouts');
+        gm.markConnection(session!, true, t0 + wakeAtMs);
+        return {
+          roomCode: session!.room.code,
+          state: gm.buildClientState(session!.room, session!.player, false),
+        };
+      },
+    });
+
+    return { restored, calls, progressEvents, finalVirtualMs: virtualNow };
+  };
+
+  // Scenario A: 45-second Render Free cold start
+  const s45 = await runColdStartScenario(45_000);
+  assert.ok(s45.calls >= 2, '45s cold start must retry past the 25s timeout');
+  assert.equal(s45.restored.roomCode, room.code);
+  assert.equal(s45.restored.state.self?.id, host.id);
+  assert.equal(s45.restored.state.self?.isHost, true, 'Host identity must survive 45s cold start');
+  assert.equal(s45.restored.state.players.length, 2, 'No duplicate players created across retries');
+  assert.ok(s45.progressEvents.length >= 1, 'Progress updates must keep recovery UI informative');
+
+  // Scenario B: 60-second Render Free cold start (multiple 25s timeouts before recovery)
+  const s60 = await runColdStartScenario(60_000);
+  assert.ok(s60.calls >= 3, '60s cold start must survive multiple 25s timeouts and still recover');
+  assert.equal(s60.restored.roomCode, room.code);
+  assert.equal(s60.restored.state.self?.id, host.id);
+  assert.equal(s60.restored.state.self?.isHost, true, 'Host identity must survive 60s cold start');
+  assert.equal(s60.restored.state.players.length, 2, 'No duplicate players created across retries');
+  assert.equal(
+    s60.progressEvents.every((p) => p.nextRetryInMs === null || p.nextRetryInMs > 0),
+    true
+  );
+
+  // Scenario C: Timeout error classification never triggers session rejection / deletion
+  const timeoutErr = new Error('Aborted') as ApiError;
+  timeoutErr.isTransient = true;
+  timeoutErr.isTimeout = true;
+  assert.equal(isSessionRejectedError(timeoutErr), false);
+  assert.equal(isTransientNetworkError(timeoutErr), true);
+
+  // Scenario D: Explicit 401 stops retry loop immediately (no infinite spin)
+  let rejectedCalls = 0;
+  await assert.rejects(
+    () =>
+      reconnectWithWakeRetry({
+        nowFn: () => 0,
+        sleepFn: async () => {},
+        attemptFn: async () => {
+          rejectedCalls += 1;
+          const err = new Error('Invalid or expired player session.') as ApiError;
+          err.status = 401;
+          err.isTransient = false;
+          throw err;
+        },
+      }),
+    /Invalid or expired/
+  );
+  assert.equal(rejectedCalls, 1, '401 rejection must not retry');
+
+  // Scenario E: Caller cancellation (Return Home / Leave) stops wake retry immediately
+  const abortCtrl = new AbortController();
+  let cancelledCalls = 0;
+  await assert.rejects(
+    () =>
+      reconnectWithWakeRetry({
+        signal: abortCtrl.signal,
+        nowFn: () => 0,
+        sleepFn: async () => {
+          abortCtrl.abort();
+        },
+        attemptFn: async () => {
+          cancelledCalls += 1;
+          const err = new Error('Still booting') as ApiError;
+          err.status = 502;
+          err.isTransient = true;
+          throw err;
+        },
+      }),
+    /Cancelled/
+  );
+  assert.equal(cancelledCalls, 1);
+
+  // Scenario F: Static audit of gameApi dedupe, App wake loop, and WS ensureConnected wiring
+  const apiSrc = fs.readFileSync('src/services/gameApi.ts', 'utf8');
+  assert.equal(apiSrc.includes('!normalized || !reconnectInFlight.key'), true);
+  assert.equal(apiSrc.includes('wrapped.isTimeout = isAbort'), true);
+  const apiFetchBlock = apiSrc.slice(
+    apiSrc.indexOf('async function apiFetch'),
+    apiSrc.indexOf('let reconnectInFlight')
+  );
+  assert.equal(apiFetchBlock.length > 0, true);
+  assert.equal(
+    apiFetchBlock.includes('setMemorySessionToken(null)') || apiFetchBlock.includes('setLastRoomHint(null)'),
+    false,
+    'apiFetch timeout/error paths must never clear session token or room hint'
+  );
+
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appSrc.includes('startWakeRetryLoop'), true);
+  assert.equal(appSrc.includes('subRef.current?.ensureConnected()'), true);
+  assert.equal(appSrc.includes('cancelWakeRetry'), true);
+
+  const rtSrc = fs.readFileSync('src/services/realtime.ts', 'utf8');
+  assert.equal(rtSrc.includes('ensureConnected: () =>'), true);
+  assert.equal(rtSrc.includes('if (authFailed || !ws'), true);
 });
 
 (async () => {

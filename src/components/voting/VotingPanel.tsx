@@ -88,7 +88,7 @@ export function VotingPanel({
         </p>
       ) : (
         <>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 min-[380px]:grid-cols-2 sm:grid-cols-3 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
             {aliveOthers.map((player) => {
               const isSelected = selectedId === player.id;
               const isSaved = voteStatus.hasVoted && voteStatus.myVoteTargetId === player.id;

@@ -86,21 +86,21 @@ export function PauseOverlay({
 
         {/* While paused, chat & player list remain 100% live */}
         <div className="space-y-4">
-          <div className="flex items-center gap-1 p-1 bg-[#18181D] rounded-lg w-fit">
+          <div className="flex lg:hidden items-center gap-1 p-1 bg-[#18181D] rounded-lg w-full sm:w-fit overflow-x-auto">
             <button
               type="button"
               onClick={() => setPanelTab('chat')}
-              className={`flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 panelTab === 'chat' ? 'bg-[#C9A45C]/20 text-[#DFD0AE]' : 'text-[#9B968B] hover:text-[#F0EDE6]'
               }`}
             >
               <MessageSquare className="w-3.5 h-3.5" />
-              <span>Chat While Paused</span>
+              <span>Chat</span>
             </button>
             <button
               type="button"
               onClick={() => setPanelTab('players')}
-              className={`flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 panelTab === 'players' ? 'bg-[#C9A45C]/20 text-[#DFD0AE]' : 'text-[#9B968B] hover:text-[#F0EDE6]'
               }`}
             >
@@ -109,43 +109,47 @@ export function PauseOverlay({
             </button>
           </div>
 
-          {panelTab === 'chat' ? (
-            <ChatPanel
-              allowedChannels={state.allowedChatChannels}
-              chat={state.chat}
-              phase={state.phase}
-              self={state.self}
-              isPaused={true}
-              isDisplayMode={state.isDisplayMode}
-              onSend={onSendChat}
-              compact
-            />
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-              {players.map((p) => (
-                <div
-                  key={p.id}
-                  className="flex items-center justify-between gap-3 px-3.5 py-3 rounded-xl bg-[#18181D]/90 border border-white/8"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="w-8 h-8 rounded-full bg-white/5 flex items-center justify-center text-[#DFD0AE] shrink-0">
-                      <AvatarGlyph avatar={p.avatar} className="w-4 h-4" />
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-sm text-[#F0EDE6] truncate">
-                        {p.name}
-                        {p.isHost ? ' · Host' : ''}
-                      </p>
-                      <p className="text-xs text-[#6F6B63]">
-                        {p.isAlive ? 'Alive' : 'Eliminated'} ·{' '}
-                        {p.isConnected ? 'Connected' : 'Reconnecting'}
-                      </p>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className={`lg:col-span-7 ${panelTab === 'chat' ? 'block' : 'hidden lg:block'}`}>
+              <ChatPanel
+                allowedChannels={state.allowedChatChannels}
+                chat={state.chat}
+                phase={state.phase}
+                self={state.self}
+                isPaused={true}
+                isDisplayMode={state.isDisplayMode}
+                onSend={onSendChat}
+                compact
+              />
+            </div>
+
+            <div className={`lg:col-span-5 ${panelTab === 'players' ? 'block' : 'hidden lg:block'}`}>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5 max-h-[340px] overflow-y-auto pr-0.5">
+                {players.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-3 px-3.5 py-3 rounded-xl bg-[#18181D]/90 border border-white/8"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-8 h-8 rounded-full bg-white/5 flex items-center justify-center text-[#DFD0AE] shrink-0">
+                        <AvatarGlyph avatar={p.avatar} className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm text-[#F0EDE6] truncate">
+                          {p.name}
+                          {p.isHost ? ' · Host' : ''}
+                        </p>
+                        <p className="text-xs text-[#6F6B63]">
+                          {p.isAlive ? 'Alive' : 'Eliminated'} ·{' '}
+                          {p.isConnected ? 'Connected' : 'Reconnecting'}
+                        </p>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
-          )}
+          </div>
         </div>
       </div>
     </motion.div>

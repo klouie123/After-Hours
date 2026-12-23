@@ -54,7 +54,7 @@ export function NightActionPanel({
       </div>
 
       {prompt.requiresTarget && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-1 min-[380px]:grid-cols-2 sm:grid-cols-3 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
           {prompt.eligibleTargets.map((target) => {
             const active = selectedId === target.id;
             return (
@@ -90,7 +90,7 @@ export function NightActionPanel({
             onChange={(e) => setTipMessage(e.target.value.slice(0, 180))}
             rows={2}
             placeholder="Write a brief unsigned warning or clue..."
-            className="w-full rounded-xl bg-[#121216] border border-white/10 px-3.5 py-2.5 text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C]"
+            className="w-full rounded-xl bg-[#121216] border border-white/10 px-3.5 py-2.5 text-base sm:text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C]"
           />
         </div>
       )}

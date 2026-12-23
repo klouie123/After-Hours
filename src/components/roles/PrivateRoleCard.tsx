@@ -33,12 +33,12 @@ export function PrivateRoleCard({
   };
 
   return (
-    <div className="flex flex-col items-center gap-6 py-2">
+    <div className="flex flex-col items-center gap-4 sm:gap-6 py-1 sm:py-2 w-full">
       <div className="w-full max-w-[340px] perspective-card">
         <motion.div
           animate={{ rotateY: revealed ? 180 : 0 }}
           transition={{ duration: 0.55, ease: [0.16, 1, 0.3, 1] }}
-          className="relative w-full min-h-[450px] preserve-3d"
+          className="relative w-full min-h-[390px] sm:min-h-[450px] landscape-compact-role preserve-3d"
         >
           {/* FACE DOWN — STRICTLY CONCEALED BY DEFAULT */}
           <div className="backface-hidden absolute inset-0 rounded-2xl overflow-hidden border border-[#C9A45C]/30 bg-[#121216] flex flex-col justify-end p-6 shadow-2xl">
@@ -66,7 +66,7 @@ export function PrivateRoleCard({
                 : role.faction === 'independent'
                 ? 'border-[#C9A45C]/50 bg-gradient-to-b from-[#1C1912] to-[#111115]'
                 : 'border-white/15 bg-gradient-to-b from-[#18181D] to-[#111115]'
-            } p-6 flex flex-col justify-between shadow-2xl`}
+            } p-5 sm:p-6 flex flex-col justify-between shadow-2xl overflow-y-auto`}
           >
             {revealed ? (
               <>

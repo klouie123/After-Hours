@@ -19,6 +19,7 @@ export function ChatPanel({
   isDisplayMode,
   onSend,
   compact = false,
+  fillHeight = false,
 }: {
   allowedChannels: ChatChannel[];
   chat: Record<ChatChannel, ChatMessageDTO[]>;
@@ -28,6 +29,7 @@ export function ChatPanel({
   isDisplayMode: boolean;
   onSend: (channel: ChatChannel, body: string) => Promise<void>;
   compact?: boolean;
+  fillHeight?: boolean;
 }) {
   const [activeChannel, setActiveChannel] = useState<ChatChannel>(allowedChannels[0] ?? 'public');
   const [draft, setDraft] = useState('');
@@ -85,7 +87,11 @@ export function ChatPanel({
   return (
     <div
       className={`flex flex-col bg-[#121216] border border-white/10 rounded-2xl overflow-hidden ${
-        compact ? 'h-[320px]' : 'h-[420px] md:h-[480px]'
+        fillHeight
+          ? 'h-[calc(100dvh-14rem)] min-h-[340px] max-h-[680px]'
+          : compact
+          ? 'h-[300px] sm:h-[340px]'
+          : 'h-[calc(100dvh-16rem)] min-h-[320px] max-h-[540px] md:h-[480px]'
       }`}
     >
       {/* Segmented interactive channel tabs */}
@@ -173,12 +179,14 @@ export function ChatPanel({
         <div ref={bottomRef} />
       </div>
 
-      {/* Input */}
-      <form onSubmit={handleSubmit} className="p-2.5 border-t border-white/10 bg-[#18181D]">
+      {/* Input (16px on mobile prevents iOS Safari auto-zoom on focus) */}
+      <form onSubmit={handleSubmit} className="p-2.5 border-t border-white/10 bg-[#18181D] shrink-0">
         {error && <p className="text-xs text-[#E06C7C] mb-1.5 px-1">{error}</p>}
         <div className="flex items-center gap-2">
           <input
             type="text"
+            enterKeyHint="send"
+            autoComplete="off"
             value={draft}
             disabled={!canPostInChannel || sending}
             onChange={(e) => setDraft(e.target.value.slice(0, 400))}
@@ -191,12 +199,12 @@ export function ChatPanel({
                 ? 'Public chat sleeps during night'
                 : 'Read-only in this channel'
             }
-            className="flex-1 min-h-[42px] rounded-lg bg-[#121216] border border-white/10 px-3 text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C] disabled:opacity-50"
+            className="flex-1 min-w-0 min-h-[44px] rounded-lg bg-[#121216] border border-white/10 px-3 text-base sm:text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C] disabled:opacity-50"
           />
           <button
             type="submit"
             disabled={!canPostInChannel || !draft.trim() || sending}
-            className="min-w-[44px] min-h-[42px] px-3 rounded-lg bg-[#C9A45C] text-[#0A0A0C] flex items-center justify-center hover:bg-[#DFD0AE] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            className="min-w-[44px] min-h-[44px] px-3 rounded-lg bg-[#C9A45C] text-[#0A0A0C] flex items-center justify-center hover:bg-[#DFD0AE] disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
             aria-label="Send message"
           >
             <Send className="w-4 h-4" />

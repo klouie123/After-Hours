@@ -5,6 +5,22 @@ import { buildApiUrl } from './apiConfig.ts';
 // Refresh reconnection relies on the server-issued HttpOnly SameSite=None Partitioned cookie.
 let memorySessionToken: string | null = null;
 
+// Non-secret room code hint stored only in sessionStorage so transient cold-start/network
+// errors during reload can show an informative Recovery screen instead of silently
+// dropping the player onto the homepage. Never stores tokens, roles, or private data.
+const LAST_ROOM_HINT_KEY = 'ah_last_room';
+const LAST_ROOM_TTL_MS = 1000 * 60 * 60 * 12;
+
+export const DEFAULT_RECONNECT_TIMEOUT_MS = 25_000;
+export const MAX_WAKE_RETRY_WINDOW_MS = 90_000;
+export const RECONNECT_BACKOFF_BASE_MS = 2_000;
+export const RECONNECT_BACKOFF_MAX_MS = 8_000;
+
+export interface LastRoomHint {
+  roomCode: string;
+  savedAt: number;
+}
+
 export function setMemorySessionToken(token: string | null): void {
   memorySessionToken = token;
 }
@@ -13,7 +29,157 @@ export function getMemorySessionToken(): string | null {
   return memorySessionToken;
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+export function setLastRoomHint(roomCode: string | null): void {
+  try {
+    if (!roomCode) {
+      window.sessionStorage.removeItem(LAST_ROOM_HINT_KEY);
+      return;
+    }
+    const clean = roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    if (!clean) return;
+    const payload: LastRoomHint = { roomCode: clean, savedAt: Date.now() };
+    window.sessionStorage.setItem(LAST_ROOM_HINT_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage errors in restricted browsing modes
+  }
+}
+
+export function getLastRoomHint(): LastRoomHint | null {
+  try {
+    const raw = window.sessionStorage.getItem(LAST_ROOM_HINT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LastRoomHint>;
+    if (
+      typeof parsed.roomCode !== 'string' ||
+      !/^[A-Z0-9]{4,8}$/.test(parsed.roomCode) ||
+      typeof parsed.savedAt !== 'number'
+    ) {
+      return null;
+    }
+    if (Date.now() - parsed.savedAt > LAST_ROOM_TTL_MS) {
+      window.sessionStorage.removeItem(LAST_ROOM_HINT_KEY);
+      return null;
+    }
+    return { roomCode: parsed.roomCode, savedAt: parsed.savedAt };
+  } catch {
+    return null;
+  }
+}
+
+export interface ApiError extends Error {
+  status?: number;
+  isTransient?: boolean;
+  isTimeout?: boolean;
+}
+
+export function isSessionRejectedError(err: unknown): boolean {
+  const status = (err as ApiError | null)?.status;
+  return status === 401 || status === 403 || status === 404;
+}
+
+export function isTransientNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const apiErr = err as ApiError;
+  if (apiErr.isTransient || apiErr.isTimeout) return true;
+  if (typeof apiErr.status === 'number') {
+    return apiErr.status === 408 || apiErr.status === 429 || apiErr.status >= 500;
+  }
+  return true;
+}
+
+export interface WakeRetryProgress {
+  attempt: number;
+  elapsedMs: number;
+  nextRetryInMs: number | null;
+  lastError: Error | null;
+}
+
+export async function reconnectWithWakeRetry<T>(params: {
+  attemptFn: () => Promise<T>;
+  maxWindowMs?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: WakeRetryProgress) => void;
+  nowFn?: () => number;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}): Promise<T> {
+  const maxWindowMs = params.maxWindowMs ?? MAX_WAKE_RETRY_WINDOW_MS;
+  const baseDelayMs = params.baseDelayMs ?? RECONNECT_BACKOFF_BASE_MS;
+  const maxDelayMs = params.maxDelayMs ?? RECONNECT_BACKOFF_MAX_MS;
+  const nowFn = params.nowFn ?? (() => Date.now());
+  const sleepFn =
+    params.sleepFn ??
+    ((ms: number, signal?: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException('Cancelled', 'AbortError'));
+          return;
+        }
+        const id = window.setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          window.clearTimeout(id);
+          reject(new DOMException('Cancelled', 'AbortError'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      }));
+
+  const startedAt = nowFn();
+  let attempt = 0;
+
+  while (true) {
+    if (params.signal?.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+    attempt += 1;
+    try {
+      return await params.attemptFn();
+    } catch (err) {
+      // Never retry explicit session rejections (401/403/404) or caller cancellations
+      if (params.signal?.aborted || isSessionRejectedError(err) || !isTransientNetworkError(err)) {
+        throw err;
+      }
+
+      const elapsedMs = Math.max(0, nowFn() - startedAt);
+      const remainingMs = maxWindowMs - elapsedMs;
+      if (remainingMs <= 0) {
+        params.onProgress?.({
+          attempt,
+          elapsedMs,
+          nextRetryInMs: null,
+          lastError: err instanceof Error ? err : new Error(String(err)),
+        });
+        throw err;
+      }
+
+      const nextRetryInMs = Math.min(
+        remainingMs,
+        maxDelayMs,
+        Math.round(baseDelayMs * Math.pow(1.6, Math.max(0, attempt - 1)))
+      );
+      params.onProgress?.({
+        attempt,
+        elapsedMs,
+        nextRetryInMs,
+        lastError: err instanceof Error ? err : new Error(String(err)),
+      });
+
+      await sleepFn(nextRetryInMs, params.signal);
+    }
+  }
+}
+
+async function apiFetch<T>(
+  path: string,
+  init?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
+  const timeoutMs = init?.timeoutMs ?? 15_000;
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(init?.headers as Record<string, string> | undefined),
@@ -22,22 +188,44 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     headers.Authorization = `Bearer ${memorySessionToken}`;
   }
 
-  const res = await fetch(buildApiUrl(path), {
-    ...init,
-    credentials: 'include',
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(buildApiUrl(path), {
+      ...init,
+      signal: controller.signal,
+      credentials: 'include',
+      headers,
+    });
+  } catch (err) {
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
+    const wrapped = new Error(
+      isAbort
+        ? 'The game server took too long to respond. It may be waking up—your session is still safe.'
+        : 'Unable to reach the game server. Check your connection and retry.'
+    ) as ApiError;
+    wrapped.isTransient = true;
+    wrapped.isTimeout = isAbort;
+    throw wrapped;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(data?.error || `Request failed (${res.status})`) as Error & {
-      status?: number;
-    };
+    const err = new Error(data?.error || `Request failed (${res.status})`) as ApiError;
     err.status = res.status;
+    err.isTransient = res.status === 408 || res.status === 429 || res.status >= 500;
     throw err;
   }
   return data as T;
 }
+
+// Single in-flight promise deduplicates concurrent reconnect requests from
+// mount, visibilitychange, pageshow, online, and WebSocket auth recovery.
+let reconnectInFlight: {
+  key: string;
+  promise: Promise<{ roomCode: string; state: ClientGameState }>;
+} | null = null;
 
 export const gameApi = {
   async createRoom(params: {
@@ -50,6 +238,7 @@ export const gameApi = {
       { method: 'POST', body: JSON.stringify(params) }
     );
     setMemorySessionToken(res.sessionToken);
+    setLastRoomHint(res.roomCode);
     return res;
   },
 
@@ -63,6 +252,7 @@ export const gameApi = {
       { method: 'POST', body: JSON.stringify(params) }
     );
     setMemorySessionToken(res.sessionToken);
+    setLastRoomHint(res.roomCode);
     return res;
   },
 
@@ -72,19 +262,52 @@ export const gameApi = {
       { method: 'POST', body: JSON.stringify({ roomCode }) }
     );
     setMemorySessionToken(res.sessionToken);
+    setLastRoomHint(res.roomCode);
     return res;
   },
 
-  async leaveRoom(): Promise<void> {
-    await apiFetch('/api/rooms/leave', { method: 'POST' }).catch(() => {});
-    setMemorySessionToken(null);
-  },
-
-  async reconnect(roomCode?: string): Promise<{ roomCode: string; state: ClientGameState }> {
-    return apiFetch('/api/game/reconnect', {
+  async leaveRoom(roomCode?: string): Promise<void> {
+    await apiFetch('/api/rooms/leave', {
       method: 'POST',
       body: JSON.stringify(roomCode ? { roomCode } : {}),
-    });
+      timeoutMs: 8_000,
+    }).catch(() => {});
+    setMemorySessionToken(null);
+    setLastRoomHint(null);
+    reconnectInFlight = null;
+  },
+
+  async reconnect(
+    roomCode?: string,
+    opts?: { timeoutMs?: number }
+  ): Promise<{ roomCode: string; state: ClientGameState }> {
+    const normalized = roomCode?.trim().toUpperCase() || '';
+    // Coalesce concurrent reconnects for the same room OR when either caller omitted the room code
+    // (prevents parallel /api/game/reconnect requests during boot + manual Retry / visibility wake).
+    if (
+      reconnectInFlight &&
+      (reconnectInFlight.key === normalized || !normalized || !reconnectInFlight.key)
+    ) {
+      return reconnectInFlight.promise;
+    }
+
+    const promise = apiFetch<{ roomCode: string; state: ClientGameState }>('/api/game/reconnect', {
+      method: 'POST',
+      body: JSON.stringify(normalized ? { roomCode: normalized } : {}),
+      timeoutMs: opts?.timeoutMs ?? DEFAULT_RECONNECT_TIMEOUT_MS,
+    })
+      .then((res) => {
+        setLastRoomHint(res.roomCode);
+        return res;
+      })
+      .finally(() => {
+        if (reconnectInFlight?.promise === promise) {
+          reconnectInFlight = null;
+        }
+      });
+
+    reconnectInFlight = { key: normalized, promise };
+    return promise;
   },
 
   async getState(): Promise<{ state: ClientGameState }> {

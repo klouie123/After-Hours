@@ -38,10 +38,10 @@ export function CreateRoomPage({
   };
 
   return (
-    <div className="min-h-screen relative bg-[#0A0A0C] text-[#F0EDE6] flex items-center justify-center p-5 md:p-10">
+    <div className="min-h-[100dvh] relative bg-[#0A0A0C] text-[#F0EDE6] flex items-center justify-center px-safe py-6 md:p-10 pt-safe pb-safe">
       <SceneBackdrop scene="manor_night" overlayStrength="heavy" />
 
-      <div className="relative z-10 w-full max-w-2xl bg-[#121216]/95 border border-white/10 rounded-2xl p-6 md:p-9 space-y-6">
+      <div className="relative z-10 w-full max-w-2xl bg-[#121216]/95 border border-white/10 rounded-2xl p-5 sm:p-7 md:p-9 space-y-5 sm:space-y-6 my-auto">
         <button
           type="button"
           onClick={onBack}
@@ -70,7 +70,7 @@ export function CreateRoomPage({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. Elena"
-              className="w-full min-h-[48px] rounded-xl bg-[#18181D] border border-white/10 px-4 text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C]"
+              className="w-full min-h-[48px] rounded-xl bg-[#18181D] border border-white/10 px-4 text-base sm:text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C]"
               autoFocus
             />
           </div>

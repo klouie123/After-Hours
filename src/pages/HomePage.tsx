@@ -116,9 +116,10 @@ export function HomePage({
     .filter((r) => roleFilter === 'all' || r.faction === roleFilter);
 
   return (
-    <div className="min-h-screen bg-[#0A0A0C] text-[#F0EDE6] flex flex-col">
+    <div className="min-h-[100dvh] bg-[#0A0A0C] text-[#F0EDE6] flex flex-col">
       {/* Three-zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 h-16 px-5 md:px-10 bg-[#0A0A0C]/85 backdrop-blur-md border-b border-white/8 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 pt-safe px-safe md:px-10 bg-[#0A0A0C]/88 backdrop-blur-md border-b border-white/8">
+        <div className="h-14 md:h-16 flex items-center justify-between gap-4 md:gap-8">
         <a
           href="#top"
           className="font-display text-xl md:text-2xl font-semibold tracking-wider text-[#F0EDE6] whitespace-nowrap shrink-0"
@@ -156,6 +157,7 @@ export function HomePage({
           >
             Create Room
           </button>
+        </div>
         </div>
       </header>
 
@@ -260,7 +262,7 @@ export function HomePage({
             </h2>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-[#18181D] rounded-lg w-fit">
+          <div className="flex items-center gap-1 p-1 bg-[#18181D] rounded-lg w-full sm:w-fit overflow-x-auto">
             {(['all', 'crew', 'imposter', 'independent'] as const).map((tab) => (
               <button
                 key={tab}
@@ -328,7 +330,7 @@ export function HomePage({
               <button
                 type="button"
                 onClick={() => setShowArchive(false)}
-                className="text-xs text-[#9B968B] hover:text-[#F0EDE6] px-2 py-1"
+                className="min-h-[40px] min-w-[44px] text-xs text-[#9B968B] hover:text-[#F0EDE6] px-2.5 py-1.5 rounded-lg"
               >
                 Close
               </button>
@@ -380,7 +382,7 @@ export function HomePage({
                           placeholder="Email address"
                           value={email}
                           onChange={(e) => setEmail(e.target.value)}
-                          className="w-full min-h-[42px] px-3.5 rounded-lg bg-[#121216] border border-white/12 text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C]/60"
+                          className="w-full min-h-[44px] px-3.5 rounded-lg bg-[#121216] border border-white/12 text-base sm:text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C]/60"
                         />
                         <input
                           type="password"
@@ -390,7 +392,7 @@ export function HomePage({
                           placeholder="Password (min. 6 characters)"
                           value={password}
                           onChange={(e) => setPassword(e.target.value)}
-                          className="w-full min-h-[42px] px-3.5 rounded-lg bg-[#121216] border border-white/12 text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C]/60"
+                          className="w-full min-h-[44px] px-3.5 rounded-lg bg-[#121216] border border-white/12 text-base sm:text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C]/60"
                         />
                         <button
                           type="submit"

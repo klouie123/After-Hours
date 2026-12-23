@@ -230,7 +230,7 @@ interface SocketClient {
   roomId: string;
   playerId: string | null;
   isDisplayMode: boolean;
-  sessionToken: string;
+  lastPongAt: number;
 }
 
 const clients = new Set<SocketClient>();
@@ -389,6 +389,22 @@ app.post('/api/rooms/display', (req, res) => {
 });
 
 app.post('/api/rooms/leave', (req, res) => {
+  const session = extractAuth(req, req.body?.roomCode);
+  if (session?.player) {
+    const leavingRoomId = session.room.id;
+    const leavingPlayerId = session.player.id;
+    manager.leaveRoom(session);
+    for (const client of Array.from(clients)) {
+      if (client.roomId === leavingRoomId && client.playerId === leavingPlayerId) {
+        clients.delete(client);
+        try {
+          client.ws.close(1000, 'Left room');
+        } catch {
+          // Ignore already-closed socket
+        }
+      }
+    }
+  }
   clearSessionCookies(req, res);
   return res.json({ ok: true });
 });
@@ -522,9 +538,17 @@ app.post('/api/game/advance', (req, res) => {
 });
 
 app.post('/api/game/reconnect', (req, res) => {
-  const session = requireAuth(req, res, req.body?.roomCode);
+  const requestedCode =
+    typeof req.body?.roomCode === 'string' ? req.body.roomCode.trim().toUpperCase() : undefined;
+  const session = requireAuth(req, res, requestedCode);
   if (!session) return;
   manager.markConnection(session, true);
+  // Refresh cookie sliding window without logging or echoing raw credentials
+  const cookies = parseCookies(req.headers.cookie);
+  const activeToken = extractBearer(req) || cookies[SESSION_COOKIE];
+  if (activeToken) {
+    setSessionCookies(req, res, activeToken, session.room.code);
+  }
   return res.json({
     roomCode: session.room.code,
     state: manager.buildClientState(session.room, session.player, session.isDisplayMode),
@@ -562,6 +586,37 @@ const wss = new WebSocketServer({
   },
 });
 
+const WS_HEARTBEAT_INTERVAL_MS = 25_000;
+const WS_STALE_TIMEOUT_MS = 75_000;
+
+const wsHeartbeatHandle = setInterval(() => {
+  const now = Date.now();
+  for (const client of Array.from(clients)) {
+    if (client.ws.readyState !== WebSocket.OPEN) {
+      clients.delete(client);
+      continue;
+    }
+    if (now - client.lastPongAt > WS_STALE_TIMEOUT_MS) {
+      try {
+        client.ws.terminate();
+      } catch {
+        // Ignore already-closed socket
+      }
+      continue;
+    }
+    try {
+      client.ws.ping();
+    } catch {
+      // Termination handled on next sweep or close event
+    }
+  }
+}, WS_HEARTBEAT_INTERVAL_MS);
+wsHeartbeatHandle.unref?.();
+
+wss.on('close', () => {
+  clearInterval(wsHeartbeatHandle);
+});
+
 wss.on('connection', (ws, req) => {
   const cookies = parseCookies(req.headers.cookie);
   let activeClient: SocketClient | null = null;
@@ -577,19 +632,36 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    const nextPlayerId = session.player?.id ?? null;
+    // Avoid double markConnection/emit when cookie auth already attached this exact socket
+    if (
+      activeClient &&
+      activeClient.roomId === session.room.id &&
+      activeClient.playerId === nextPlayerId &&
+      activeClient.isDisplayMode === session.isDisplayMode
+    ) {
+      activeClient.lastPongAt = Date.now();
+      pushStateToSocket(activeClient);
+      return;
+    }
+
     if (activeClient) clients.delete(activeClient);
 
     activeClient = {
       ws,
       roomId: session.room.id,
-      playerId: session.player?.id ?? null,
+      playerId: nextPlayerId,
       isDisplayMode: session.isDisplayMode,
-      sessionToken: rawToken || cookies[SESSION_COOKIE] || '',
+      lastPongAt: Date.now(),
     };
     clients.add(activeClient);
     manager.markConnection(session, true);
     pushStateToSocket(activeClient);
   };
+
+  ws.on('pong', () => {
+    if (activeClient) activeClient.lastPongAt = Date.now();
+  });
 
   if (cookies[SESSION_COOKIE]) {
     attachSession(cookies[SESSION_COOKIE], cookies[ROOM_COOKIE]);
@@ -601,6 +673,7 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'auth') {
         attachSession(msg.token, msg.roomCode);
       } else if (msg.type === 'ping') {
+        if (activeClient) activeClient.lastPongAt = Date.now();
         ws.send(JSON.stringify({ type: 'pong', serverTime: Date.now() }));
       }
     } catch {
@@ -691,6 +764,7 @@ async function boot() {
 // Graceful shutdown flushes all queued Supabase snapshot writes
 async function shutdown(signal: string) {
   console.log(`Received ${signal}, flushing persistence queue...`);
+  clearInterval(wsHeartbeatHandle);
   manager.stopScheduler();
   await manager.flushPendingWrites();
   server.close(() => process.exit(0));

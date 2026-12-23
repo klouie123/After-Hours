@@ -70,10 +70,10 @@ export function CinematicNarrator({
     <section
       className={`relative overflow-hidden rounded-2xl border border-white/10 ${
         isDisplayMode
-          ? 'min-h-[68vh] flex flex-col justify-between p-8 md:p-14'
+          ? 'min-h-[60dvh] lg:min-h-[70dvh] flex flex-col justify-between p-6 sm:p-10 md:p-14 landscape-compact-card'
           : compact
-          ? 'min-h-[210px] flex flex-col justify-between p-5 md:p-6'
-          : 'min-h-[300px] md:min-h-[360px] flex flex-col justify-between p-6 md:p-10'
+          ? 'min-h-[200px] flex flex-col justify-between p-4 sm:p-6 landscape-compact-card'
+          : 'min-h-[260px] sm:min-h-[310px] md:min-h-[340px] flex flex-col justify-between p-5 sm:p-7 md:p-9 landscape-compact-card'
       }`}
     >
       <SceneBackdrop scene={event.scene} overlayStrength={isDisplayMode ? 'soft' : 'medium'} />
