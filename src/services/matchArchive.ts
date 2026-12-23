@@ -6,8 +6,7 @@ import type {
   RoleId,
 } from '../../shared/types.ts';
 import { getSupabaseAccessToken } from './supabaseAuth.ts';
-
-const apiOrigin = ((import.meta.env.VITE_API_ORIGIN as string | undefined) ?? '').replace(/\/$/, '');
+import { buildApiUrl } from './apiConfig.ts';
 
 export interface LoadedArchiveResponse {
   profile: { displayName: string; preferredAvatar: AvatarId } | null;
@@ -31,7 +30,7 @@ export async function saveCompletedMatchToArchive(params: {
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken) return false;
 
-  const res = await fetch(`${apiOrigin}/api/archive/save`, {
+  const res = await fetch(buildApiUrl('/api/archive/save'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -65,7 +64,7 @@ export async function loadMyArchivedMatches(): Promise<LoadedArchiveResponse> {
     };
   }
 
-  const res = await fetch(`${apiOrigin}/api/archive`, {
+  const res = await fetch(buildApiUrl('/api/archive'), {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
@@ -81,7 +80,7 @@ export async function deleteArchivedMatch(matchId: string): Promise<boolean> {
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken) return false;
 
-  const res = await fetch(`${apiOrigin}/api/archive/${encodeURIComponent(matchId)}`, {
+  const res = await fetch(buildApiUrl(`/api/archive/${encodeURIComponent(matchId)}`), {
     method: 'DELETE',
     headers: {
       Authorization: `Bearer ${accessToken}`,

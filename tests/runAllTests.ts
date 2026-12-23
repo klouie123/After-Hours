@@ -9,6 +9,7 @@ import { evaluateVictory } from '../game/engine/victoryChecker.ts';
 import { NEUTRAL_NIGHT_WHISPERS } from '../game/narration/narratorTemplates.ts';
 import { ROLE_PRESETS, ROLE_REGISTRY, validateRoleSetup } from '../game/roles/roleRegistry.ts';
 import type { AssignedRoleRecord } from '../game/engine/roleDistributor.ts';
+import { buildApiUrl, buildWsUrl, normalizeApiOrigin } from '../src/services/apiConfig.ts';
 
 let passed = 0;
 const queue: Array<{ name: string; fn: () => void | Promise<void> }> = [];
@@ -970,6 +971,63 @@ test('Crash recovery never duplicates night resolution, vote executions, or leak
   assert.equal(supaSrc.includes('if (chatRes.error)'), true);
   const mig002 = fs.readFileSync('supabase/migrations/002_persistence_and_archive.sql', 'utf8');
   assert.equal(mig002.includes('idx_match_history_session_id'), true);
+});
+
+test('Production API & WebSocket URL resolution constructs exact backend reconnect URL and forbids relative fallback when origin is required', () => {
+  // Normalization handles whitespace, trailing slashes, and accidental /api suffix
+  assert.equal(normalizeApiOrigin('  https://after-hours-server.onrender.com/  '), 'https://after-hours-server.onrender.com');
+  assert.equal(normalizeApiOrigin('https://after-hours-server.onrender.com/api/'), 'https://after-hours-server.onrender.com');
+  assert.equal(normalizeApiOrigin(''), '');
+  assert.throws(() => normalizeApiOrigin('ftp://invalid.example.com'), /Invalid VITE_API_ORIGIN protocol/);
+  assert.throws(() => normalizeApiOrigin('not-a-valid-url'), /Invalid VITE_API_ORIGIN/);
+
+  // Reconnect URL resolves cleanly to backend origin (never relative, never /api/api/...)
+  assert.equal(
+    buildApiUrl('/api/game/reconnect', { apiOrigin: 'https://after-hours-server.onrender.com/' }),
+    'https://after-hours-server.onrender.com/api/game/reconnect'
+  );
+  assert.equal(
+    buildApiUrl('/api/game/reconnect', { apiOrigin: 'https://after-hours-server.onrender.com/api' }),
+    'https://after-hours-server.onrender.com/api/game/reconnect'
+  );
+
+  // Split Vercel builds throw rather than silently falling back to relative /api/game/reconnect (404)
+  assert.throws(
+    () => buildApiUrl('/api/game/reconnect', { apiOrigin: '', requireOrigin: true }),
+    /Missing VITE_API_ORIGIN/
+  );
+  assert.throws(
+    () => buildWsUrl('/ws', { apiOrigin: '', requireOrigin: true }),
+    /Missing VITE_API_ORIGIN/
+  );
+
+  // WebSocket URL derives wss:// or ws:// cleanly from configured API origin
+  assert.equal(
+    buildWsUrl('/ws', { apiOrigin: 'https://after-hours-server.onrender.com/api/' }),
+    'wss://after-hours-server.onrender.com/ws'
+  );
+  assert.equal(
+    buildWsUrl('/ws', { apiOrigin: 'http://localhost:3000' }),
+    'ws://localhost:3000/ws'
+  );
+
+  // Single-origin fallback (AI Studio preview / local dev) stays functional when origin is not required
+  assert.equal(buildApiUrl('/api/game/reconnect', { apiOrigin: '', requireOrigin: false }), '/api/game/reconnect');
+  assert.equal(
+    buildWsUrl('/ws', { apiOrigin: '', requireOrigin: false, fallbackProtocol: 'wss:', fallbackHost: 'preview.example.com' }),
+    'wss://preview.example.com/ws'
+  );
+
+  // Static check: all frontend API/WS services route through centralized apiConfig.ts
+  for (const file of ['src/services/gameApi.ts', 'src/services/matchArchive.ts', 'src/services/realtime.ts']) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert.equal(content.includes('./apiConfig.ts'), true, `${file} must import apiConfig.ts`);
+    assert.equal(content.includes('VITE_API_ORIGIN'), false, `${file} must not duplicate VITE_API_ORIGIN parsing`);
+  }
+
+  // Backend route check: exact POST /api/game/reconnect route exists on Express server
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverSrc.includes("app.post('/api/game/reconnect'"), true);
 });
 
 (async () => {

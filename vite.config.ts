@@ -33,10 +33,37 @@ export default defineConfig(({mode}) => {
     ''
   ).trim();
 
+  // Safe PUBLIC-ONLY API origin mapping for split Vercel frontend + persistent Node backend.
+  const rawApiOrigin = (process.env.VITE_API_ORIGIN || env.VITE_API_ORIGIN || '').trim();
+  const isVercelBuild = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
+
+  let normalizedApiOrigin = '';
+  if (rawApiOrigin) {
+    const cleaned = rawApiOrigin.replace(/\/+$/, '').replace(/\/api$/i, '').replace(/\/+$/, '');
+    let parsed: URL;
+    try {
+      parsed = new URL(cleaned);
+    } catch {
+      throw new Error(
+        `Invalid VITE_API_ORIGIN "${rawApiOrigin}". Use an http(s) origin like https://your-backend.onrender.com.`
+      );
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Invalid VITE_API_ORIGIN protocol "${parsed.protocol}". Use http:// or https://.`);
+    }
+    normalizedApiOrigin = parsed.origin;
+  } else if (isVercelBuild) {
+    throw new Error(
+      'Missing VITE_API_ORIGIN in Vercel build environment. Set VITE_API_ORIGIN to your Railway/Render backend origin (e.g. https://your-backend.onrender.com) so /api/* and /ws requests reach the Express backend instead of returning 404 on Vercel.'
+    );
+  }
+
   return {
     define: {
       __AFTER_HOURS_SUPABASE_URL__: JSON.stringify(publicSupabaseUrl),
       __AFTER_HOURS_SUPABASE_CLIENT_KEY__: JSON.stringify(publicSupabaseClientKey),
+      __AFTER_HOURS_API_ORIGIN__: JSON.stringify(normalizedApiOrigin),
+      __AFTER_HOURS_REQUIRE_API_ORIGIN__: JSON.stringify(isVercelBuild),
     },
     plugins: [
       react(),

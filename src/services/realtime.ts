@@ -1,5 +1,6 @@
 import type { ClientGameState } from '../../shared/types.ts';
 import { getMemorySessionToken } from './gameApi.ts';
+import { buildWsUrl } from './apiConfig.ts';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
 
@@ -22,15 +23,7 @@ export function subscribeToRoom(params: {
     if (closed) return;
     params.onStatus(attempt === 0 ? 'connecting' : 'reconnecting');
 
-    const rawApiOrigin = ((import.meta.env.VITE_API_ORIGIN as string | undefined) ?? '').trim().replace(/\/$/, '');
-    let wsBase: string;
-    if (rawApiOrigin) {
-      wsBase = rawApiOrigin.replace(/^http/i, 'ws');
-    } else {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      wsBase = `${protocol}//${window.location.host}`;
-    }
-    const url = `${wsBase}/ws`;
+    const url = buildWsUrl('/ws');
 
     try {
       ws = new WebSocket(url);

@@ -1,4 +1,5 @@
 import type { AvatarId, ChatChannel, ClientGameState, RoomSettings } from '../../shared/types.ts';
+import { buildApiUrl } from './apiConfig.ts';
 
 // Session token held in JS memory ONLY (never stored in localStorage/sessionStorage).
 // Refresh reconnection relies on the server-issued HttpOnly SameSite=None Partitioned cookie.
@@ -12,8 +13,6 @@ export function getMemorySessionToken(): string | null {
   return memorySessionToken;
 }
 
-const apiOrigin = ((import.meta.env.VITE_API_ORIGIN as string | undefined) ?? '').replace(/\/$/, '');
-
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -23,7 +22,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     headers.Authorization = `Bearer ${memorySessionToken}`;
   }
 
-  const res = await fetch(`${apiOrigin}${path}`, {
+  const res = await fetch(buildApiUrl(path), {
     ...init,
     credentials: 'include',
     headers,
