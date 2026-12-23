@@ -777,6 +777,7 @@ app.post('/api/game/action', (req, res) => {
     promptId: z.string().min(1).max(128),
     targetId: z.string().min(1).max(128).nullable(),
     message: z.string().max(180).optional(),
+    skip: z.boolean().optional(),
     idempotencyKey: z.string().max(128).optional(),
   });
   const parsed = schema.safeParse(req.body);

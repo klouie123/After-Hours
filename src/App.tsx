@@ -20,7 +20,9 @@ import {
   gameApi,
   getLastRoomHint,
   isSessionRejectedError,
+  isStaleNightActionError,
   isTransientNetworkError,
+  isVotingClosedError,
   reconnectWithWakeRetry,
   setLastRoomHint,
 } from './services/gameApi.ts';
@@ -94,6 +96,15 @@ function AfterHoursApp() {
     },
     [cancelWakeRetry]
   );
+
+  const refreshAuthoritativeState = useCallback(async () => {
+    try {
+      const res = await gameApi.getState();
+      applyAuthoritativeState(res.state);
+    } catch {
+      // Preserve existing state and allow caller to surface the action error
+    }
+  }, [applyAuthoritativeState]);
 
   const startWakeRetryLoop = useCallback(
     (targetCode?: string) => {
@@ -523,13 +534,28 @@ function AfterHoursApp() {
             const res = await gameApi.resumeGame(gameState.pause.pauseVersion);
             applyAuthoritativeState(res.state);
           }}
-          onSubmitAction={async (promptId, targetId, message) => {
-            const res = await gameApi.submitAction({ promptId, targetId, message });
-            applyAuthoritativeState(res.state);
+          onSubmitAction={async (promptId, targetId, message, skip) => {
+            try {
+              const res = await gameApi.submitAction({ promptId, targetId, message, skip });
+              applyAuthoritativeState(res.state);
+            } catch (err) {
+              if (isStaleNightActionError(err)) {
+                await refreshAuthoritativeState();
+                throw new Error('This night action has expired or is no longer available.');
+              }
+              throw err;
+            }
           }}
           onVote={async (targetId) => {
-            const res = await gameApi.submitVote(targetId);
-            applyAuthoritativeState(res.state);
+            try {
+              const res = await gameApi.submitVote(targetId);
+              applyAuthoritativeState(res.state);
+            } catch (err) {
+              if (isVotingClosedError(err)) {
+                await refreshAuthoritativeState();
+              }
+              throw err;
+            }
           }}
           onSendChat={(channel, body) => gameApi.sendChat(channel, body)}
           onAdvance={async () => {

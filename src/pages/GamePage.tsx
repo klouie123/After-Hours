@@ -66,7 +66,12 @@ export function GamePage({
   onRetryConnection?: () => Promise<void>;
   onPause: () => Promise<void>;
   onResume: () => Promise<void>;
-  onSubmitAction: (promptId: string, targetId: string | null, message?: string) => Promise<void>;
+  onSubmitAction: (
+    promptId: string,
+    targetId: string | null,
+    message?: string,
+    skip?: boolean
+  ) => Promise<void>;
   onVote: (targetId: string | null) => Promise<void>;
   onSendChat: (channel: ChatChannel, body: string) => Promise<void>;
   onAdvance: () => Promise<void>;
@@ -84,7 +89,7 @@ export function GamePage({
   const [textSpeed, setTextSpeed] = useState<TextSpeed>(state.settings.narratorTextSpeed);
   const [muted, setMuted] = useState(!state.settings.audioEnabled);
   const [captionsEnabled, setCaptionsEnabled] = useState(state.settings.captionsEnabled);
-  const [busy, setBusy] = useState(false);
+  const [busyScopes, setBusyScopes] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   const [archivedSaved, setArchivedSaved] = useState(false);
 
@@ -146,15 +151,22 @@ export function GamePage({
   const canPause = !state.isDisplayMode && state.phase !== 'GAME_OVER' && !state.pause.isPaused;
   const aliveCount = state.players.filter((p) => p.isAlive).length;
 
-  const runAction = async (fn: () => Promise<void>) => {
-    setBusy(true);
+  const inFlightActionsRef = useRef<Set<string>>(new Set());
+  const isBusy = (scope: string): boolean => busyScopes.has(scope);
+  const runAction = async (scope: string, fn: () => Promise<void>): Promise<boolean> => {
+    if (inFlightActionsRef.current.has(scope)) return false;
+    inFlightActionsRef.current.add(scope);
+    setBusyScopes(new Set(inFlightActionsRef.current));
     setError(null);
     try {
       await fn();
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to complete action.');
+      return false;
     } finally {
-      setBusy(false);
+      inFlightActionsRef.current.delete(scope);
+      setBusyScopes(new Set(inFlightActionsRef.current));
     }
   };
 
@@ -237,9 +249,11 @@ export function GamePage({
       {state.pause.isPaused ? (
         <PauseOverlay
           state={state}
-          onResume={() => runAction(onResume)}
+          onResume={async () => {
+            await runAction('resume', onResume);
+          }}
           onSendChat={onSendChat}
-          resuming={busy}
+          resuming={isBusy('resume')}
         />
       ) : state.phase === 'GAME_OVER' && state.victory ? (
         <section className="relative overflow-hidden rounded-2xl border border-[#C9A45C]/30 bg-[#121216] p-5 sm:p-8 lg:p-10 space-y-7">
@@ -303,8 +317,8 @@ export function GamePage({
             {isHost && (
               <button
                 type="button"
-                disabled={busy}
-                onClick={() => runAction(onRestart)}
+                disabled={isBusy('restart')}
+                onClick={() => runAction('restart', onRestart)}
                 className="min-h-[48px] px-6 py-3 rounded-lg bg-[#C9A45C] text-[#0A0A0C] font-semibold text-sm flex items-center gap-2 hover:bg-[#DFD0AE] transition-colors whitespace-nowrap"
               >
                 <RotateCcw className="w-4 h-4" />
@@ -315,7 +329,7 @@ export function GamePage({
             {isSignedIn && (
               <button
                 type="button"
-                disabled={archivedSaved || busy}
+                disabled={archivedSaved || isBusy('archive')}
                 onClick={async () => {
                   const ok = await onSaveArchive();
                   if (ok) setArchivedSaved(true);
@@ -354,17 +368,23 @@ export function GamePage({
           />
 
           {/* Private active night prompt — strictly rendered ONLY for the active actor */}
-          {state.activePrompt && (
-            <NightActionPanel
-              prompt={state.activePrompt}
-              serverTime={state.serverTime}
-              isPaused={state.pause.isPaused}
-              submitting={busy}
-              onSubmit={(targetId, message) =>
-                runAction(() => onSubmitAction(state.activePrompt!.promptId, targetId, message))
-              }
-            />
-          )}
+          {state.activePrompt && (() => {
+            const activePrompt = state.activePrompt;
+            return (
+              <NightActionPanel
+                key={activePrompt.promptId}
+                prompt={activePrompt}
+                serverTime={state.serverTime}
+                isPaused={state.pause.isPaused}
+                submitting={isBusy('nightAction')}
+                onSubmit={(targetId, message, skip) =>
+                  runAction('nightAction', () =>
+                    onSubmitAction(activePrompt.promptId, targetId, message, skip)
+                  )
+                }
+              />
+            );
+          })()}
 
           {/* Voting Panel */}
           {state.voteStatus && (state.phase === 'VOTING' || state.phase === 'EXECUTION') && (
@@ -374,8 +394,8 @@ export function GamePage({
               voteStatus={state.voteStatus}
               remainingMs={remainingMs}
               isPaused={state.pause.isPaused}
-              submitting={busy}
-              onVote={(targetId) => runAction(() => onVote(targetId))}
+              submitting={isBusy('vote')}
+              onVote={(targetId) => runAction('vote', () => onVote(targetId))}
             />
           )}
 
@@ -451,8 +471,8 @@ export function GamePage({
         {isHost && state.phase !== 'GAME_OVER' && (
           <button
             type="button"
-            disabled={busy}
-            onClick={() => runAction(onEndMatch)}
+            disabled={isBusy('endMatch')}
+            onClick={() => runAction('endMatch', onEndMatch)}
             className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#8B2635]/50 text-[#E06C7C] text-xs flex items-center gap-1.5 hover:bg-[#8B2635]/15 transition-colors whitespace-nowrap"
           >
             <StopCircle className="w-3.5 h-3.5" />
@@ -466,7 +486,9 @@ export function GamePage({
         self={state.self}
         isLobby={false}
         canTransferHost={isHost}
-        onTransferHost={(id) => runAction(() => onTransferHost(id))}
+        onTransferHost={async (id) => {
+          await runAction('transferHost', () => onTransferHost(id));
+        }}
       />
     </div>
   );
@@ -506,8 +528,8 @@ export function GamePage({
             {canPause && (
               <button
                 type="button"
-                disabled={busy}
-                onClick={() => runAction(onPause)}
+                disabled={isBusy('pause')}
+                onClick={() => runAction('pause', onPause)}
                 className="min-h-[38px] px-3 sm:px-3.5 py-1.5 rounded-lg bg-[#18181D] border border-[#C9A45C]/35 text-[#DFD0AE] text-xs font-medium flex items-center gap-1.5 hover:bg-[#C9A45C]/15 transition-colors whitespace-nowrap"
               >
                 <Pause className="w-3.5 h-3.5" />
@@ -522,8 +544,8 @@ export function GamePage({
                 state.phase === 'MORNING_ANNOUNCEMENT') && (
                 <button
                   type="button"
-                  disabled={busy}
-                  onClick={() => runAction(onAdvance)}
+                  disabled={isBusy('advance')}
+                  onClick={() => runAction('advance', onAdvance)}
                   className="hidden sm:flex min-h-[38px] px-3 py-1.5 rounded-lg border border-white/15 text-[#CFCAC0] text-xs items-center gap-1 hover:text-[#F0EDE6] transition-colors whitespace-nowrap"
                   title="Advance to next phase"
                 >

@@ -4,6 +4,13 @@ import type { PrivateActionPrompt } from '../../../shared/types.ts';
 import { AvatarGlyph } from '../shared/AvatarGlyph.tsx';
 import { formatDuration, useServerCountdown } from '../shared/CountdownTimer.tsx';
 
+export function resolveNightActionTargetId(
+  prompt: Pick<PrivateActionPrompt, 'requiresTarget'>,
+  selectedId: string | null
+): string | null {
+  return prompt.requiresTarget ? selectedId : null;
+}
+
 export function NightActionPanel({
   prompt,
   serverTime,
@@ -14,12 +21,14 @@ export function NightActionPanel({
   prompt: PrivateActionPrompt;
   serverTime: number;
   isPaused: boolean;
-  onSubmit: (targetId: string | null, message?: string) => Promise<void>;
+  onSubmit: (targetId: string | null, message?: string, skip?: boolean) => Promise<boolean | void>;
   submitting: boolean;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [tipMessage, setTipMessage] = useState('');
   const remainingMs = useServerCountdown(prompt.deadlineAt, serverTime, isPaused, null, false);
+  const isExpired = !isPaused && remainingMs !== null && remainingMs <= 0;
+  const controlsDisabled = submitting || isPaused || isExpired;
 
   if (prompt.submitted) {
     return (
@@ -61,9 +70,9 @@ export function NightActionPanel({
               <button
                 key={target.id}
                 type="button"
-                disabled={submitting || isPaused}
+                disabled={controlsDisabled}
                 onClick={() => setSelectedId(target.id)}
-                className={`min-h-[52px] px-3 py-2.5 rounded-xl border text-left flex items-center gap-2.5 transition-colors ${
+                className={`min-h-[52px] px-3 py-2.5 rounded-xl border text-left flex items-center gap-2.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                   active
                     ? 'bg-[#C9A45C]/15 border-[#C9A45C] text-[#F0EDE6]'
                     : 'bg-[#121216] border-white/10 text-[#CFCAC0] hover:border-white/25'
@@ -87,19 +96,33 @@ export function NightActionPanel({
           <textarea
             id="anonymous-tip"
             value={tipMessage}
+            disabled={controlsDisabled}
             onChange={(e) => setTipMessage(e.target.value.slice(0, 180))}
             rows={2}
             placeholder="Write a brief unsigned warning or clue..."
-            className="w-full rounded-xl bg-[#121216] border border-white/10 px-3.5 py-2.5 text-base sm:text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C]"
+            className="w-full rounded-xl bg-[#121216] border border-white/10 px-3.5 py-2.5 text-base sm:text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C] disabled:opacity-50 disabled:cursor-not-allowed"
           />
         </div>
+      )}
+
+      {isExpired && (
+        <p className="text-xs text-[#DFD0AE]">
+          This night action has expired or is no longer available.
+        </p>
       )}
 
       <div className="flex flex-wrap items-center gap-3 pt-1">
         <button
           type="button"
-          disabled={submitting || isPaused || (prompt.requiresTarget && !selectedId)}
-          onClick={() => onSubmit(prompt.requiresTarget ? selectedId : 'activate', tipMessage)}
+          disabled={controlsDisabled || (prompt.requiresTarget && !selectedId)}
+          onClick={() => {
+            if (controlsDisabled || (prompt.requiresTarget && !selectedId)) return;
+            void onSubmit(
+              resolveNightActionTargetId(prompt, selectedId),
+              prompt.allowMessage ? tipMessage : undefined,
+              false
+            );
+          }}
           className="flex-1 min-h-[48px] px-5 py-3 rounded-lg bg-[#C9A45C] text-[#0A0A0C] font-semibold text-sm hover:bg-[#DFD0AE] disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
         >
           {submitting ? 'Submitting...' : 'Confirm Action'}
@@ -108,9 +131,12 @@ export function NightActionPanel({
         {prompt.allowsSkip && (
           <button
             type="button"
-            disabled={submitting || isPaused}
-            onClick={() => onSubmit(null)}
-            className="min-h-[48px] px-5 py-3 rounded-lg border border-white/15 text-[#CFCAC0] text-sm hover:text-[#F0EDE6] hover:border-white/30 transition-colors whitespace-nowrap"
+            disabled={controlsDisabled}
+            onClick={() => {
+              if (controlsDisabled) return;
+              void onSubmit(null, undefined, true);
+            }}
+            className="min-h-[48px] px-5 py-3 rounded-lg border border-white/15 text-[#CFCAC0] text-sm hover:text-[#F0EDE6] hover:border-white/30 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
           >
             Skip Tonight
           </button>

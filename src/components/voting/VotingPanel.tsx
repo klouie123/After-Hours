@@ -18,12 +18,13 @@ export function VotingPanel({
   voteStatus: VoteStatusDTO;
   remainingMs: number | null;
   isPaused: boolean;
-  onVote: (targetId: string | null) => Promise<void>;
+  onVote: (targetId: string | null) => Promise<boolean | void>;
   submitting: boolean;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(voteStatus.myVoteTargetId);
   const aliveOthers = players.filter((p) => p.isAlive && p.id !== self?.id);
-  const canVote = Boolean(self?.isAlive && voteStatus.votingOpen && !isPaused);
+  const isExpired = !isPaused && remainingMs !== null && remainingMs <= 0;
+  const canVote = Boolean(self?.isAlive && voteStatus.votingOpen && !isPaused && !isExpired);
 
   return (
     <section className="bg-[#18181D] border border-white/10 rounded-2xl p-5 md:p-6 space-y-5">
@@ -97,8 +98,11 @@ export function VotingPanel({
                   key={player.id}
                   type="button"
                   disabled={!canVote || submitting}
-                  onClick={() => setSelectedId(player.id)}
-                  className={`min-h-[52px] px-3 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors ${
+                  onClick={() => {
+                    if (!canVote || submitting) return;
+                    setSelectedId(player.id);
+                  }}
+                  className={`min-h-[52px] px-3 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                     isSelected
                       ? 'bg-[#8B2635]/20 border-[#B83B4D] text-[#F0EDE6]'
                       : 'bg-[#121216] border-white/10 text-[#CFCAC0] hover:border-white/25'
@@ -116,11 +120,20 @@ export function VotingPanel({
             })}
           </div>
 
+          {isExpired && voteStatus.votingOpen && (
+            <p className="text-xs text-[#DFD0AE]">
+              Voting has closed — tallying ballots...
+            </p>
+          )}
+
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
               disabled={!canVote || submitting || !selectedId}
-              onClick={() => onVote(selectedId)}
+              onClick={() => {
+                if (!canVote || submitting || !selectedId) return;
+                void onVote(selectedId);
+              }}
               className="flex-1 min-h-[48px] px-5 py-3 rounded-lg bg-[#8B2635] text-[#F0EDE6] font-semibold text-sm hover:bg-[#A32F40] disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
             >
               {submitting
@@ -133,11 +146,12 @@ export function VotingPanel({
             <button
               type="button"
               disabled={!canVote || submitting}
-              onClick={() => {
-                setSelectedId(null);
-                void onVote(null);
+              onClick={async () => {
+                if (!canVote || submitting) return;
+                const ok = await onVote(null);
+                if (ok) setSelectedId(null);
               }}
-              className={`min-h-[48px] px-5 py-3 rounded-lg border text-sm transition-colors whitespace-nowrap ${
+              className={`min-h-[48px] px-5 py-3 rounded-lg border text-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap ${
                 voteStatus.hasVoted && voteStatus.myVoteTargetId === null
                   ? 'border-[#C9A45C] text-[#DFD0AE]'
                   : 'border-white/15 text-[#9B968B] hover:text-[#F0EDE6]'

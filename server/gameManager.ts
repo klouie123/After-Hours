@@ -1141,6 +1141,7 @@ export class AfterHoursGameManager {
       promptId: string;
       targetId: string | null;
       message?: string;
+      skip?: boolean;
       idempotencyKey?: string;
     },
     now = Date.now()
@@ -1162,23 +1163,62 @@ export class AfterHoursGameManager {
       return { ok: false, status: 403, error: 'No active night action is assigned to you right now.' };
     }
 
-    if (room.nightStepDeadlineAt && now > room.nightStepDeadlineAt) {
+    if (room.nightStepDeadlineAt && now >= room.nightStepDeadlineAt) {
       return { ok: false, status: 408, error: 'The window for this action has expired.' };
     }
 
-    // Reject duplicate action submissions
+    // Reject duplicate action submissions (including a follow-up submit during the 1.2s skip/confirm privacy beat)
     const duplicate = room.nightActions.some(
       (a) =>
         a.nightNumber === room.dayNumber &&
         a.actorId === player.id &&
         a.actionType === active.actionType
     );
-    if (duplicate) {
+    if (duplicate || room.pendingAdvanceAfterSubmitTimer !== null) {
       return { ok: false, status: 409, error: 'You have already submitted this action.' };
     }
 
     const rec = room.roles.get(player.id);
     if (!rec) return { ok: false, status: 400, error: 'Role assignment missing.' };
+
+    // Explicit Skip Tonight: never activates, consumes, or records an action; advances the queue.
+    if (payload.skip === true) {
+      if (payload.targetId !== null) {
+        return { ok: false, status: 400, error: 'Cannot specify a target when skipping an action.' };
+      }
+      room.pendingAdvanceAfterSubmitTimer = now + 1200;
+      this.emit(room);
+      return { ok: true };
+    }
+
+    if (active.actionType === 'instinct_card') {
+      if (!rec.instinctCardId) {
+        return { ok: false, status: 400, error: 'No instinct card is assigned.' };
+      }
+      if (rec.instinctCardUsed) {
+        return { ok: false, status: 409, error: 'This instinct card has already been used.' };
+      }
+      const card = INSTINCT_CARD_REGISTRY[rec.instinctCardId];
+      if (payload.targetId === null) {
+        if (card.requiresTarget) {
+          return { ok: false, status: 400, error: 'Select another living player.' };
+        }
+        // Require explicit skip: false confirmation for no-target instinct cards so ambiguous nulls never activate them.
+        if (payload.skip !== false) {
+          return { ok: false, status: 400, error: 'Specify whether to confirm or skip this action.' };
+        }
+      } else if (!card.requiresTarget) {
+        return { ok: false, status: 400, error: 'This action does not accept a target.' };
+      }
+    } else if (active.actionType === 'role_ability' && payload.targetId === null) {
+      if (payload.skip === false) {
+        return { ok: false, status: 400, error: 'Select a valid target.' };
+      }
+      // Preserve legacy skip behavior for role abilities omitting `skip` with `targetId: null`
+      room.pendingAdvanceAfterSubmitTimer = now + 1200;
+      this.emit(room);
+      return { ok: true };
+    }
 
     // Validate target eligibility server-side
     if (payload.targetId !== null) {
@@ -1224,7 +1264,7 @@ export class AfterHoursGameManager {
       submittedAt: now,
     });
 
-    // Update cooldown / usage counters only if action wasn't skipped
+    // Update cooldown / usage counters only after action acceptance
     if (active.actionType === 'role_ability' && payload.targetId !== null) {
       const def = ROLE_REGISTRY[rec.roleId];
       if (def.noConsecutiveRepeat) rec.lastProtectedTargetId = payload.targetId;
@@ -1232,14 +1272,8 @@ export class AfterHoursGameManager {
         rec.usesRemaining = Math.max(0, rec.usesRemaining - 1);
       }
       if (def.cooldownNights) rec.lastUsedNight = room.dayNumber;
-    } else if (active.actionType === 'instinct_card' && payload.targetId !== undefined) {
-      if (
-        rec.instinctCardId === 'self_defense' ||
-        rec.instinctCardId === 'last_witness' ||
-        payload.targetId !== null
-      ) {
-        rec.instinctCardUsed = true;
-      }
+    } else if (active.actionType === 'instinct_card') {
+      rec.instinctCardUsed = true;
     }
 
     // Privacy beat: delay advancing to next queued actor slightly (1.2s)
@@ -1262,7 +1296,7 @@ export class AfterHoursGameManager {
     if (room.phase !== 'VOTING') {
       return { ok: false, status: 400, error: 'Voting is not currently open.' };
     }
-    if (room.phaseDeadlineAt && now > room.phaseDeadlineAt) {
+    if (room.phaseDeadlineAt && now >= room.phaseDeadlineAt) {
       return { ok: false, status: 408, error: 'Voting has closed.' };
     }
 
@@ -1572,6 +1606,21 @@ export class AfterHoursGameManager {
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
 
+    // submitNightAction marks instinctCardUsed = true immediately upon acceptance
+    // (for UI display and restart persistence). Clear it only on a shallow copy
+    // for instinct actions submitted during this night so resolveNight does not skip them.
+    const currentNightInstinctActors = new Set(
+      room.nightActions
+        .filter((a) => a.actionType === 'instinct_card' && a.nightNumber === room.dayNumber)
+        .map((a) => a.actorId)
+    );
+    const rolesForResolution = new Map(
+      Array.from(room.roles.entries()).map(([playerId, rec]) => [
+        playerId,
+        currentNightInstinctActors.has(playerId) ? { ...rec, instinctCardUsed: false } : rec,
+      ])
+    );
+
     const resolution = resolveNight({
       nightNumber: room.dayNumber,
       players: Array.from(room.players.values()).map((p) => ({
@@ -1579,7 +1628,7 @@ export class AfterHoursGameManager {
         name: p.name,
         isAlive: p.isAlive,
       })),
-      roles: room.roles,
+      roles: rolesForResolution,
       actions: room.nightActions,
       revealRoleOnElimination: room.settings.revealRoleOnElimination,
       lastNightClueFallback: room.lastNightSummaryClue,
@@ -1990,7 +2039,7 @@ export class AfterHoursGameManager {
               eligibleTargets,
               requiresTarget: def.targetRequirement !== 'none',
               allowsSkip: true,
-              submitted: Boolean(alreadySubmitted),
+              submitted: Boolean(alreadySubmitted || room.pendingAdvanceAfterSubmitTimer !== null),
               submittedTargetId: alreadySubmitted?.targetId ?? null,
             };
           } else if (current.actionType === 'instinct_card' && rec.instinctCardId) {
@@ -2014,7 +2063,7 @@ export class AfterHoursGameManager {
               requiresTarget: card.requiresTarget,
               allowsSkip: true,
               allowMessage: card.id === 'anonymous_tip',
-              submitted: Boolean(alreadySubmitted),
+              submitted: Boolean(alreadySubmitted || room.pendingAdvanceAfterSubmitTimer !== null),
               submittedTargetId: alreadySubmitted?.targetId ?? null,
             };
           }

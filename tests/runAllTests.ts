@@ -17,11 +17,22 @@ import { NEUTRAL_NIGHT_WHISPERS } from '../game/narration/narratorTemplates.ts';
 import { ROLE_PRESETS, ROLE_REGISTRY, validateRoleSetup } from '../game/roles/roleRegistry.ts';
 import type { AssignedRoleRecord } from '../game/engine/roleDistributor.ts';
 import { buildApiUrl, buildWsUrl, normalizeApiOrigin } from '../src/services/apiConfig.ts';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { NightActionPanel, resolveNightActionTargetId } from '../src/components/player/NightActionPanel.tsx';
+import { VotingPanel } from '../src/components/voting/VotingPanel.tsx';
 import {
   DEFAULT_RECONNECT_TIMEOUT_MS,
   MAX_WAKE_RETRY_WINDOW_MS,
+  NIGHT_ACTION_EXPIRED_ERROR,
+  NIGHT_ACTIONS_CLOSED_ERROR,
+  STALE_NIGHT_ACTION_ERROR,
+  VOTING_CLOSED_PHASE_ERROR,
+  VOTING_DEADLINE_EXPIRED_ERROR,
   isSessionRejectedError,
+  isStaleNightActionError,
   isTransientNetworkError,
+  isVotingClosedError,
   reconnectWithWakeRetry,
   type ApiError,
   type WakeRetryProgress,
@@ -2212,6 +2223,747 @@ test('Execution and Morning phase transition regression: routes through VICTORY_
   }
   gm.tick();
   assert.equal(r4.room.phase, 'GAME_OVER');
+});
+
+test('Night action reliability regression: no-target null payloads, actor/prompt/deadline guards, card consumption safety, and UI expiration', () => {
+  const createStartedRoom = () => {
+    const gm = new AfterHoursGameManager();
+    const baseTime = 8_000_000;
+    const created = gm.createRoom({ hostName: 'P1', hostAvatar: 'lantern', preset: 6, now: baseTime });
+    for (let i = 2; i <= 6; i++) {
+      const res = gm.joinRoom({ roomCode: created.room.code, name: `P${i}`, avatar: 'mask', now: baseTime });
+      assert.equal(res.ok, true);
+    }
+    const hostSession = gm.authenticateToken(created.room.code, created.sessionToken)!;
+    assert.equal(gm.startMatch(hostSession, baseTime).ok, true);
+    // Advance ROLE_ASSIGNMENT -> NIGHT_INTRO -> NIGHT_ACTIONS
+    gm.tick(created.room.phaseDeadlineAt! + 10);
+    gm.tick(created.room.phaseDeadlineAt! + 10);
+    assert.equal(created.room.phase, 'NIGHT_ACTIONS');
+    return { gm, room: created.room };
+  };
+
+  // Helper to configure a deterministic crew_member with a specific no-target instinct card as active actor
+  const prepareInstinctPrompt = (cardId: 'last_witness' | 'self_defense') => {
+    const { gm, room } = createStartedRoom();
+    const crewEntry = Array.from(room.roles.entries()).find(([, r]) => r.roleId === 'crew_member')!;
+    const actor = room.players.get(crewEntry[0])!;
+    crewEntry[1].instinctCardId = cardId;
+    crewEntry[1].instinctCardUsed = false;
+
+    const assassinEntry = Array.from(room.roles.entries()).find(([, r]) => r.roleId === 'assassin')!;
+    const assassin = room.players.get(assassinEntry[0])!;
+
+    const now = room.phaseStartedAt + 1000;
+    const promptId = `test-prm-${cardId}`;
+    room.nightQueue = [
+      { actorId: assassin.id, actionType: 'role_ability', priority: 10, promptId: 'test-prm-assassin' },
+      { actorId: actor.id, actionType: 'instinct_card', priority: 120, promptId },
+    ];
+    room.nightQueueIndex = 0;
+    room.nightActions = [];
+    room.nightStepDeadlineAt = now + 30_000;
+    room.pendingAdvanceAfterSubmitTimer = null;
+
+    return { gm, room, actor, rec: crewEntry[1], assassin, promptId, now };
+  };
+
+  // 1. resolveNightActionTargetId sends null for no-target actions and selectedId for target-required actions
+  assert.equal(resolveNightActionTargetId({ requiresTarget: false }, null), null);
+  assert.equal(resolveNightActionTargetId({ requiresTarget: false }, 'some-id'), null);
+  assert.equal(resolveNightActionTargetId({ requiresTarget: true }, 'player-42'), 'player-42');
+  assert.equal(resolveNightActionTargetId({ requiresTarget: true }, null), null);
+
+  // 2. Last Witness: literal 'activate' rejected without consuming card; null accepted and produces clue
+  {
+    const { gm, room, actor, rec, assassin, promptId, now } = prepareInstinctPrompt('last_witness');
+    const other = Array.from(room.players.values()).find((p) => p.id !== actor.id && p.id !== assassin.id)!;
+
+    // Target-required action (Assassin) submits a valid target ID and succeeds
+    const validTargetSubmit = gm.submitNightAction(
+      { room, player: assassin, isDisplayMode: false },
+      { promptId: 'test-prm-assassin', targetId: other.id },
+      now
+    );
+    assert.equal(validTargetSubmit.ok, true);
+    assert.equal(room.nightActions.length, 1);
+
+    // Non-active player cannot submit actor's prompt
+    const wrongActorRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null },
+      now + 100
+    );
+    assert.equal(wrongActorRes.ok, false);
+    if (!wrongActorRes.ok) {
+      assert.equal(wrongActorRes.status, 403);
+      assert.equal(wrongActorRes.error, STALE_NIGHT_ACTION_ERROR);
+    }
+    assert.equal(rec.instinctCardUsed, false);
+
+    // Advance queue so Last Witness becomes active and Assassin's prompt disappears
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.nightQueueIndex, 1);
+    assert.equal(gm.buildClientState(room, assassin, false).activePrompt, null);
+
+    const activeState = gm.buildClientState(room, actor, false);
+    assert.equal(activeState.activePrompt?.promptId, promptId);
+    assert.equal(activeState.activePrompt?.requiresTarget, false);
+
+    // Old prompt ID rejected and does not consume card or record action
+    const oldPromptRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId: 'test-prm-assassin', targetId: null, skip: false },
+      now + 2000
+    );
+    assert.equal(oldPromptRes.ok, false);
+    if (!oldPromptRes.ok) {
+      assert.equal(oldPromptRes.status, 403);
+      assert.equal(oldPromptRes.error, STALE_NIGHT_ACTION_ERROR);
+    }
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 1);
+
+    // Literal 'activate' rejected with 400 and does NOT consume card or record action
+    const badActivateRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: 'activate', skip: false },
+      now + 2100
+    );
+    assert.equal(badActivateRes.ok, false);
+    if (!badActivateRes.ok) assert.equal(badActivateRes.status, 400);
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 1);
+
+    // Exactly at deadline rejected with 408 and does NOT consume card or record action
+    const atDeadlineRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null, skip: false },
+      room.nightStepDeadlineAt!
+    );
+    assert.equal(atDeadlineRes.ok, false);
+    if (!atDeadlineRes.ok) {
+      assert.equal(atDeadlineRes.status, 408);
+      assert.equal(atDeadlineRes.error, NIGHT_ACTION_EXPIRED_ERROR);
+    }
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 1);
+
+    // Valid null submission with explicit skip: false before deadline succeeds, consumes card, and resolves clue
+    const okRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null, skip: false },
+      room.nightStepDeadlineAt! - 1
+    );
+    assert.equal(okRes.ok, true);
+    assert.equal(rec.instinctCardUsed, true);
+    assert.equal(room.nightActions.length, 2);
+    assert.equal(room.nightActions[1].targetId, null);
+
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    const actorNotes = room.privateEvents.get(actor.id) ?? [];
+    assert.equal(actorNotes.some((e) => e.title === 'Last Witness Clue'), true);
+  }
+
+  // 3. Self Defense: null accepted, consumes card only on acceptance, and blocks Assassin attack
+  {
+    const { gm, room, actor, rec, assassin, promptId, now } = prepareInstinctPrompt('self_defense');
+    assert.equal(
+      gm.submitNightAction(
+        { room, player: assassin, isDisplayMode: false },
+        { promptId: 'test-prm-assassin', targetId: actor.id },
+        now
+      ).ok,
+      true
+    );
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+
+    // After deadline rejected without consuming card
+    const lateRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null, skip: false },
+      room.nightStepDeadlineAt! + 50
+    );
+    assert.equal(lateRes.ok, false);
+    if (!lateRes.ok) assert.equal(lateRes.status, 408);
+    assert.equal(rec.instinctCardUsed, false);
+
+    // Valid null submission with explicit skip: false before deadline saves actor from Assassin attack
+    const okRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null, skip: false },
+      room.nightStepDeadlineAt! - 10
+    );
+    assert.equal(okRes.ok, true);
+    assert.equal(rec.instinctCardUsed, true);
+    assert.equal(room.nightActions[1].targetId, null);
+
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal(actor.isAlive, true, 'Self Defense must protect actor from Assassin kill');
+  }
+
+  // 4. Error classification helpers
+  const staleErr = Object.assign(new Error(STALE_NIGHT_ACTION_ERROR), { status: 403 }) as ApiError;
+  const expiredErr = Object.assign(new Error(NIGHT_ACTION_EXPIRED_ERROR), { status: 408 }) as ApiError;
+  const closedErr = Object.assign(new Error(NIGHT_ACTIONS_CLOSED_ERROR), { status: 400 }) as ApiError;
+  const badTargetErr = Object.assign(new Error('Selected target does not exist.'), { status: 400 }) as ApiError;
+  assert.equal(isStaleNightActionError(staleErr), true);
+  assert.equal(isStaleNightActionError(expiredErr), true);
+  assert.equal(isStaleNightActionError(closedErr), true);
+  assert.equal(isStaleNightActionError(badTargetErr), false);
+
+  // 5. NightActionPanel UI: Confirm Action & Skip Tonight disabled at countdown zero, enabled before deadline
+  const basePrompt = {
+    promptId: 'prm-ui-1',
+    nightNumber: 1,
+    actionType: 'instinct_card' as const,
+    instinctCardId: 'last_witness' as const,
+    title: 'Instinct Card · Last Witness',
+    instruction: 'Receive a quiet clue.',
+    eligibleTargets: [],
+    requiresTarget: false,
+    allowsSkip: true,
+    submitted: false,
+    submittedTargetId: null,
+  };
+  const expiredHtml = renderToStaticMarkup(
+    React.createElement(NightActionPanel, {
+      prompt: { ...basePrompt, deadlineAt: 1000 },
+      serverTime: 1000,
+      isPaused: false,
+      submitting: false,
+      onSubmit: async () => true,
+    })
+  );
+  assert.match(expiredHtml, /<button[^>]*disabled=""[^>]*>Confirm Action<\/button>/);
+  assert.match(expiredHtml, /<button[^>]*disabled=""[^>]*>Skip Tonight<\/button>/);
+  assert.equal(expiredHtml.includes('This night action has expired or is no longer available.'), true);
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(NightActionPanel, {
+      prompt: { ...basePrompt, deadlineAt: 6000 },
+      serverTime: 1000,
+      isPaused: false,
+      submitting: false,
+      onSubmit: async () => true,
+    })
+  );
+  assert.doesNotMatch(activeHtml, /<button[^>]*disabled=""[^>]*>Confirm Action<\/button>/);
+  assert.doesNotMatch(activeHtml, /<button[^>]*disabled=""[^>]*>Skip Tonight<\/button>/);
+
+  // 6. Static wiring checks
+  const panelSrc = fs.readFileSync('src/components/player/NightActionPanel.tsx', 'utf8');
+  assert.equal(panelSrc.includes("'activate'"), false, 'NightActionPanel must never send literal activate');
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appSrc.includes('isStaleNightActionError(err)'), true);
+  assert.equal(appSrc.includes('refreshAuthoritativeState()'), true);
+  const gamePageSrc = fs.readFileSync('src/pages/GamePage.tsx', 'utf8');
+  assert.equal(gamePageSrc.includes('inFlightActionsRef'), true);
+  assert.equal(gamePageSrc.includes('key={activePrompt.promptId}'), true);
+});
+
+test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload validation, queue advance, and persistence', async () => {
+  type InstinctCard = 'last_witness' | 'self_defense' | 'observation' | 'anonymous_tip';
+
+  const setupCardRoom = (cardId: InstinctCard, withStore = false) => {
+    const store = withStore ? new InMemoryPersistenceStore() : undefined;
+    const gm = new AfterHoursGameManager(store);
+    const baseTime = 12_000_000;
+    const created = gm.createRoom({ hostName: 'H1', hostAvatar: 'lantern', preset: 6, now: baseTime });
+    for (let i = 2; i <= 6; i++) {
+      gm.joinRoom({ roomCode: created.room.code, name: `H${i}`, avatar: 'mask', now: baseTime });
+    }
+    const hostSession = gm.authenticateToken(created.room.code, created.sessionToken)!;
+    assert.equal(gm.startMatch(hostSession, baseTime).ok, true);
+    gm.tick(created.room.phaseDeadlineAt! + 10); // NIGHT_INTRO
+    gm.tick(created.room.phaseDeadlineAt! + 10); // NIGHT_ACTIONS
+    const room = created.room;
+
+    const crewEntry = Array.from(room.roles.entries()).find(([, r]) => r.roleId === 'crew_member')!;
+    const actor = room.players.get(crewEntry[0])!;
+    const rec = crewEntry[1];
+    rec.instinctCardId = cardId;
+    rec.instinctCardUsed = false;
+
+    const assassinEntry = Array.from(room.roles.entries()).find(([, r]) => r.roleId === 'assassin')!;
+    const assassin = room.players.get(assassinEntry[0])!;
+    const other = Array.from(room.players.values()).find((p) => p.id !== actor.id && p.id !== assassin.id)!;
+
+    const now = room.phaseStartedAt + 1000;
+    const promptId = `prm-${cardId}`;
+    room.nightQueue = [
+      { actorId: actor.id, actionType: 'instinct_card', priority: 100, promptId },
+      { actorId: assassin.id, actionType: 'role_ability', priority: 110, promptId: 'prm-assassin-next' },
+    ];
+    room.nightQueueIndex = 0;
+    room.nightActions = [];
+    room.nightStepDeadlineAt = now + 30_000;
+    room.pendingAdvanceAfterSubmitTimer = null;
+
+    return { gm, store, room, actor, rec, assassin, other, promptId, now };
+  };
+
+  // 1. Last Witness: ambiguous null rejected, non-null rejected, skip does not consume/activate, confirm delivers clue
+  {
+    const { gm, room, actor, rec, assassin, other, promptId, now } = setupCardRoom('last_witness');
+    const ambiguous = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null },
+      now
+    );
+    assert.equal(ambiguous.ok, false);
+    if (!ambiguous.ok) assert.equal(ambiguous.status, 400);
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 0);
+
+    const badSkipWithTarget = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: other.id, skip: true },
+      now + 10
+    );
+    assert.equal(badSkipWithTarget.ok, false);
+    if (!badSkipWithTarget.ok) assert.equal(badSkipWithTarget.status, 400);
+    assert.equal(room.nightActions.length, 0);
+
+    const badConfirmWithTarget = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: other.id, skip: false },
+      now + 20
+    );
+    assert.equal(badConfirmWithTarget.ok, false);
+    if (!badConfirmWithTarget.ok) assert.equal(badConfirmWithTarget.status, 400);
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 0);
+
+    const skipRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null, skip: true },
+      now + 30
+    );
+    assert.equal(skipRes.ok, true);
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 0);
+    assert.equal(gm.buildClientState(room, actor, false).activePrompt?.submitted, true);
+
+    // Follow-up confirm during the 1.2s privacy beat rejected with 409
+    const followUp = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null, skip: false },
+      now + 100
+    );
+    assert.equal(followUp.ok, false);
+    if (!followUp.ok) assert.equal(followUp.status, 409);
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 0);
+
+    // Queue advances cleanly to Assassin
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.nightQueueIndex, 1);
+    assert.equal(gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: other.id, skip: false }, now + 1500).ok, true);
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Last Witness Clue'), false);
+    assert.equal(rec.instinctCardUsed, false);
+  }
+
+  // 2. Last Witness confirm + already-consumed rejection
+  {
+    const { gm, room, actor, rec, assassin, other, promptId, now } = setupCardRoom('last_witness');
+    const confirmRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null, skip: false },
+      now
+    );
+    assert.equal(confirmRes.ok, true);
+    assert.equal(rec.instinctCardUsed, true);
+    assert.equal(room.nightActions.length, 1);
+    assert.equal(room.nightActions[0].targetId, null);
+
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: other.id, skip: false }, now + 1500).ok, true);
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Last Witness Clue'), true);
+    // Original room.roles record stays consumed
+    assert.equal(room.roles.get(actor.id)!.instinctCardUsed, true);
+
+    // Attempting to re-activate a previously consumed card fails with 409
+    room.phase = 'NIGHT_ACTIONS';
+    room.dayNumber += 1;
+    room.nightActions = [];
+    room.nightQueue = [{ actorId: actor.id, actionType: 'instinct_card', priority: 100, promptId: 'prm-reuse' }];
+    room.nightQueueIndex = 0;
+    room.nightStepDeadlineAt = now + 60_000;
+    room.pendingAdvanceAfterSubmitTimer = null;
+    const reuseRes = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId: 'prm-reuse', targetId: null, skip: false },
+      now + 10_000
+    );
+    assert.equal(reuseRes.ok, false);
+    if (!reuseRes.ok) assert.equal(reuseRes.status, 409);
+    assert.equal(room.nightActions.length, 0);
+  }
+
+  // 3. Self Defense: skip leaves actor vulnerable & unconsumed; confirm protects & consumes
+  {
+    const { gm, room, actor, rec, assassin, promptId, now } = setupCardRoom('self_defense');
+    assert.equal(
+      gm.submitNightAction({ room, player: actor, isDisplayMode: false }, { promptId, targetId: null, skip: true }, now).ok,
+      true
+    );
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 0);
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(
+      gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: actor.id, skip: false }, now + 1500).ok,
+      true
+    );
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal(actor.isAlive, false, 'Skipping Self Defense must not protect the actor');
+    assert.equal(rec.instinctCardUsed, false);
+  }
+  {
+    const { gm, room, actor, rec, assassin, promptId, now } = setupCardRoom('self_defense');
+    assert.equal(
+      gm.submitNightAction({ room, player: actor, isDisplayMode: false }, { promptId, targetId: null, skip: false }, now).ok,
+      true
+    );
+    assert.equal(rec.instinctCardUsed, true);
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(
+      gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: actor.id, skip: false }, now + 1500).ok,
+      true
+    );
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal(actor.isAlive, true, 'Confirming Self Defense must protect the actor');
+    assert.equal(room.roles.get(actor.id)!.instinctCardUsed, true);
+  }
+
+  // 4. Observation: confirm rejects null target, valid target delivers note & consumes; skip delivers nothing & keeps card
+  {
+    const { gm, room, actor, rec, assassin, other, promptId, now } = setupCardRoom('observation');
+    const nullConfirm = gm.submitNightAction(
+      { room, player: actor, isDisplayMode: false },
+      { promptId, targetId: null, skip: false },
+      now
+    );
+    assert.equal(nullConfirm.ok, false);
+    if (!nullConfirm.ok) assert.equal(nullConfirm.status, 400);
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 0);
+
+    assert.equal(
+      gm.submitNightAction({ room, player: actor, isDisplayMode: false }, { promptId, targetId: other.id, skip: false }, now + 10).ok,
+      true
+    );
+    assert.equal(rec.instinctCardUsed, true);
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(
+      gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
+      true
+    );
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Observation Note'), true);
+    assert.equal(room.roles.get(actor.id)!.instinctCardUsed, true);
+  }
+  {
+    const { gm, room, actor, rec, assassin, promptId, now } = setupCardRoom('observation');
+    assert.equal(
+      gm.submitNightAction({ room, player: actor, isDisplayMode: false }, { promptId, targetId: null, skip: true }, now).ok,
+      true
+    );
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 0);
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(
+      gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
+      true
+    );
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Observation Note'), false);
+    assert.equal(rec.instinctCardUsed, false);
+  }
+
+  // 5. Anonymous Tip: confirm delivers tip & consumes; skip delivers nothing & keeps card
+  {
+    const { gm, room, actor, rec, assassin, other, promptId, now } = setupCardRoom('anonymous_tip');
+    assert.equal(
+      gm.submitNightAction(
+        { room, player: actor, isDisplayMode: false },
+        { promptId, targetId: other.id, message: 'Trust no one.', skip: false },
+        now
+      ).ok,
+      true
+    );
+    assert.equal(rec.instinctCardUsed, true);
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(
+      gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
+      true
+    );
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal((room.privateEvents.get(other.id) ?? []).some((e) => e.title === 'Unsigned Note' && e.message === 'Trust no one.'), true);
+    assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Anonymous Tip Sent'), true);
+    assert.equal(room.roles.get(actor.id)!.instinctCardUsed, true);
+  }
+  {
+    const { gm, room, actor, rec, assassin, other, promptId, now } = setupCardRoom('anonymous_tip');
+    assert.equal(
+      gm.submitNightAction({ room, player: actor, isDisplayMode: false }, { promptId, targetId: null, skip: true }, now).ok,
+      true
+    );
+    assert.equal(rec.instinctCardUsed, false);
+    assert.equal(room.nightActions.length, 0);
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(
+      gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
+      true
+    );
+    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal((room.privateEvents.get(other.id) ?? []).some((e) => e.title === 'Unsigned Note'), false);
+    assert.equal(rec.instinctCardUsed, false);
+  }
+
+  // 6. Persistence & recovery preserves skip privacy beat (no double submit) and unconsumed card, AND resolves confirmed card
+  {
+    const { gm, store, room, actor, promptId, now } = setupCardRoom('last_witness', true);
+    assert.equal(
+      gm.submitNightAction({ room, player: actor, isDisplayMode: false }, { promptId, targetId: null, skip: true }, now).ok,
+      true
+    );
+    await gm.flushPendingWrites();
+
+    const gmRecovered = new AfterHoursGameManager(store);
+    await gmRecovered.recoverFromPersistence(now + 200);
+    const recoveredRoom = gmRecovered.getRoomByCode(room.code)!;
+    assert.equal(recoveredRoom.roles.get(actor.id)!.instinctCardUsed, false);
+    assert.equal(recoveredRoom.nightActions.length, 0);
+    const retryAfterSkip = gmRecovered.submitNightAction(
+      { room: recoveredRoom, player: recoveredRoom.players.get(actor.id)!, isDisplayMode: false },
+      { promptId, targetId: null, skip: false },
+      now + 300
+    );
+    assert.equal(retryAfterSkip.ok, false);
+    if (!retryAfterSkip.ok) assert.equal(retryAfterSkip.status, 409);
+  }
+  {
+    const { gm, store, room, actor, assassin, promptId, now } = setupCardRoom('last_witness', true);
+    assert.equal(
+      gm.submitNightAction({ room, player: actor, isDisplayMode: false }, { promptId, targetId: null, skip: false }, now).ok,
+      true
+    );
+    await gm.flushPendingWrites();
+
+    const gmRecovered = new AfterHoursGameManager(store);
+    await gmRecovered.recoverFromPersistence(now + 200);
+    const recoveredRoom = gmRecovered.getRoomByCode(room.code)!;
+    assert.equal(recoveredRoom.roles.get(actor.id)!.instinctCardUsed, true);
+    gmRecovered.tick(recoveredRoom.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(
+      gmRecovered.submitNightAction(
+        { room: recoveredRoom, player: recoveredRoom.players.get(assassin.id)!, isDisplayMode: false },
+        { promptId: 'prm-assassin-next', targetId: null, skip: true },
+        now + 1500
+      ).ok,
+      true
+    );
+    gmRecovered.tick(recoveredRoom.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(recoveredRoom.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal((recoveredRoom.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Last Witness Clue'), true);
+    assert.equal(recoveredRoom.roles.get(actor.id)!.instinctCardUsed, true);
+  }
+
+  // 7. Static wiring checks for server Zod schema and client explicit skip flags
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverSrc.includes('skip: z.boolean().optional()'), true);
+  const panelSrc = fs.readFileSync('src/components/player/NightActionPanel.tsx', 'utf8');
+  assert.equal(panelSrc.includes('void onSubmit(null, undefined, true);'), true);
+  assert.equal(panelSrc.includes('prompt.allowMessage ? tipMessage : undefined,\n              false'), true);
+  const gamePageSrc = fs.readFileSync('src/pages/GamePage.tsx', 'utf8');
+  assert.equal(gamePageSrc.includes("runAction('pause'"), true);
+  assert.equal(gamePageSrc.includes("runAction('transferHost'"), true);
+  assert.equal(gamePageSrc.includes("runAction('nightAction'"), true);
+  assert.equal(gamePageSrc.includes("runAction('vote'"), true);
+});
+
+test('Voting deadline reliability regression: validation, vote changes, inclusive boundary, scheduler races, and UI disabling', () => {
+  const createVotingRoom = () => {
+    const gm = new AfterHoursGameManager();
+    const baseTime = 9_000_000;
+    const created = gm.createRoom({ hostName: 'V1', hostAvatar: 'lantern', preset: 6, now: baseTime });
+    for (let i = 2; i <= 6; i++) {
+      gm.joinRoom({ roomCode: created.room.code, name: `V${i}`, avatar: 'mask', now: baseTime });
+    }
+    const hostSession = gm.authenticateToken(created.room.code, created.sessionToken)!;
+    assert.equal(gm.startMatch(hostSession, baseTime).ok, true);
+    // Advance into VOTING cleanly via state machine
+    gm.tick(created.room.phaseDeadlineAt! + 10); // NIGHT_INTRO
+    gm.tick(created.room.phaseDeadlineAt! + 10); // NIGHT_ACTIONS
+    let guard = 0;
+    while (created.room.phase === 'NIGHT_ACTIONS' && guard < 20) {
+      gm.tick((created.room.nightStepDeadlineAt ?? Date.now()) + 10);
+      guard += 1;
+    }
+    assert.equal(created.room.phase, 'MORNING_ANNOUNCEMENT');
+    gm.tick(created.room.phaseDeadlineAt! + 10); // DISCUSSION
+    assert.equal(created.room.phase, 'DISCUSSION');
+    gm.tick(created.room.phaseDeadlineAt! + 10); // VOTING
+    assert.equal(created.room.phase, 'VOTING');
+    return { gm, room: created.room };
+  };
+
+  // Scenario A: valid vote, abstain, change vote, invalid targets, self-vote, deadline boundary, scheduler tick AFTER rejection
+  {
+    const { gm, room } = createVotingRoom();
+    const players = Array.from(room.players.values());
+    const voter = players[0];
+    const targetA = players[1];
+    const targetB = players[2];
+    const deadTarget = players[3];
+    deadTarget.isAlive = false;
+    const deadline = room.phaseDeadlineAt!;
+
+    // Self-vote rejected
+    const selfRes = gm.submitVote({ room, player: voter, isDisplayMode: false }, voter.id, deadline - 5000);
+    assert.equal(selfRes.ok, false);
+    if (!selfRes.ok) assert.equal(selfRes.status, 400);
+
+    // Nonexistent target rejected
+    const missingRes = gm.submitVote({ room, player: voter, isDisplayMode: false }, 'no-such-player', deadline - 5000);
+    assert.equal(missingRes.ok, false);
+    if (!missingRes.ok) assert.equal(missingRes.status, 400);
+
+    // Eliminated target rejected
+    const deadRes = gm.submitVote({ room, player: voter, isDisplayMode: false }, deadTarget.id, deadline - 5000);
+    assert.equal(deadRes.ok, false);
+    if (!deadRes.ok) assert.equal(deadRes.status, 400);
+
+    // Valid vote before deadline succeeds
+    assert.equal(gm.submitVote({ room, player: voter, isDisplayMode: false }, targetA.id, deadline - 4000).ok, true);
+    assert.equal(room.votes.get(voter.id)?.targetId, targetA.id);
+
+    // Abstaining while voting is open succeeds
+    assert.equal(gm.submitVote({ room, player: voter, isDisplayMode: false }, null, deadline - 3000).ok, true);
+    assert.equal(room.votes.get(voter.id)?.targetId, null);
+
+    // Changing vote back to a valid candidate before deadline succeeds
+    assert.equal(gm.submitVote({ room, player: voter, isDisplayMode: false }, targetA.id, deadline - 1).ok, true);
+    assert.equal(room.votes.get(voter.id)?.targetId, targetA.id);
+
+    // Submission exactly at deadline rejected (408) and does not overwrite valid vote
+    const atDeadline = gm.submitVote({ room, player: voter, isDisplayMode: false }, targetB.id, deadline);
+    assert.equal(atDeadline.ok, false);
+    if (!atDeadline.ok) {
+      assert.equal(atDeadline.status, 408);
+      assert.equal(atDeadline.error, VOTING_DEADLINE_EXPIRED_ERROR);
+    }
+    assert.equal(room.votes.get(voter.id)?.targetId, targetA.id);
+
+    // Submission after deadline rejected (408) and does not add to vote tally
+    const lateOther = gm.submitVote({ room, player: targetB, isDisplayMode: false }, targetB.id, deadline + 500);
+    assert.equal(lateOther.ok, false);
+    if (!lateOther.ok) assert.equal(lateOther.status, 408);
+    assert.equal(room.votes.size, 1);
+
+    // Scheduler tick AFTER rejected deadline submission tallies only the valid pre-deadline vote
+    gm.tick(deadline);
+    assert.equal(room.phase, 'EXECUTION');
+    assert.equal(room.lastVoteSummary?.eliminatedPlayerId, targetA.id);
+    assert.equal(room.lastVoteSummary?.abstainCount, 0);
+  }
+
+  // Scenario B: scheduler tick BEFORE submission at deadline -> 400 closed phase error without altering tally
+  {
+    const { gm, room } = createVotingRoom();
+    const players = Array.from(room.players.values());
+    const voter = players[0];
+    const target = players[1];
+    const deadline = room.phaseDeadlineAt!;
+
+    // Tick at exact deadline advances VOTING -> EXECUTION
+    gm.tick(deadline);
+    assert.equal(room.phase, 'EXECUTION');
+    const summaryBefore = JSON.stringify(room.lastVoteSummary);
+
+    const lateClosed = gm.submitVote({ room, player: voter, isDisplayMode: false }, target.id, deadline);
+    assert.equal(lateClosed.ok, false);
+    if (!lateClosed.ok) {
+      assert.equal(lateClosed.status, 400);
+      assert.equal(lateClosed.error, VOTING_CLOSED_PHASE_ERROR);
+    }
+    assert.equal(room.votes.size, 0);
+    assert.equal(JSON.stringify(room.lastVoteSummary), summaryBefore);
+  }
+
+  // Scenario C: error classification for state refresh after late/closed rejection
+  assert.equal(isVotingClosedError(Object.assign(new Error(VOTING_DEADLINE_EXPIRED_ERROR), { status: 408 })), true);
+  assert.equal(isVotingClosedError(Object.assign(new Error(VOTING_CLOSED_PHASE_ERROR), { status: 400 })), true);
+  assert.equal(isVotingClosedError(Object.assign(new Error('You cannot vote for yourself.'), { status: 400 })), false);
+  assert.equal(isVotingClosedError(Object.assign(new Error('Invalid vote target.'), { status: 400 })), false);
+
+  // Scenario D: VotingPanel disables Seal Secret Vote, Abstain, and candidates when remainingMs <= 0
+  const selfPlayer = {
+    id: 'p1',
+    name: 'Alice',
+    avatar: 'lantern' as const,
+    isHost: true,
+    isReady: true,
+    isAlive: true,
+    isConnected: true,
+    seatIndex: 0,
+    joinedAt: 1,
+  };
+  const otherPlayer = { ...selfPlayer, id: 'p2', name: 'Bob', isHost: false, seatIndex: 1 };
+  const voteStatus = {
+    votingOpen: true,
+    myVoteTargetId: 'p2',
+    hasVoted: true,
+    votesCastCount: 1,
+    eligibleVotersCount: 2,
+    voteWeight: 1,
+  };
+  const expiredVoteHtml = renderToStaticMarkup(
+    React.createElement(VotingPanel, {
+      players: [selfPlayer, otherPlayer],
+      self: selfPlayer,
+      voteStatus,
+      remainingMs: 0,
+      isPaused: false,
+      submitting: false,
+      onVote: async () => true,
+    })
+  );
+  assert.match(expiredVoteHtml, /<button[^>]*disabled=""[^>]*>Change Secret Vote<\/button>/);
+  assert.match(expiredVoteHtml, /<button[^>]*disabled=""[^>]*>Abstain<\/button>/);
+  assert.equal(expiredVoteHtml.includes('Voting has closed — tallying ballots...'), true);
+
+  const openVoteHtml = renderToStaticMarkup(
+    React.createElement(VotingPanel, {
+      players: [selfPlayer, otherPlayer],
+      self: selfPlayer,
+      voteStatus: { ...voteStatus, hasVoted: false, myVoteTargetId: null },
+      remainingMs: 5000,
+      isPaused: false,
+      submitting: false,
+      onVote: async () => true,
+    })
+  );
+  assert.doesNotMatch(openVoteHtml, /<button[^>]*disabled=""[^>]*>Abstain<\/button>/);
+
+  // Scenario E: static wiring check that App refreshes state on closed/late voting error and VotingPanel awaits abstain
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appSrc.includes('isVotingClosedError(err)'), true);
+  const votePanelSrc = fs.readFileSync('src/components/voting/VotingPanel.tsx', 'utf8');
+  assert.equal(votePanelSrc.includes('const ok = await onVote(null);'), true);
 });
 
 (async () => {

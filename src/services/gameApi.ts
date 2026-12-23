@@ -87,6 +87,33 @@ export function isTransientNetworkError(err: unknown): boolean {
   return true;
 }
 
+export const STALE_NIGHT_ACTION_ERROR = 'No active night action is assigned to you right now.';
+export const NIGHT_ACTIONS_CLOSED_ERROR = 'Night actions are not currently open.';
+export const NIGHT_ACTION_EXPIRED_ERROR = 'The window for this action has expired.';
+export const VOTING_CLOSED_PHASE_ERROR = 'Voting is not currently open.';
+export const VOTING_DEADLINE_EXPIRED_ERROR = 'Voting has closed.';
+
+export function isStaleNightActionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const apiErr = err as ApiError;
+  const msg = typeof apiErr.message === 'string' ? apiErr.message : '';
+  return (
+    (apiErr.status === 403 && msg === STALE_NIGHT_ACTION_ERROR) ||
+    (apiErr.status === 408 && msg === NIGHT_ACTION_EXPIRED_ERROR) ||
+    (apiErr.status === 400 && msg === NIGHT_ACTIONS_CLOSED_ERROR)
+  );
+}
+
+export function isVotingClosedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const apiErr = err as ApiError;
+  const msg = typeof apiErr.message === 'string' ? apiErr.message : '';
+  return (
+    apiErr.status === 408 ||
+    (apiErr.status === 400 && msg === VOTING_CLOSED_PHASE_ERROR)
+  );
+}
+
 export interface WakeRetryProgress {
   attempt: number;
   elapsedMs: number;
@@ -345,6 +372,7 @@ export const gameApi = {
     promptId: string;
     targetId: string | null;
     message?: string;
+    skip?: boolean;
     idempotencyKey?: string;
   }): Promise<{ state: ClientGameState }> {
     return apiFetch('/api/game/action', { method: 'POST', body: JSON.stringify(params) });
