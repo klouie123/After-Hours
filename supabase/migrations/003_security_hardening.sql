@@ -107,11 +107,11 @@ begin
 
   -- Serialize concurrent archive attempts for the same seat and for the same account+session
   -- within this transaction so duplicates can never race or double-increment player_stats.
-  perform pg_advisory_xact_lock(
-    hashtextextended(p_session_id::text || ':' || p_player_id::text, 0)
+  perform pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_session_id::text || ':' || p_player_id::text, 0)
   );
-  perform pg_advisory_xact_lock(
-    hashtextextended(p_owner_id::text || ':' || p_session_id::text, 1)
+  perform pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_owner_id::text || ':' || p_session_id::text, 1)
   );
 
   -- Verify p_session_id exists and resolve its authoritative room_id
@@ -315,10 +315,13 @@ grant execute on function public.archive_verified_match_and_update_stats(
 -- ============================================================================
 -- 5. Atomic server-authoritative archive deletion + stats decrement RPC
 --    - Runs entirely in one PostgreSQL transaction
---    - Deletes only when id belongs to p_owner_id
---    - Distinguishes missing ('not_found') vs unowned ('forbidden') archives
+--    - Uses the exact same advisory lock strategy as archive creation
+--      (session_id + player_id lock seed 0, owner_id + session_id lock seed 1,
+--       or archive id lock seed 2 for legacy archives without session/player)
+--    - Locks player_stats FOR UPDATE; raises exception if statistics row is missing
+--      to ensure atomic transaction rollback (including archive deletion)
 --    - Safely decrements matches_played, wins, faction wins, total_days_survived,
---      and role_counts without allowing negative counters
+--      and role_counts without allowing negative counters or NULL values
 --    - Removes role_counts key when count reaches zero
 --    - Executable strictly by service_role
 -- ============================================================================
@@ -333,8 +336,7 @@ security definer
 set search_path = pg_catalog, public
 as $$
 declare
-  v_deleted record;
-  v_existing_owner uuid;
+  v_archived_row record;
   v_clean_role text;
   v_days integer;
   v_did_win boolean;
@@ -347,45 +349,53 @@ begin
     return jsonb_build_object('deleted', false, 'reason', 'not_found');
   end if;
 
-  -- Serialize concurrent delete attempts for the same archive row
-  perform pg_catalog.pg_advisory_xact_lock(
-    pg_catalog.hashtextextended(p_owner_id::text || ':' || p_match_id::text, 2)
-  );
-
-  -- Atomically delete the archive strictly scoped to the verified owner
-  delete from public.match_archives
+  -- 1. Retrieve ownership and matching session/player identifiers before locking
+  select owner_id, session_id, player_id, my_role_id, my_role_name, my_faction, did_win, total_days
+    into v_archived_row
+    from public.match_archives
    where id = p_match_id
-     and owner_id = p_owner_id
-   returning
-     my_role_id,
-     my_role_name,
-     my_faction,
-     did_win,
-     total_days
-   into v_deleted;
+   limit 1;
 
   if not found then
-    -- Check whether the row exists under another owner without modifying stats
-    select owner_id into v_existing_owner
-      from public.match_archives
-     where id = p_match_id
-     limit 1;
-
-    if v_existing_owner is not null then
-      return jsonb_build_object('deleted', false, 'reason', 'forbidden');
-    end if;
     return jsonb_build_object('deleted', false, 'reason', 'not_found');
   end if;
 
-  v_days := greatest(0, coalesce(v_deleted.total_days, 0));
-  v_did_win := coalesce(v_deleted.did_win, false);
-  v_faction := coalesce(v_deleted.my_faction, '');
+  if v_archived_row.owner_id <> p_owner_id then
+    return jsonb_build_object('deleted', false, 'reason', 'forbidden');
+  end if;
+
+  -- 2. Acquire exact transaction-scoped advisory locks matching archive creation
+  if v_archived_row.session_id is not null and v_archived_row.player_id is not null then
+    perform pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtextextended(v_archived_row.session_id::text || ':' || v_archived_row.player_id::text, 0)
+    );
+    perform pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtextextended(v_archived_row.owner_id::text || ':' || v_archived_row.session_id::text, 1)
+    );
+  else
+    perform pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtextextended(p_match_id::text, 2)
+    );
+  end if;
+
+  -- 3. Atomically delete the archive strictly scoped to verified owner
+  delete from public.match_archives
+   where id = p_match_id
+     and owner_id = p_owner_id;
+
+  if not found then
+    return jsonb_build_object('deleted', false, 'reason', 'not_found');
+  end if;
+
+  v_days := greatest(0, coalesce(v_archived_row.total_days, 0));
+  v_did_win := coalesce(v_archived_row.did_win, false);
+  v_faction := coalesce(v_archived_row.my_faction, '');
   v_clean_role := coalesce(
-    nullif(pg_catalog.btrim(coalesce(v_deleted.my_role_id, '')), ''),
+    nullif(pg_catalog.btrim(coalesce(v_archived_row.my_role_id, '')), ''),
     nullif(
       pg_catalog.btrim(
         pg_catalog.lower(
-          pg_catalog.regexp_replace(coalesce(v_deleted.my_role_name, ''), '[^a-zA-Z0-9]+', '_', 'g')
+          pg_catalog.regexp_replace(coalesce(v_archived_row.my_role_name, ''), '[^a-zA-Z0-9]+', '_', 'g')
         ),
         '_'
       ),
@@ -394,60 +404,62 @@ begin
     'unknown_role'
   );
 
-  -- Lock the player's stats row for consistent concurrent updates
+  -- 4. Lock player_stats row FOR UPDATE. If missing, raise exception to trigger transaction rollback.
   select role_counts into v_current_stats
     from public.player_stats
    where user_id = p_owner_id
    for update;
 
-  if found then
-    if pg_catalog.jsonb_typeof(v_current_stats) = 'object' then
-      v_next_role_counts := v_current_stats;
-    else
-      v_next_role_counts := '{}'::jsonb;
-    end if;
-
-    if pg_catalog.jsonb_typeof(v_next_role_counts -> v_clean_role) = 'number'
-       and (v_next_role_counts ->> v_clean_role) ~ '^[0-9]+$' then
-      v_current_role_count := (v_next_role_counts ->> v_clean_role)::integer;
-    else
-      v_current_role_count := 0;
-    end if;
-
-    if v_current_role_count <= 1 then
-      v_next_role_counts := v_next_role_counts - v_clean_role;
-    else
-      v_next_role_counts := pg_catalog.jsonb_set(
-        v_next_role_counts,
-        array[v_clean_role],
-        pg_catalog.to_jsonb(v_current_role_count - 1),
-        true
-      );
-    end if;
-
-    update public.player_stats
-       set matches_played = greatest(0, matches_played - 1),
-           wins = case
-             when v_did_win then greatest(0, wins - 1)
-             else greatest(0, wins)
-           end,
-           crew_wins = case
-             when v_did_win and v_faction = 'crew' then greatest(0, crew_wins - 1)
-             else greatest(0, crew_wins)
-           end,
-           imposter_wins = case
-             when v_did_win and v_faction = 'imposter' then greatest(0, imposter_wins - 1)
-             else greatest(0, imposter_wins)
-           end,
-           independent_wins = case
-             when v_did_win and v_faction = 'independent' then greatest(0, independent_wins - 1)
-             else greatest(0, independent_wins)
-           end,
-           total_days_survived = greatest(0, total_days_survived - v_days),
-           role_counts = v_next_role_counts,
-           updated_at = pg_catalog.now()
-     where user_id = p_owner_id;
+  if not found then
+    raise exception 'Player statistics record not found for archive owner.';
   end if;
+
+  if pg_catalog.jsonb_typeof(v_current_stats) = 'object' then
+    v_next_role_counts := v_current_stats;
+  else
+    v_next_role_counts := '{}'::jsonb;
+  end if;
+
+  if pg_catalog.jsonb_typeof(v_next_role_counts -> v_clean_role) = 'number'
+     and (v_next_role_counts ->> v_clean_role) ~ '^[0-9]+$' then
+    v_current_role_count := (v_next_role_counts ->> v_clean_role)::integer;
+  else
+    v_current_role_count := 0;
+  end if;
+
+  if v_current_role_count <= 1 then
+    v_next_role_counts := v_next_role_counts - v_clean_role;
+  else
+    v_next_role_counts := pg_catalog.jsonb_set(
+      v_next_role_counts,
+      array[v_clean_role],
+      pg_catalog.to_jsonb(v_current_role_count - 1),
+      true
+    );
+  end if;
+
+  update public.player_stats
+     set matches_played = greatest(0, matches_played - 1),
+         wins = case
+           when v_did_win then greatest(0, wins - 1)
+           else greatest(0, wins)
+         end,
+         crew_wins = case
+           when v_did_win and v_faction = 'crew' then greatest(0, crew_wins - 1)
+           else greatest(0, crew_wins)
+         end,
+         imposter_wins = case
+           when v_did_win and v_faction = 'imposter' then greatest(0, imposter_wins - 1)
+           else greatest(0, imposter_wins)
+         end,
+         independent_wins = case
+           when v_did_win and v_faction = 'independent' then greatest(0, independent_wins - 1)
+           else greatest(0, independent_wins)
+         end,
+         total_days_survived = greatest(0, total_days_survived - v_days),
+         role_counts = v_next_role_counts,
+         updated_at = pg_catalog.now()
+   where user_id = p_owner_id;
 
   return jsonb_build_object('deleted', true, 'reason', null);
 end;

@@ -2135,7 +2135,7 @@ test('Atomic archive deletion decrements stats safely, blocks cross-user/repeat/
   assert.deepEqual(emptyAfter.stats.roleCounts, {});
   assert.equal(emptyAfter.stats.favoriteRole, null);
 
-  // 8. Static SQL verification of delete RPC & pg_catalog search_path hardening
+  // 8. Static SQL verification of delete RPC, shared advisory locks & missing-stats rollback
   const mig003 = fs.readFileSync('supabase/migrations/003_security_hardening.sql', 'utf8');
   assert.equal(mig003.includes('set search_path = pg_catalog, public'), true);
   assert.equal(
@@ -2144,6 +2144,10 @@ test('Atomic archive deletion decrements stats safely, blocks cross-user/repeat/
   );
   assert.equal(mig003.includes('delete_archived_match_and_update_stats'), true);
   assert.equal(mig003.includes('for update;'), true);
+  assert.equal(mig003.includes("raise exception 'Player statistics record not found for archive owner.'"), true);
+  assert.equal(mig003.includes('hashtextextended(v_archived_row.session_id::text || \':\' || v_archived_row.player_id::text, 0)'), true);
+  assert.equal(mig003.includes('hashtextextended(v_archived_row.owner_id::text || \':\' || v_archived_row.session_id::text, 1)'), true);
+  assert.equal(mig003.includes('hashtextextended(p_match_id::text, 2)'), true);
   assert.equal(mig003.includes('pg_catalog.greatest('), false);
   assert.equal((mig003.match(/\$\$/g) ?? []).length, 6);
   assert.equal(
