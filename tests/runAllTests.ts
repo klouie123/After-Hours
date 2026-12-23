@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AfterHoursGameManager } from '../server/gameManager.ts';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import { AfterHoursGameManager, hashToken } from '../server/gameManager.ts';
 import { InMemoryPersistenceStore } from '../server/persistence/inMemoryStore.ts';
 import { SupabasePersistenceStore } from '../server/persistence/supabaseStore.ts';
+import {
+  FixedWindowRateLimiter,
+  createDefaultRateLimitSuite,
+  createRateLimitMiddleware,
+} from '../server/rateLimiter.ts';
 import { resolveNight, tallyVotes } from '../game/engine/actionResolver.ts';
 import { evaluateVictory } from '../game/engine/victoryChecker.ts';
 import { NEUTRAL_NIGHT_WHISPERS } from '../game/narration/narratorTemplates.ts';
@@ -673,9 +680,15 @@ test('Match archive deduplicates duplicate saves and updates lifetime player sta
   assert.equal(payload.stats.favoriteRole, 'detective');
 
   const deleted = await store.deleteArchivedMatch(userId, first.id!);
-  assert.equal(deleted, true);
+  assert.equal(deleted.deleted, true);
   const afterDelete = await store.loadUserArchive(userId);
   assert.equal(afterDelete.matches.length, 2);
+  assert.equal(afterDelete.stats.matchesPlayed, 2);
+  assert.equal(afterDelete.stats.wins, 1);
+  assert.equal(afterDelete.stats.crewWins, 0);
+  assert.equal(afterDelete.stats.imposterWins, 1);
+  assert.equal(afterDelete.stats.totalDaysSurvived, 6);
+  assert.equal(afterDelete.stats.roleCounts.detective, 1);
 });
 
 test('Auth guards reject unsigned tokens and browser src/ never references SUPABASE_SERVICE_ROLE_KEY or Firebase', async () => {
@@ -1443,6 +1456,700 @@ test('Render Free cold start (45s–60s): timeouts never invalidate session, ret
   const rtSrc = fs.readFileSync('src/services/realtime.ts', 'utf8');
   assert.equal(rtSrc.includes('ensureConnected: () =>'), true);
   assert.equal(rtSrc.includes('if (authFailed || !ws'), true);
+});
+
+// --- 22. RATE LIMITER: WINDOWS, RECOVERY, SHARED WI-FI, CHAT SPAM & MEMORY BOUNDS ---
+test('Rate limiter enforces limits with Retry-After, recovers after window, isolates players, and supports 20-player shared Wi-Fi', () => {
+  let clock = 1_000_000;
+  const limiter = new FixedWindowRateLimiter({
+    windowMs: 10_000,
+    max: 3,
+    maxEntries: 5,
+    nowFn: () => clock,
+    cleanupIntervalMs: 0,
+  });
+
+  // Normal requests within limit succeed
+  assert.equal(limiter.check('ip:1').allowed, true);
+  assert.equal(limiter.check('ip:1').allowed, true);
+  assert.equal(limiter.check('ip:1').allowed, true);
+
+  // 4th request rejected with valid Retry-After seconds
+  const blocked = limiter.check('ip:1');
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.remaining, 0);
+  assert.equal(blocked.retryAfterSec >= 1 && blocked.retryAfterSec <= 10, true);
+
+  // Different key unaffected
+  assert.equal(limiter.check('ip:2').allowed, true);
+
+  // Recovers cleanly once window expires
+  clock += 10_001;
+  const recovered = limiter.check('ip:1');
+  assert.equal(recovered.allowed, true);
+  assert.equal(recovered.remaining, 2);
+
+  // Bounded memory eviction caps map growth
+  for (let i = 0; i < 25; i++) {
+    limiter.check(`flood:${i}`);
+  }
+  assert.equal(limiter.size() <= 100, true);
+  limiter.dispose();
+
+  // Middleware writes Retry-After and returns HTTP 429 JSON
+  const mwLimiter = new FixedWindowRateLimiter({ windowMs: 5_000, max: 1, cleanupIntervalMs: 0 });
+  const mw = createRateLimitMiddleware({
+    limiter: mwLimiter,
+    keyFn: () => 'same-client',
+  });
+  let nextCalls = 0;
+  let statusCode = 200;
+  const headers: Record<string, string> = {};
+  let jsonBody: Record<string, unknown> | null = null;
+  const fakeRes = {
+    setHeader: (k: string, v: string) => { headers[k] = v; },
+    status: (code: number) => {
+      statusCode = code;
+      return fakeRes;
+    },
+    json: (body: Record<string, unknown>) => { jsonBody = body; },
+  };
+  mw({} as never, fakeRes as never, () => { nextCalls += 1; });
+  assert.equal(nextCalls, 1);
+  mw({} as never, fakeRes as never, () => { nextCalls += 1; });
+  assert.equal(nextCalls, 1);
+  assert.equal(statusCode, 429);
+  assert.ok(Number(headers['Retry-After']) >= 1);
+  assert.ok(jsonBody && 'error' in jsonBody);
+  mwLimiter.dispose();
+
+  // Production defaults comfortably support 20 players sharing a single Wi-Fi IP
+  const suite = createDefaultRateLimitSuite();
+  try {
+    for (let i = 1; i <= 20; i++) {
+      assert.equal(suite.roomJoin.check('shared-wifi').allowed, true, `join ${i} must pass`);
+      assert.equal(suite.reconnect.check('shared-wifi').allowed, true, `reconnect ${i} must pass`);
+    }
+    // Single chat spammer blocked without blocking another player in the same room
+    for (let i = 0; i < 10; i++) {
+      assert.equal(suite.chatPerPlayer.check('chat:p:spammer').allowed, true);
+    }
+    assert.equal(suite.chatPerPlayer.check('chat:p:spammer').allowed, false);
+    assert.equal(suite.chatPerPlayer.check('chat:p:normal').allowed, true);
+
+    // Room-wide chat cap still triggers under coordinated spam
+    for (let i = 0; i < 80; i++) {
+      assert.equal(suite.chatPerRoom.check('chat:r:room1').allowed, true);
+    }
+    assert.equal(suite.chatPerRoom.check('chat:r:room1').allowed, false);
+    assert.equal(suite.chatPerRoom.check('chat:r:room2').allowed, true);
+  } finally {
+    suite.disposeAll();
+  }
+});
+
+// --- 23. SERVER-AUTHORITATIVE ARCHIVE VERIFICATION & ANTI-TAMPERING ---
+test('Authoritative match archive verifies completed participation, blocks forged/incomplete/cross-account claims, and keeps legacy reads working', async () => {
+  const store = new InMemoryPersistenceStore();
+  const gm = new AfterHoursGameManager(store);
+
+  const created = gm.createRoom({ hostName: 'HostOne', hostAvatar: 'lantern', preset: 6 });
+  const joiners = ['P2', 'P3', 'P4', 'P5', 'P6'].map((name) => {
+    const res = gm.joinRoom({ roomCode: created.room.code, name, avatar: 'mask' });
+    assert.equal(res.ok, true);
+    return res;
+  });
+
+  // Flush initial room creation/join snapshots before querying persisted store
+  await gm.flushPendingWrites();
+
+  // Incomplete lobby match must NOT be archivable
+  const lobbyCheck = await store.loadCompletedMatchByPlayerSession(
+    created.room.code,
+    hashToken(created.sessionToken)
+  );
+  assert.equal(lobbyCheck.status, 'in_progress');
+
+  // Start match -> still in progress (not GAME_OVER)
+  const hostSession = gm.authenticateToken(created.room.code, created.sessionToken)!;
+  const startRes = gm.startMatch(hostSession);
+  assert.equal(startRes.ok, true);
+  await gm.flushPendingWrites();
+
+  const activeCheck = await store.loadCompletedMatchByPlayerSession(
+    created.room.code,
+    hashToken(created.sessionToken)
+  );
+  assert.equal(activeCheck.status, 'in_progress');
+
+  // End match cleanly into GAME_OVER (persists authoritative victory summary)
+  const endRes = gm.endMatchByHost(hostSession);
+  assert.equal(endRes.ok, true);
+  await gm.flushPendingWrites();
+
+  // Invalid token / wrong room code rejected
+  const badToken = await store.loadCompletedMatchByPlayerSession(
+    created.room.code,
+    hashToken('not-a-real-player-token')
+  );
+  assert.equal(badToken.status, 'not_found');
+  const wrongRoom = await store.loadCompletedMatchByPlayerSession(
+    'ZZZ999',
+    hashToken(created.sessionToken)
+  );
+  assert.equal(wrongRoom.status, 'not_found');
+
+  // Legitimate player retrieves authoritative match record from persisted snapshot
+  const verified = await store.loadCompletedMatchByPlayerSession(
+    created.room.code,
+    hashToken(created.sessionToken)
+  );
+  assert.equal(verified.status, 'completed');
+  if (verified.status !== 'completed') return;
+
+  const rosterEntry = created.room.victory!.fullRoster.find((r) => r.playerId === created.host.id)!;
+  assert.equal(verified.match.playerId, created.host.id);
+  assert.equal(verified.match.sessionId, created.room.sessionId);
+  assert.equal(verified.match.winningFaction, created.room.victory!.winningFaction);
+  assert.equal(verified.match.myRoleId, rosterEntry.roleId);
+  assert.equal(verified.match.myRoleName, rosterEntry.roleName);
+  assert.equal(verified.match.myFaction, rosterEntry.faction);
+  assert.equal(verified.match.didWin, rosterEntry.won);
+  assert.equal(verified.match.playerCount, 6);
+
+  // First archive by legitimate owner succeeds
+  const saved = await store.saveMatchArchiveAndStats('acct-owner-1', {
+    displayName: 'HostOne',
+    preferredAvatar: 'lantern',
+    ...verified.match,
+  });
+  assert.equal(saved.archived, true);
+
+  // Duplicate save by same owner is ignored and does not inflate stats
+  const dup = await store.saveMatchArchiveAndStats('acct-owner-1', {
+    displayName: 'HostOne',
+    preferredAvatar: 'lantern',
+    ...verified.match,
+  });
+  assert.equal(dup.archived, false);
+  assert.equal(dup.conflict, undefined);
+
+  // Different account attempting to claim the SAME player seat is blocked with conflict
+  const stolen = await store.saveMatchArchiveAndStats('acct-attacker-2', {
+    displayName: 'Attacker',
+    preferredAvatar: 'dagger',
+    ...verified.match,
+  });
+  assert.equal(stolen.archived, false);
+  assert.equal(stolen.conflict, 'seat_already_archived');
+  const attackerStats = await store.loadUserArchive('acct-attacker-2');
+  assert.equal(attackerStats.matches.length, 0);
+  assert.equal(attackerStats.stats.matchesPlayed, 0);
+
+  // A different player in the same match can still archive their own seat cleanly
+  const p2 = joiners[0];
+  assert.equal(p2.ok, true);
+  if (p2.ok) {
+    const p2Verified = await store.loadCompletedMatchByPlayerSession(
+      created.room.code,
+      hashToken(p2.sessionToken)
+    );
+    assert.equal(p2Verified.status, 'completed');
+    if (p2Verified.status === 'completed') {
+      const p2Saved = await store.saveMatchArchiveAndStats('acct-player-2', {
+        displayName: 'P2',
+        preferredAvatar: 'mask',
+        ...p2Verified.match,
+      });
+      assert.equal(p2Saved.archived, true);
+    }
+  }
+
+  // Legacy archive rows without sessionId/playerId remain readable and unaffected
+  const legacySaved = await store.saveMatchArchiveAndStats('acct-owner-1', {
+    displayName: 'HostOne',
+    preferredAvatar: 'lantern',
+    roomCode: 'LEG123',
+    playerCount: 8,
+    totalDays: 3,
+    winningFaction: 'crew',
+    myRoleId: 'detective',
+    myRoleName: 'Detective',
+    myFaction: 'crew',
+    didWin: true,
+    reason: 'Legacy completed match.',
+  });
+  assert.equal(legacySaved.archived, true);
+
+  const ownerArchive = await store.loadUserArchive('acct-owner-1');
+  assert.equal(ownerArchive.matches.length, 2);
+  assert.equal(ownerArchive.stats.matchesPlayed, 2);
+});
+
+// --- 24. LIVE HTTP INTEGRATION: HEALTH MINIMIZATION, LEAVE CSRF, SHARED WI-FI & 429 ---
+test('HTTP server minimizes /api/health, enforces leave CSRF/origin rules, preserves bearer leave & host migration, and rate-limits abuse with 429', async () => {
+  const port = await new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close();
+        reject(new Error('Could not allocate free port'));
+        return;
+      }
+      const freePort = addr.port;
+      srv.close(() => resolve(freePort));
+    });
+    srv.on('error', reject);
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tsxBin = path.resolve(process.cwd(), 'node_modules/.bin/tsx');
+  const proc = spawn(tsxBin, ['server.ts'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      ALLOW_IN_MEMORY_PERSISTENCE: 'true',
+      PORT: String(port),
+      SUPABASE_URL: '',
+      SUPABASE_SECRET_KEY: '',
+      SUPABASE_SERVICE_ROLE_KEY: '',
+      ALLOWED_ORIGINS: 'https://allowed.example.com',
+      HEALTH_CHECK_SECRET: '',
+    },
+    stdio: 'ignore',
+    detached: true,
+  });
+
+  const waitForReady = async () => {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`${baseUrl}/api/health`);
+        if (res.ok) return;
+      } catch {
+        // Booting
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error('Test HTTP server failed to start within 15s');
+  };
+
+  try {
+    await waitForReady();
+
+    // 1. Minimal public /api/health payload (no internal metadata leaks)
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthBody = (await healthRes.json()) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(healthBody).sort(), ['ok', 'status']);
+    assert.equal(healthBody.ok, true);
+    assert.equal(healthBody.status, 'ok');
+    assert.equal('persistenceProvider' in healthBody, false);
+    assert.equal('supabaseConfigured' in healthBody, false);
+    assert.equal('activeRooms' in healthBody, false);
+    assert.equal('uptimeSec' in healthBody, false);
+
+    // 2. Diagnostics endpoint returns 404 when HEALTH_CHECK_SECRET is unset
+    const detailsRes = await fetch(`${baseUrl}/api/health/details`);
+    assert.equal(detailsRes.status, 404);
+
+    // 3. Create room + second player via HTTP
+    const createRes = await fetch(`${baseUrl}/api/rooms/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ hostName: 'HostA', hostAvatar: 'lantern', preset: 20 }),
+    });
+    assert.equal(createRes.status, 201);
+    const setCookieHeader = createRes.headers.get('set-cookie') ?? '';
+    assert.ok(setCookieHeader.includes('ah_session='));
+    const created = (await createRes.json()) as {
+      sessionToken: string;
+      roomCode: string;
+      state: { self: { id: string; isHost: boolean } };
+    };
+    const hostCookie = `ah_session=${encodeURIComponent(created.sessionToken)}; ah_room=${created.roomCode}`;
+
+    const joinRes = await fetch(`${baseUrl}/api/rooms/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ roomCode: created.roomCode, name: 'GuestB', avatar: 'mask' }),
+    });
+    assert.equal(joinRes.status, 201);
+    const guestB = (await joinRes.json()) as {
+      sessionToken: string;
+      state: { self: { id: string; isHost: boolean } };
+    };
+
+    // 4. Shared Wi-Fi: 18 more players join from the same IP with zero 429s
+    for (let i = 3; i <= 20; i++) {
+      const r = await fetch(`${baseUrl}/api/rooms/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+        body: JSON.stringify({ roomCode: created.roomCode, name: `Guest${i}`, avatar: 'owl' }),
+      });
+      assert.equal(r.status, 201, `player ${i} join on shared IP must succeed`);
+    }
+
+    // 5. Foreign-origin cookie-authenticated POST /api/rooms/leave rejected with 403
+    const evilLeave = await fetch(`${baseUrl}/api/rooms/leave`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example.net',
+        Cookie: hostCookie,
+      },
+      body: JSON.stringify({ roomCode: created.roomCode }),
+    });
+    assert.equal(evilLeave.status, 403);
+    assert.equal(evilLeave.headers.get('set-cookie'), null, 'rejected leave must not clear cookies');
+
+    // Host must still be in room and still host after rejected CSRF attempt
+    const stateCheck1 = await fetch(`${baseUrl}/api/game/state`, {
+      headers: { Authorization: `Bearer ${created.sessionToken}` },
+    });
+    assert.equal(stateCheck1.status, 200);
+    const s1 = (await stateCheck1.json()) as { state: { self: { isHost: boolean } } };
+    assert.equal(s1.state.self.isHost, true);
+
+    // 6. Missing Origin & Referer on cookie-authenticated POST /api/rooms/leave rejected with 403
+    const noOriginCookieLeave = await fetch(`${baseUrl}/api/rooms/leave`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: hostCookie,
+      },
+      body: JSON.stringify({ roomCode: created.roomCode }),
+    });
+    assert.equal(noOriginCookieLeave.status, 403);
+
+    // 7. Legitimate non-browser Bearer-authenticated leave (no Origin) succeeds & migrates host
+    const bearerLeave = await fetch(`${baseUrl}/api/rooms/leave`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${created.sessionToken}`,
+      },
+      body: JSON.stringify({ roomCode: created.roomCode }),
+    });
+    assert.equal(bearerLeave.status, 200);
+    assert.ok((bearerLeave.headers.get('set-cookie') ?? '').includes('Max-Age=0'));
+
+    // Host migrated to another connected player
+    const afterLeaveState = await fetch(`${baseUrl}/api/game/state`, {
+      headers: { Authorization: `Bearer ${guestB.sessionToken}` },
+    });
+    assert.equal(afterLeaveState.status, 200);
+    const s2 = (await afterLeaveState.json()) as {
+      state: { players: Array<{ id: string; isHost: boolean; isConnected: boolean }> };
+    };
+    const formerHost = s2.state.players.find((p) => p.id === created.state.self.id);
+    assert.ok(formerHost);
+    assert.equal(formerHost.isConnected, false);
+    assert.equal(formerHost.isHost, false);
+    assert.equal(
+      s2.state.players.some((p) => p.id !== created.state.self.id && p.isHost),
+      true
+    );
+
+    // 8. Repeated leave with invalidated token succeeds safely (idempotent)
+    const repeatLeave = await fetch(`${baseUrl}/api/rooms/leave`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${created.sessionToken}`,
+      },
+      body: JSON.stringify({ roomCode: created.roomCode }),
+    });
+    assert.equal(repeatLeave.status, 200);
+
+    // 9. Same-origin cookie-authenticated leave succeeds
+    const guestCookie = `ah_session=${encodeURIComponent(guestB.sessionToken)}; ah_room=${created.roomCode}`;
+    const sameOriginLeave = await fetch(`${baseUrl}/api/rooms/leave`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        Cookie: guestCookie,
+      },
+      body: JSON.stringify({ roomCode: created.roomCode }),
+    });
+    assert.equal(sameOriginLeave.status, 200);
+    assert.ok((sameOriginLeave.headers.get('set-cookie') ?? '').includes('Max-Age=0'));
+
+    // 10. Unauthenticated archive save rejected with 401
+    const unauthArchive = await fetch(`${baseUrl}/api/archive/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ roomCode: created.roomCode, didWin: true }),
+    });
+    assert.equal(unauthArchive.status, 401);
+
+    // 11. Room creation rate limit triggers HTTP 429 + Retry-After after 20 creates (1 already done)
+    for (let i = 2; i <= 20; i++) {
+      const r = await fetch(`${baseUrl}/api/rooms/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+        body: JSON.stringify({ hostName: `Maker${i}`, hostAvatar: 'lantern', preset: 6 }),
+      });
+      assert.equal(r.status, 201, `create ${i} should succeed`);
+    }
+    const throttled = await fetch(`${baseUrl}/api/rooms/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ hostName: 'Spammer', hostAvatar: 'lantern', preset: 6 }),
+    });
+    assert.equal(throttled.status, 429);
+    assert.ok(Number(throttled.headers.get('retry-after')) >= 1);
+
+    // 12. Health endpoint remains unthrottled even when create bucket is exhausted
+    const healthStillOk = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthStillOk.status, 200);
+  } finally {
+    if (proc.pid) {
+      try {
+        process.kill(-proc.pid, 'SIGTERM');
+      } catch {
+        // Already exited
+      }
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        if (proc.pid) {
+          try {
+            process.kill(-proc.pid, 'SIGKILL');
+          } catch {
+            // Already exited
+          }
+        }
+        resolve();
+      }, 2500);
+      proc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+});
+
+// --- 25. STATIC SECURITY AUDIT: MIGRATION 003, RLS, SECRETS & CLIENT ARCHIVE PAYLOAD ---
+test('Migration 003 hardens RPCs & RLS, no privileged keys use VITE_, and archive client omits forged outcome fields', () => {
+  const mig003 = fs.readFileSync('supabase/migrations/003_security_hardening.sql', 'utf8');
+  assert.equal(mig003.includes('set search_path = pg_catalog, public'), true);
+  assert.equal(mig003.includes('archive_verified_match_and_update_stats'), true);
+  assert.equal(mig003.includes('from public.game_sessions'), true);
+  assert.equal(mig003.includes('from public.room_players'), true);
+  assert.equal(mig003.includes('from public.match_history'), true);
+  assert.equal(mig003.includes('pg_advisory_xact_lock'), true);
+  assert.equal(mig003.includes("jsonb_typeof(v_match.victory_summary) <> 'object'"), true);
+  assert.equal(mig003.includes("jsonb_typeof(v_match.victory_summary -> 'fullRoster') <> 'array'"), true);
+  assert.equal(mig003.includes("jsonb_typeof(v_roster_entry -> 'won') = 'boolean'"), true);
+  assert.equal(mig003.includes("jsonb_typeof(public.player_stats.role_counts) = 'object'"), true);
+  assert.equal(mig003.includes('idx_match_archives_owner_session'), true);
+  assert.equal(mig003.includes('idx_match_archives_session_player'), true);
+  assert.equal(mig003.includes('drop policy if exists "match_archives_delete_own"'), true);
+  assert.equal(mig003.includes('match_archives_deny_client_delete'), true);
+  assert.equal(mig003.includes('player_stats_deny_client_delete'), true);
+  assert.equal(
+    mig003.includes('revoke insert, update, delete on table public.player_stats from anon, authenticated'),
+    true
+  );
+  assert.equal(
+    mig003.includes('revoke insert, update, delete on table public.match_archives from anon, authenticated'),
+    true
+  );
+  assert.equal(
+    mig003.includes('from public, anon, authenticated'),
+    true
+  );
+  assert.equal(mig003.includes('to service_role'), true);
+  // Profiles upsert must run strictly inside `if v_inserted_id is not null then`
+  assert.equal(
+    mig003.indexOf('insert into public.profiles') > mig003.indexOf('if v_inserted_id is not null then'),
+    true
+  );
+  // Balanced $$ dollar-quoted function bodies (even count = 6 for three functions)
+  const dollarQuotes = mig003.match(/\$\$/g) ?? [];
+  assert.equal(dollarQuotes.length % 2, 0);
+  assert.equal(dollarQuotes.length, 6);
+  // Zero accidental non-SQL markdown fences or stray prose lines
+  assert.equal(mig003.includes('```'), false);
+  const nonCommentLines = mig003
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('--'));
+  assert.ok(nonCommentLines.length > 50);
+
+  // Server never trusts client-supplied winningFaction/didWin/myRoleName/myFaction
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverSrc.includes('isCookieMutationOriginAllowed'), true);
+  assert.equal(serverSrc.includes('X-Player-Session'), true);
+  assert.equal(serverSrc.includes('parsed.data.winningFaction'), false);
+  assert.equal(serverSrc.includes('parsed.data.didWin'), false);
+  assert.equal(serverSrc.includes('parsed.data.myRoleName'), false);
+  assert.equal(serverSrc.includes('parsed.data.myFaction'), false);
+
+  // Client archive helper includes credentials + X-Player-Session and drops outcome fields
+  const archiveClient = fs.readFileSync('src/services/matchArchive.ts', 'utf8');
+  assert.equal(archiveClient.includes("credentials: 'include'"), true);
+  assert.equal(archiveClient.includes("X-Player-Session"), true);
+  assert.equal(archiveClient.includes('winningFaction'), false);
+  assert.equal(archiveClient.includes('didWin'), false);
+
+  // No privileged Supabase keys ever prefixed with VITE_
+  const envExample = fs.readFileSync('.env.example', 'utf8');
+  assert.equal(envExample.includes('VITE_SUPABASE_SECRET'), false);
+  assert.equal(envExample.includes('VITE_SUPABASE_SERVICE_ROLE'), false);
+  const gitignore = fs.readFileSync('.gitignore', 'utf8');
+  assert.equal(gitignore.includes('.env*'), true);
+  assert.equal(gitignore.includes('!.env.example'), true);
+});
+
+// --- 26. ATOMIC ARCHIVE DELETION, STATS DECREMENT, ROLLBACK & RE-ARCHIVE INTEGRITY ---
+test('Atomic archive deletion decrements stats safely, blocks cross-user/repeat/missing deletes, rolls back on error, and allows clean single-count re-archiving', async () => {
+  const store = new InMemoryPersistenceStore();
+  const owner = 'user-owner-delete-1';
+  const other = 'user-other-delete-2';
+  const sessionId = '11111111-1111-4111-8111-111111111111';
+  const playerId = '22222222-2222-4222-8222-222222222222';
+
+  const savedWin = await store.saveMatchArchiveAndStats(owner, {
+    displayName: 'Host',
+    preferredAvatar: 'lantern',
+    sessionId,
+    playerId,
+    roomCode: 'DEL111',
+    playerCount: 8,
+    totalDays: 4,
+    winningFaction: 'imposter',
+    myRoleId: 'assassin',
+    myRoleName: 'Assassin',
+    myFaction: 'imposter',
+    didWin: true,
+    reason: 'Imposters claimed the manor.',
+  });
+  assert.equal(savedWin.archived, true);
+
+  const savedLoss = await store.saveMatchArchiveAndStats(owner, {
+    displayName: 'Host',
+    preferredAvatar: 'lantern',
+    sessionId: '33333333-3333-4333-8333-333333333333',
+    playerId: '44444444-4444-4444-8444-444444444444',
+    roomCode: 'DEL222',
+    playerCount: 6,
+    totalDays: 2,
+    winningFaction: 'crew',
+    myRoleId: 'detective',
+    myRoleName: 'Detective',
+    myFaction: 'crew',
+    didWin: false,
+    reason: 'Crew lost the manor.',
+  });
+  assert.equal(savedLoss.archived, true);
+
+  // 1. Deleting another account's archive is forbidden and leaves stats untouched
+  const forbidden = await store.deleteArchivedMatch(other, savedWin.id!);
+  assert.deepEqual(forbidden, { deleted: false, reason: 'forbidden' });
+  const beforeOwner = await store.loadUserArchive(owner);
+  assert.equal(beforeOwner.matches.length, 2);
+  assert.equal(beforeOwner.stats.matchesPlayed, 2);
+  assert.equal(beforeOwner.stats.wins, 1);
+  assert.equal(beforeOwner.stats.imposterWins, 1);
+  assert.equal(beforeOwner.stats.totalDaysSurvived, 6);
+  assert.equal(beforeOwner.stats.roleCounts.assassin, 1);
+
+  // 2. Deleting a nonexistent archive returns not_found and leaves stats untouched
+  const missing = await store.deleteArchivedMatch(owner, '99999999-9999-4999-8999-999999999999');
+  assert.deepEqual(missing, { deleted: false, reason: 'not_found' });
+  assert.equal((await store.loadUserArchive(owner)).stats.matchesPlayed, 2);
+
+  // 3. Simulated DB failure rolls back both archive deletion and stats decrement
+  store.setFailNextDeleteForTest(true);
+  await assert.rejects(() => store.deleteArchivedMatch(owner, savedWin.id!), /Simulated archive deletion failure/);
+  const afterFail = await store.loadUserArchive(owner);
+  assert.equal(afterFail.matches.length, 2);
+  assert.equal(afterFail.stats.matchesPlayed, 2);
+  assert.equal(afterFail.stats.wins, 1);
+  assert.equal(afterFail.stats.imposterWins, 1);
+  assert.equal(afterFail.stats.roleCounts.assassin, 1);
+
+  // 4. Successful delete decrements stats accurately & removes zeroed role count key
+  const del1 = await store.deleteArchivedMatch(owner, savedWin.id!);
+  assert.deepEqual(del1, { deleted: true });
+  const afterDel1 = await store.loadUserArchive(owner);
+  assert.equal(afterDel1.matches.length, 1);
+  assert.equal(afterDel1.stats.matchesPlayed, 1);
+  assert.equal(afterDel1.stats.wins, 0);
+  assert.equal(afterDel1.stats.imposterWins, 0);
+  assert.equal(afterDel1.stats.crewWins, 0);
+  assert.equal(afterDel1.stats.totalDaysSurvived, 2);
+  assert.equal('assassin' in afterDel1.stats.roleCounts, false);
+  assert.equal(afterDel1.stats.roleCounts.detective, 1);
+  assert.equal(afterDel1.stats.favoriteRole, 'detective');
+
+  // 5. Repeated deletion does NOT decrement stats a second time
+  const repeatDel = await store.deleteArchivedMatch(owner, savedWin.id!);
+  assert.deepEqual(repeatDel, { deleted: false, reason: 'not_found' });
+  const afterRepeat = await store.loadUserArchive(owner);
+  assert.equal(afterRepeat.stats.matchesPlayed, 1);
+  assert.equal(afterRepeat.stats.totalDaysSurvived, 2);
+
+  // 6. Re-archiving the exact same completed match after deletion increments stats ONCE
+  const reArchive = await store.saveMatchArchiveAndStats(owner, {
+    displayName: 'Host',
+    preferredAvatar: 'lantern',
+    sessionId,
+    playerId,
+    roomCode: 'DEL111',
+    playerCount: 8,
+    totalDays: 4,
+    winningFaction: 'imposter',
+    myRoleId: 'assassin',
+    myRoleName: 'Assassin',
+    myFaction: 'imposter',
+    didWin: true,
+    reason: 'Imposters claimed the manor.',
+  });
+  assert.equal(reArchive.archived, true);
+  const afterReArchive = await store.loadUserArchive(owner);
+  assert.equal(afterReArchive.matches.length, 2);
+  assert.equal(afterReArchive.stats.matchesPlayed, 2);
+  assert.equal(afterReArchive.stats.wins, 1);
+  assert.equal(afterReArchive.stats.imposterWins, 1);
+  assert.equal(afterReArchive.stats.totalDaysSurvived, 6);
+  assert.equal(afterReArchive.stats.roleCounts.assassin, 1);
+  assert.equal(afterReArchive.stats.roleCounts.detective, 1);
+
+  // 7. Deleting both archives clamps all counters cleanly to zero (never negative)
+  assert.equal((await store.deleteArchivedMatch(owner, reArchive.id!)).deleted, true);
+  assert.equal((await store.deleteArchivedMatch(owner, savedLoss.id!)).deleted, true);
+  const emptyAfter = await store.loadUserArchive(owner);
+  assert.equal(emptyAfter.matches.length, 0);
+  assert.equal(emptyAfter.stats.matchesPlayed, 0);
+  assert.equal(emptyAfter.stats.wins, 0);
+  assert.equal(emptyAfter.stats.crewWins, 0);
+  assert.equal(emptyAfter.stats.imposterWins, 0);
+  assert.equal(emptyAfter.stats.independentWins, 0);
+  assert.equal(emptyAfter.stats.totalDaysSurvived, 0);
+  assert.deepEqual(emptyAfter.stats.roleCounts, {});
+  assert.equal(emptyAfter.stats.favoriteRole, null);
+
+  // 8. Static SQL verification of delete RPC & pg_catalog search_path hardening
+  const mig003 = fs.readFileSync('supabase/migrations/003_security_hardening.sql', 'utf8');
+  assert.equal(mig003.includes('set search_path = pg_catalog, public'), true);
+  assert.equal(
+    mig003.includes('revoke create on schema public from public, anon, authenticated'),
+    true
+  );
+  assert.equal(mig003.includes('delete_archived_match_and_update_stats'), true);
+  assert.equal(mig003.includes('for update;'), true);
+  assert.equal(mig003.includes('pg_catalog.greatest('), false);
+  assert.equal((mig003.match(/\$\$/g) ?? []).length, 6);
+  assert.equal(
+    mig003.includes("revoke all on function public.delete_archived_match_and_update_stats"),
+    true
+  );
 });
 
 (async () => {

@@ -1,15 +1,25 @@
 import express, { type Request, type Response } from 'express';
 import http, { type IncomingMessage } from 'node:http';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
 import 'dotenv/config';
-import { AfterHoursGameManager, type AuthSession } from './server/gameManager.ts';
+import { AfterHoursGameManager, hashToken, type AuthSession } from './server/gameManager.ts';
 import { SupabasePersistenceStore } from './server/persistence/supabaseStore.ts';
 import { InMemoryPersistenceStore } from './server/persistence/inMemoryStore.ts';
-import type { PersistenceRepository, VerifiedAuthUser } from './server/persistence/repository.ts';
-import type { AvatarId, ChatChannel, Faction, PresetKey, RoleId } from './shared/types.ts';
+import type {
+  PersistenceRepository,
+  VerifiedAuthUser,
+  VerifiedCompletedMatch,
+} from './server/persistence/repository.ts';
+import {
+  createDefaultRateLimitSuite,
+  createRateLimitMiddleware,
+  getClientIp,
+} from './server/rateLimiter.ts';
+import type { AvatarId, ChatChannel, PresetKey } from './shared/types.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -45,6 +55,8 @@ let recoveryStatus: 'ok' | 'degraded' | 'memory' =
   persistence.mode === 'supabase' ? 'ok' : 'memory';
 
 const manager = new AfterHoursGameManager(persistence);
+const rateLimits = createDefaultRateLimitSuite();
+const healthCheckSecret = process.env.HEALTH_CHECK_SECRET?.trim() || '';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -57,14 +69,11 @@ const extraAllowedOrigins = new Set(
     .filter(Boolean)
 );
 
-// Strict origin validation (same-origin OR explicit ALLOWED_ORIGINS allowlist; never wildcard *)
-function isHeaderOriginAllowed(headers: IncomingMessage['headers']): boolean {
-  const origin = headers.origin;
-  if (!origin) return true;
-  const normalized = origin.replace(/\/$/, '');
+function isOriginValueAllowed(rawOrigin: string, headers: IncomingMessage['headers']): boolean {
+  const normalized = rawOrigin.replace(/\/$/, '');
   if (extraAllowedOrigins.has(normalized)) return true;
   try {
-    const originHost = new URL(origin).host;
+    const originHost = new URL(rawOrigin).host;
     const expectedHost =
       (headers['x-forwarded-host'] as string | undefined)?.split(',')[0].trim() || headers.host;
     return originHost === expectedHost;
@@ -73,8 +82,52 @@ function isHeaderOriginAllowed(headers: IncomingMessage['headers']): boolean {
   }
 }
 
+// Strict origin validation (same-origin OR explicit ALLOWED_ORIGINS allowlist; never wildcard *)
+function isHeaderOriginAllowed(headers: IncomingMessage['headers']): boolean {
+  const origin = headers.origin;
+  if (!origin) return true;
+  return isOriginValueAllowed(origin, headers);
+}
+
 function isOriginAllowed(req: Request): boolean {
   return isHeaderOriginAllowed(req.headers);
+}
+
+/**
+ * Origin/CSRF protection for cookie-authenticated state-changing requests.
+ * - Bearer-authenticated non-browser clients bypass browser Origin enforcement.
+ * - If Origin is present, it must match same-origin or ALLOWED_ORIGINS.
+ * - If Origin is absent, falls back to Referer origin validation.
+ * - If BOTH Origin and Referer are absent on a request carrying a session cookie,
+ *   the mutation is rejected to prevent cross-site form/no-referrer CSRF attacks.
+ */
+function isCookieMutationOriginAllowed(req: Request): boolean {
+  if (extractBearer(req)) return true;
+  const origin = req.headers.origin;
+  if (origin) {
+    return isOriginValueAllowed(origin, req.headers);
+  }
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      const refOrigin = new URL(referer).origin;
+      return isOriginValueAllowed(refOrigin, req.headers);
+    } catch {
+      return false;
+    }
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE]) {
+    return false;
+  }
+  return true;
+}
+
+function safeSecretEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 // Reflect explicitly allowlisted origins only (supports split Vercel frontend + persistent Node host)
@@ -83,7 +136,7 @@ app.use((req, res, next) => {
   if (origin && extraAllowedOrigins.has(origin.replace(/\/$/, ''))) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Player-Session');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader('Vary', 'Origin');
   }
@@ -92,6 +145,56 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+const rlRoomCreate = createRateLimitMiddleware({
+  limiter: rateLimits.roomCreate,
+  keyFn: getClientIp,
+  message: 'Too many rooms created recently. Please wait a bit before creating another.',
+});
+const rlRoomJoin = createRateLimitMiddleware({
+  limiter: rateLimits.roomJoin,
+  keyFn: getClientIp,
+  message: 'Too many join attempts. Please wait a moment and try again.',
+});
+const rlRoomDisplay = createRateLimitMiddleware({
+  limiter: rateLimits.roomDisplay,
+  keyFn: getClientIp,
+  message: 'Too many display connection attempts. Please wait a moment and try again.',
+});
+const rlRoomLeave = createRateLimitMiddleware({
+  limiter: rateLimits.roomLeave,
+  keyFn: getClientIp,
+});
+const rlReconnect = createRateLimitMiddleware({
+  limiter: rateLimits.reconnect,
+  keyFn: getClientIp,
+  message: 'Too many reconnect attempts. Please wait a moment before retrying.',
+});
+const rlGameState = createRateLimitMiddleware({
+  limiter: rateLimits.gameState,
+  keyFn: getClientIp,
+});
+const rlArchive = createRateLimitMiddleware({
+  limiter: rateLimits.archive,
+  keyFn: getClientIp,
+  message: 'Too many archive requests. Please wait a moment and try again.',
+});
+
+function checkSessionRateLimit(
+  res: Response,
+  limiter: { check: (key: string) => { allowed: boolean; remaining: number; retryAfterSec: number } },
+  key: string,
+  message: string
+): boolean {
+  const result = limiter.check(key);
+  res.setHeader('X-RateLimit-Remaining', String(result.remaining));
+  if (!result.allowed) {
+    res.setHeader('Retry-After', String(result.retryAfterSec));
+    res.status(429).json({ error: message, retryAfterSec: result.retryAfterSec });
+    return false;
+  }
+  return true;
+}
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
   const result: Record<string, string> = {};
@@ -157,11 +260,9 @@ function extractAuth(req: Request, explicitRoomCode?: string): AuthSession | nul
 }
 
 function requireAuth(req: Request, res: Response, roomCodeHint?: string): AuthSession | null {
-  if (req.method !== 'GET' && !req.headers.authorization) {
-    if (!isOriginAllowed(req)) {
-      res.status(403).json({ error: 'Cross-origin request rejected.' });
-      return null;
-    }
+  if (req.method !== 'GET' && !isCookieMutationOriginAllowed(req)) {
+    res.status(403).json({ error: 'Cross-origin request rejected.' });
+    return null;
   }
   const session = extractAuth(req, roomCodeHint);
   if (!session) {
@@ -210,19 +311,68 @@ const joinRoomSchema = z.object({
   avatar: z.enum(AVATARS as [AvatarId, ...AvatarId[]]).default('mask'),
 });
 
-const archiveSaveSchema = z.object({
-  displayName: z.string().trim().min(1).max(24),
-  preferredAvatar: z.enum(AVATARS as [AvatarId, ...AvatarId[]]).default('lantern'),
-  roomCode: z.string().trim().min(4).max(8).regex(/^[A-Za-z0-9]+$/),
-  playerCount: z.number().int().min(1).max(20),
-  totalDays: z.number().int().min(0).max(100),
-  winningFaction: z.enum(['crew', 'imposter', 'independent', 'none']),
-  myRoleId: z.string().max(32).optional(),
-  myRoleName: z.string().trim().min(1).max(64),
-  myFaction: z.enum(['crew', 'imposter', 'independent']),
-  didWin: z.boolean(),
-  reason: z.string().max(240),
-});
+// Server-authoritative archive schema: only non-outcome preferences are accepted.
+// Any legacy/client-submitted outcome or role fields are stripped and never trusted.
+const archiveSaveSchema = z
+  .object({
+    roomCode: z.string().trim().min(4).max(8).regex(/^[A-Za-z0-9]+$/),
+    displayName: z.string().trim().min(1).max(24).optional(),
+    preferredAvatar: z.enum(AVATARS as [AvatarId, ...AvatarId[]]).default('lantern'),
+  })
+  .strip();
+
+async function resolveVerifiedCompletedMatch(
+  roomCode: string,
+  playerToken: string
+): Promise<
+  | { status: 'completed'; match: VerifiedCompletedMatch; playerName: string }
+  | { status: 'display_forbidden' }
+  | { status: 'in_progress' }
+  | { status: 'not_found' }
+> {
+  const normalizedCode = roomCode.trim().toUpperCase();
+  const liveSession = manager.authenticateToken(normalizedCode, playerToken);
+  if (liveSession && liveSession.room.code.toUpperCase() === normalizedCode) {
+    if (liveSession.isDisplayMode || !liveSession.player) {
+      return { status: 'display_forbidden' };
+    }
+    if (liveSession.room.phase !== 'GAME_OVER' || !liveSession.room.victory) {
+      return { status: 'in_progress' };
+    }
+    const entry = liveSession.room.victory.fullRoster.find(
+      (r) => r.playerId === liveSession.player!.id
+    );
+    if (!entry) return { status: 'not_found' };
+    return {
+      status: 'completed',
+      playerName: liveSession.player.name,
+      match: {
+        sessionId: liveSession.room.sessionId,
+        roomCode: liveSession.room.code,
+        playerId: liveSession.player.id,
+        playerCount: liveSession.room.players.size,
+        totalDays: liveSession.room.victory.totalDays,
+        winningFaction: liveSession.room.victory.winningFaction,
+        myRoleId: entry.roleId,
+        myRoleName: entry.roleName,
+        myFaction: entry.faction,
+        didWin: entry.won,
+        reason: liveSession.room.victory.reason,
+      },
+    };
+  }
+
+  const persisted = await persistence.loadCompletedMatchByPlayerSession(
+    normalizedCode,
+    hashToken(playerToken)
+  );
+  if (persisted.status !== 'completed') return persisted;
+  return {
+    status: 'completed',
+    playerName: 'Guest',
+    match: persisted.match,
+  };
+}
 
 // Track connected WebSockets strictly scoped per room & session
 interface SocketClient {
@@ -252,11 +402,30 @@ manager.onRoomUpdate((room) => {
   }
 });
 
-// --- Health & Status Endpoint ---
+// --- Public Minimal Health Endpoint (Render healthCheckPath) ---
+// Deliberately omits provider, DB configuration, recovery state, room counts, and uptime.
 app.get('/api/health', (_req, res) => {
-  const hasPersistError = Boolean(manager.getLastPersistError());
   const healthy = recoveryStatus !== 'degraded';
   res.status(healthy ? 200 : 503).json({
+    ok: healthy,
+    status: healthy ? 'ok' : 'degraded',
+  });
+});
+
+// Optional secret-protected operational diagnostics endpoint (404 when secret is unset)
+app.get('/api/health/details', (req, res) => {
+  if (!healthCheckSecret) {
+    return res.status(404).json({ error: 'Not found.' });
+  }
+  const provided =
+    extractBearer(req) ||
+    (typeof req.headers['x-health-token'] === 'string' ? req.headers['x-health-token'].trim() : '');
+  if (!safeSecretEqual(provided, healthCheckSecret)) {
+    return res.status(401).json({ error: 'Unauthorized.' });
+  }
+  const hasPersistError = Boolean(manager.getLastPersistError());
+  const healthy = recoveryStatus !== 'degraded';
+  return res.status(healthy ? 200 : 503).json({
     ok: healthy,
     persistence: manager.getPersistenceMode(),
     persistenceProvider,
@@ -269,7 +438,7 @@ app.get('/api/health', (_req, res) => {
 });
 
 // --- Supabase Auth-Verified Profile, Archive & Stats Endpoints ---
-app.get('/api/archive', async (req, res) => {
+app.get('/api/archive', rlArchive, async (req, res) => {
   const user = await requireSupabaseUser(req, res);
   if (!user) return;
   try {
@@ -281,40 +450,99 @@ app.get('/api/archive', async (req, res) => {
   }
 });
 
-app.post('/api/archive/save', async (req, res) => {
+app.post('/api/archive/save', rlArchive, async (req, res) => {
   const user = await requireSupabaseUser(req, res);
   if (!user) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.archive,
+      `archive:user:${user.id}`,
+      'Too many archive save requests. Please wait a moment and try again.'
+    )
+  ) {
+    return;
+  }
+
   const parsed = archiveSaveSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid match archive payload.' });
   }
-  try {
-    const result = await persistence.saveMatchArchiveAndStats(user.id, {
-      displayName: parsed.data.displayName,
-      preferredAvatar: parsed.data.preferredAvatar,
-      roomCode: parsed.data.roomCode.toUpperCase(),
-      playerCount: parsed.data.playerCount,
-      totalDays: parsed.data.totalDays,
-      winningFaction: parsed.data.winningFaction as Faction | 'none',
-      myRoleId: parsed.data.myRoleId as RoleId | undefined,
-      myRoleName: parsed.data.myRoleName,
-      myFaction: parsed.data.myFaction as Faction,
-      didWin: parsed.data.didWin,
-      reason: parsed.data.reason,
+
+  // Require player room session token (header or HttpOnly cookie) to prove participation
+  const cookies = parseCookies(req.headers.cookie);
+  const headerToken =
+    typeof req.headers['x-player-session'] === 'string'
+      ? req.headers['x-player-session'].trim()
+      : '';
+  const playerToken = headerToken || cookies[SESSION_COOKIE] || '';
+  if (!playerToken) {
+    return res.status(401).json({
+      error: 'A valid player session for that match is required to archive results.',
     });
-    return res.status(result.archived ? 201 : 200).json(result);
+  }
+
+  try {
+    const verified = await resolveVerifiedCompletedMatch(parsed.data.roomCode, playerToken);
+    if (verified.status === 'display_forbidden') {
+      return res.status(403).json({
+        error: 'Shared display sessions cannot archive player match records.',
+      });
+    }
+    if (verified.status === 'in_progress') {
+      return res.status(409).json({
+        error: 'This match has not finished yet and cannot be archived.',
+      });
+    }
+    if (verified.status === 'not_found') {
+      return res.status(404).json({
+        error: 'Completed match participation could not be verified.',
+      });
+    }
+
+    const result = await persistence.saveMatchArchiveAndStats(user.id, {
+      displayName: parsed.data.displayName || verified.playerName || 'Guest',
+      preferredAvatar: parsed.data.preferredAvatar,
+      sessionId: verified.match.sessionId,
+      playerId: verified.match.playerId,
+      roomCode: verified.match.roomCode,
+      playerCount: verified.match.playerCount,
+      totalDays: verified.match.totalDays,
+      winningFaction: verified.match.winningFaction,
+      myRoleId: verified.match.myRoleId,
+      myRoleName: verified.match.myRoleName,
+      myFaction: verified.match.myFaction,
+      didWin: verified.match.didWin,
+      reason: verified.match.reason,
+    });
+
+    if (result.conflict === 'seat_already_archived') {
+      return res.status(409).json({
+        error: 'This player result has already been archived by another account.',
+      });
+    }
+    return res.status(result.archived ? 201 : 200).json({
+      archived: result.archived,
+      id: result.id,
+    });
   } catch (err) {
     console.error('[Archive] Save failed:', err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: 'Unable to save match archive.' });
   }
 });
 
-app.delete('/api/archive/:id', async (req, res) => {
+app.delete('/api/archive/:id', rlArchive, async (req, res) => {
   const user = await requireSupabaseUser(req, res);
   if (!user) return;
   try {
-    const ok = await persistence.deleteArchivedMatch(user.id, req.params.id);
-    return res.json({ ok });
+    const result = await persistence.deleteArchivedMatch(user.id, req.params.id);
+    if (result.deleted) {
+      return res.status(200).json({ ok: true, deleted: true });
+    }
+    if (result.reason === 'forbidden') {
+      return res.status(403).json({ error: 'You do not have permission to delete this archive.' });
+    }
+    return res.status(404).json({ error: 'Archived match not found.' });
   } catch (err) {
     console.error('[Archive] Delete failed:', err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: 'Unable to delete archived match.' });
@@ -322,7 +550,7 @@ app.delete('/api/archive/:id', async (req, res) => {
 });
 
 // --- Room & Game REST API Endpoints ---
-app.post('/api/rooms/create', (req, res) => {
+app.post('/api/rooms/create', rlRoomCreate, (req, res) => {
   if (!isOriginAllowed(req)) {
     return res.status(403).json({ error: 'Cross-origin request rejected.' });
   }
@@ -343,7 +571,7 @@ app.post('/api/rooms/create', (req, res) => {
   });
 });
 
-app.post('/api/rooms/join', (req, res) => {
+app.post('/api/rooms/join', rlRoomJoin, (req, res) => {
   if (!isOriginAllowed(req)) {
     return res.status(403).json({ error: 'Cross-origin request rejected.' });
   }
@@ -367,7 +595,7 @@ app.post('/api/rooms/join', (req, res) => {
   });
 });
 
-app.post('/api/rooms/display', (req, res) => {
+app.post('/api/rooms/display', rlRoomDisplay, (req, res) => {
   if (!isOriginAllowed(req)) {
     return res.status(403).json({ error: 'Cross-origin request rejected.' });
   }
@@ -388,7 +616,10 @@ app.post('/api/rooms/display', (req, res) => {
   });
 });
 
-app.post('/api/rooms/leave', (req, res) => {
+app.post('/api/rooms/leave', rlRoomLeave, (req, res) => {
+  if (!isCookieMutationOriginAllowed(req)) {
+    return res.status(403).json({ error: 'Cross-origin request rejected.' });
+  }
   const session = extractAuth(req, req.body?.roomCode);
   if (session?.player) {
     const leavingRoomId = session.room.id;
@@ -412,6 +643,16 @@ app.post('/api/rooms/leave', (req, res) => {
 app.post('/api/rooms/ready', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player?.id ?? getClientIp(req)}`,
+      'Too many actions. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const parsed = z.object({ ready: z.boolean() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid ready flag.' });
   const result = manager.setReady(session, parsed.data.ready);
@@ -422,6 +663,16 @@ app.post('/api/rooms/ready', (req, res) => {
 app.post('/api/rooms/settings', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player?.id ?? getClientIp(req)}`,
+      'Too many settings updates. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const result = manager.updateSettings(session, req.body ?? {});
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
@@ -430,6 +681,16 @@ app.post('/api/rooms/settings', (req, res) => {
 app.post('/api/rooms/transfer-host', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player?.id ?? getClientIp(req)}`,
+      'Too many host requests. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const parsed = z.object({ targetPlayerId: z.string().min(1).max(128) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid target player.' });
   const result = manager.transferHost(session, parsed.data.targetPlayerId);
@@ -440,6 +701,16 @@ app.post('/api/rooms/transfer-host', (req, res) => {
 app.post('/api/game/start', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player?.id ?? getClientIp(req)}`,
+      'Too many game commands. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const result = manager.startMatch(session);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
@@ -448,6 +719,16 @@ app.post('/api/game/start', (req, res) => {
 app.post('/api/game/restart', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player?.id ?? getClientIp(req)}`,
+      'Too many game commands. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const result = manager.restartToLobby(session);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
@@ -456,12 +737,22 @@ app.post('/api/game/restart', (req, res) => {
 app.post('/api/game/end', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player?.id ?? getClientIp(req)}`,
+      'Too many game commands. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const result = manager.endMatchByHost(session);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });
 
-app.get('/api/game/state', (req, res) => {
+app.get('/api/game/state', rlGameState, (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
   return res.json({
@@ -472,6 +763,16 @@ app.get('/api/game/state', (req, res) => {
 app.post('/api/game/action', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameAction,
+      `action:${session.player?.id ?? getClientIp(req)}`,
+      'Too many night action submissions. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const schema = z.object({
     promptId: z.string().min(1).max(128),
     targetId: z.string().min(1).max(128).nullable(),
@@ -489,6 +790,16 @@ app.post('/api/game/action', (req, res) => {
 app.post('/api/game/vote', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameVote,
+      `vote:${session.player?.id ?? getClientIp(req)}`,
+      'Too many vote submissions. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const parsed = z.object({ targetId: z.string().min(1).max(128).nullable() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid vote payload.' });
 
@@ -500,6 +811,16 @@ app.post('/api/game/vote', (req, res) => {
 app.post('/api/game/pause', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player?.id ?? getClientIp(req)}`,
+      'Too many pause requests. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const parsed = z
     .object({
       expectedPauseVersion: z.number().int().min(0).optional(),
@@ -516,6 +837,16 @@ app.post('/api/game/pause', (req, res) => {
 app.post('/api/game/resume', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player?.id ?? getClientIp(req)}`,
+      'Too many resume requests. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const parsed = z
     .object({
       expectedPauseVersion: z.number().int().min(0).optional(),
@@ -532,12 +863,22 @@ app.post('/api/game/resume', (req, res) => {
 app.post('/api/game/advance', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player?.id ?? getClientIp(req)}`,
+      'Too many advance requests. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
   const result = manager.requestAdvance(session);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });
 
-app.post('/api/game/reconnect', (req, res) => {
+app.post('/api/game/reconnect', rlReconnect, (req, res) => {
   const requestedCode =
     typeof req.body?.roomCode === 'string' ? req.body.roomCode.trim().toUpperCase() : undefined;
   const session = requireAuth(req, res, requestedCode);
@@ -558,6 +899,27 @@ app.post('/api/game/reconnect', (req, res) => {
 app.post('/api/chat/send', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  const playerKey = `chat:p:${session.player?.id ?? getClientIp(req)}`;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.chatPerPlayer,
+      playerKey,
+      'You are sending messages too quickly. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.chatPerRoom,
+      `chat:r:${session.room.id}`,
+      'Room chat is busy right now. Please try again in a few seconds.'
+    )
+  ) {
+    return;
+  }
   const schema = z.object({
     channel: z.enum(['lobby', 'public', 'imposter', 'ghost']),
     body: z.string().trim().min(1).max(400),
@@ -749,8 +1111,6 @@ async function boot() {
         res.json({
           service: 'after-hours-server',
           ok: recoveryStatus !== 'degraded',
-          persistence: manager.getPersistenceMode(),
-          persistenceProvider,
         });
       });
     }
@@ -765,6 +1125,7 @@ async function boot() {
 async function shutdown(signal: string) {
   console.log(`Received ${signal}, flushing persistence queue...`);
   clearInterval(wsHeartbeatHandle);
+  rateLimits.disposeAll();
   manager.stopScheduler();
   await manager.flushPendingWrites();
   server.close(() => process.exit(0));

@@ -82,7 +82,7 @@ function generateToken(): string {
   return crypto.randomBytes(32).toString('hex');
 }
 
-function hashToken(token: string): string {
+export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 

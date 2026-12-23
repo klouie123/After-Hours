@@ -324,23 +324,14 @@ function AfterHoursApp() {
     const deleted = await deleteArchivedMatch(matchId);
     if (deleted) {
       setArchive((prev) => prev.filter((m) => m.id !== matchId));
+      await handleLoadArchive();
     }
   };
 
   const handleSaveArchive = async (): Promise<boolean> => {
     if (!authUser || !gameState?.victory || !gameState.self) return false;
-    const myEntry = gameState.victory.fullRoster.find((r) => r.playerId === gameState.self!.id);
-    if (!myEntry) return false;
     return saveCompletedMatchToArchive({
       roomCode: gameState.roomCode,
-      playerCount: gameState.players.length,
-      totalDays: gameState.victory.totalDays,
-      winningFaction: gameState.victory.winningFaction,
-      myRoleId: myEntry.roleId,
-      myRoleName: myEntry.roleName,
-      myFaction: myEntry.faction,
-      didWin: myEntry.won,
-      reason: gameState.victory.reason,
       displayName: gameState.self.name,
       preferredAvatar: gameState.self.avatar,
     });

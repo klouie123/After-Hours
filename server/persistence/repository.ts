@@ -96,6 +96,28 @@ export interface ArchiveSaveInput {
   myFaction: Faction;
   didWin: boolean;
   reason: string;
+  sessionId?: string;
+  playerId?: string;
+}
+
+export interface ArchiveSaveResult {
+  archived: boolean;
+  id?: string;
+  conflict?: 'seat_already_archived';
+}
+
+export interface VerifiedCompletedMatch {
+  sessionId: string;
+  roomCode: string;
+  playerId: string;
+  playerCount: number;
+  totalDays: number;
+  winningFaction: Faction | 'none';
+  myRoleId?: RoleId;
+  myRoleName: string;
+  myFaction: Faction;
+  didWin: boolean;
+  reason: string;
 }
 
 export interface UserArchivePayload {
@@ -107,18 +129,31 @@ export interface UserArchivePayload {
   matches: ArchiveMatchSummary[];
 }
 
+export interface DeleteArchiveResult {
+  deleted: boolean;
+  reason?: 'not_found' | 'forbidden';
+}
+
 export interface PersistenceRepository {
   readonly mode: 'supabase' | 'memory';
   saveRoomSnapshot(snapshot: PersistedRoomSnapshot): Promise<void>;
   loadActiveRoomSnapshots(): Promise<PersistedRoomSnapshot[]>;
   deleteRoom(roomId: string): Promise<void>;
   verifyAuthToken(accessToken: string): Promise<VerifiedAuthUser | null>;
+  loadCompletedMatchByPlayerSession(
+    roomCode: string,
+    tokenHash: string
+  ): Promise<
+    | { status: 'completed'; match: VerifiedCompletedMatch }
+    | { status: 'in_progress' }
+    | { status: 'not_found' }
+  >;
   saveMatchArchiveAndStats(
     userId: string,
     input: ArchiveSaveInput
-  ): Promise<{ archived: boolean; id?: string }>;
+  ): Promise<ArchiveSaveResult>;
   loadUserArchive(userId: string): Promise<UserArchivePayload>;
-  deleteArchivedMatch(userId: string, matchId: string): Promise<boolean>;
+  deleteArchivedMatch(userId: string, matchId: string): Promise<DeleteArchiveResult>;
 }
 
 export function computeFavoriteRole(roleCounts: Record<string, number>): string | null {

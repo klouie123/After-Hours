@@ -1,12 +1,11 @@
 import type {
   ArchiveMatchSummary,
   AvatarId,
-  Faction,
   PlayerStatsDTO,
-  RoleId,
 } from '../../shared/types.ts';
 import { getSupabaseAccessToken } from './supabaseAuth.ts';
 import { buildApiUrl } from './apiConfig.ts';
+import { getMemorySessionToken } from './gameApi.ts';
 
 export interface LoadedArchiveResponse {
   profile: { displayName: string; preferredAvatar: AvatarId } | null;
@@ -16,27 +15,30 @@ export interface LoadedArchiveResponse {
 
 export async function saveCompletedMatchToArchive(params: {
   roomCode: string;
-  playerCount: number;
-  totalDays: number;
-  winningFaction: Faction | 'none';
-  myRoleId?: RoleId;
-  myRoleName: string;
-  myFaction: Faction;
-  didWin: boolean;
-  reason: string;
-  displayName: string;
+  displayName?: string;
   preferredAvatar: AvatarId;
 }): Promise<boolean> {
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken) return false;
 
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${accessToken}`,
+  };
+  const playerToken = getMemorySessionToken();
+  if (playerToken) {
+    headers['X-Player-Session'] = playerToken;
+  }
+
   const res = await fetch(buildApiUrl('/api/archive/save'), {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${accessToken}`,
-    },
-    body: JSON.stringify(params),
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      roomCode: params.roomCode,
+      displayName: params.displayName,
+      preferredAvatar: params.preferredAvatar,
+    }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));

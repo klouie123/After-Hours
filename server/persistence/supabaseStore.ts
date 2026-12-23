@@ -19,12 +19,15 @@ import {
   computeFavoriteRole,
   emptyStats,
   type ArchiveSaveInput,
+  type ArchiveSaveResult,
+  type DeleteArchiveResult,
   type PersistedNightQueueItem,
   type PersistedPlayer,
   type PersistedRoomSnapshot,
   type PersistenceRepository,
   type UserArchivePayload,
   type VerifiedAuthUser,
+  type VerifiedCompletedMatch,
 } from './repository.ts';
 
 function toIso(ms: number | null | undefined): string | null {
@@ -552,27 +555,97 @@ export class SupabasePersistenceStore implements PersistenceRepository {
     return { id: data.user.id, email: data.user.email };
   }
 
+  public async loadCompletedMatchByPlayerSession(
+    roomCode: string,
+    tokenHash: string
+  ): Promise<
+    | { status: 'completed'; match: VerifiedCompletedMatch }
+    | { status: 'in_progress' }
+    | { status: 'not_found' }
+  > {
+    const normalized = roomCode.trim().toUpperCase();
+    const { data: roomRow, error: roomErr } = await this.client
+      .from('rooms')
+      .select('id, code, status')
+      .eq('code', normalized)
+      .maybeSingle();
+    if (roomErr) throw new Error(`Supabase rooms lookup failed: ${roomErr.message}`);
+    if (!roomRow) return { status: 'not_found' };
+
+    const { data: playerRow, error: playerErr } = await this.client
+      .from('room_players')
+      .select('id')
+      .eq('room_id', roomRow.id)
+      .eq('session_token_hash', tokenHash)
+      .maybeSingle();
+    if (playerErr) throw new Error(`Supabase room_players lookup failed: ${playerErr.message}`);
+    if (!playerRow) return { status: 'not_found' };
+
+    const { data: sessionRow, error: sessErr } = await this.client
+      .from('game_sessions')
+      .select('id, phase')
+      .eq('room_id', roomRow.id)
+      .maybeSingle();
+    if (sessErr) throw new Error(`Supabase game_sessions lookup failed: ${sessErr.message}`);
+    if (!sessionRow) return { status: 'not_found' };
+
+    if (String(sessionRow.phase) !== 'GAME_OVER') {
+      return { status: 'in_progress' };
+    }
+
+    const { data: matchRow, error: mhErr } = await this.client
+      .from('match_history')
+      .select('room_code, player_count, total_days, winning_faction, reason, victory_summary')
+      .eq('session_id', sessionRow.id)
+      .maybeSingle();
+    if (mhErr) throw new Error(`Supabase match_history lookup failed: ${mhErr.message}`);
+    if (!matchRow || !matchRow.victory_summary) return { status: 'not_found' };
+
+    const victory = matchRow.victory_summary as VictorySummaryDTO;
+    const entry = Array.isArray(victory.fullRoster)
+      ? victory.fullRoster.find((r) => r.playerId === String(playerRow.id))
+      : undefined;
+    if (!entry) return { status: 'not_found' };
+
+    return {
+      status: 'completed',
+      match: {
+        sessionId: String(sessionRow.id),
+        roomCode: String(matchRow.room_code),
+        playerId: String(playerRow.id),
+        playerCount: Number(matchRow.player_count),
+        totalDays: Number(matchRow.total_days),
+        winningFaction: String(matchRow.winning_faction) as Faction | 'none',
+        myRoleId: entry.roleId,
+        myRoleName: entry.roleName,
+        myFaction: entry.faction,
+        didWin: Boolean(entry.won),
+        reason: String(matchRow.reason),
+      },
+    };
+  }
+
   public async saveMatchArchiveAndStats(
     userId: string,
     input: ArchiveSaveInput
-  ): Promise<{ archived: boolean; id?: string }> {
-    const { data, error } = await this.client.rpc('archive_match_and_update_stats', {
+  ): Promise<ArchiveSaveResult> {
+    if (!input.sessionId || !input.playerId) {
+      throw new Error('Verified sessionId and playerId are required to archive a match.');
+    }
+    const { data, error } = await this.client.rpc('archive_verified_match_and_update_stats', {
       p_owner_id: userId,
+      p_session_id: input.sessionId,
+      p_player_id: input.playerId,
       p_display_name: input.displayName,
       p_preferred_avatar: input.preferredAvatar,
-      p_room_code: input.roomCode,
-      p_player_count: input.playerCount,
-      p_total_days: input.totalDays,
-      p_winning_faction: input.winningFaction,
-      p_my_role_id: input.myRoleId ?? '',
-      p_my_role_name: input.myRoleName,
-      p_my_faction: input.myFaction,
-      p_did_win: input.didWin,
-      p_reason: input.reason,
     });
     if (error) throw new Error(`Supabase archive RPC failed: ${error.message}`);
-    const payload = (data ?? {}) as { archived?: boolean; id?: string };
-    return { archived: Boolean(payload.archived), id: payload.id };
+    const payload = (data ?? {}) as { archived?: boolean; id?: string; conflict?: string | null };
+    return {
+      archived: Boolean(payload.archived),
+      id: payload.id,
+      conflict: payload.conflict === 'seat_already_archived' ? 'seat_already_archived' : undefined,
+    };
   }
 
   public async loadUserArchive(userId: string): Promise<UserArchivePayload> {
@@ -629,13 +702,20 @@ export class SupabasePersistenceStore implements PersistenceRepository {
     };
   }
 
-  public async deleteArchivedMatch(userId: string, matchId: string): Promise<boolean> {
-    if (!isUuid(matchId)) return false;
-    const { error } = await this.client
-      .from('match_archives')
-      .delete()
-      .eq('owner_id', userId)
-      .eq('id', matchId);
-    return !error;
+  public async deleteArchivedMatch(userId: string, matchId: string): Promise<DeleteArchiveResult> {
+    if (!isUuid(matchId)) return { deleted: false, reason: 'not_found' };
+    const { data, error } = await this.client.rpc('delete_archived_match_and_update_stats', {
+      p_owner_id: userId,
+      p_match_id: matchId,
+    });
+    if (error) throw new Error(`Supabase archive delete RPC failed: ${error.message}`);
+    const payload = (data ?? {}) as { deleted?: boolean; reason?: string | null };
+    if (payload.deleted) {
+      return { deleted: true };
+    }
+    return {
+      deleted: false,
+      reason: payload.reason === 'forbidden' ? 'forbidden' : 'not_found',
+    };
   }
 }

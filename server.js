@@ -1,6 +1,7 @@
 // server.ts
 import express from "express";
 import http from "node:http";
+import crypto4 from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
@@ -3430,24 +3431,61 @@ var SupabasePersistenceStore = class {
     if (error || !data?.user) return null;
     return { id: data.user.id, email: data.user.email };
   }
+  async loadCompletedMatchByPlayerSession(roomCode, tokenHash) {
+    const normalized = roomCode.trim().toUpperCase();
+    const { data: roomRow, error: roomErr } = await this.client.from("rooms").select("id, code, status").eq("code", normalized).maybeSingle();
+    if (roomErr) throw new Error(`Supabase rooms lookup failed: ${roomErr.message}`);
+    if (!roomRow) return { status: "not_found" };
+    const { data: playerRow, error: playerErr } = await this.client.from("room_players").select("id").eq("room_id", roomRow.id).eq("session_token_hash", tokenHash).maybeSingle();
+    if (playerErr) throw new Error(`Supabase room_players lookup failed: ${playerErr.message}`);
+    if (!playerRow) return { status: "not_found" };
+    const { data: sessionRow, error: sessErr } = await this.client.from("game_sessions").select("id, phase").eq("room_id", roomRow.id).maybeSingle();
+    if (sessErr) throw new Error(`Supabase game_sessions lookup failed: ${sessErr.message}`);
+    if (!sessionRow) return { status: "not_found" };
+    if (String(sessionRow.phase) !== "GAME_OVER") {
+      return { status: "in_progress" };
+    }
+    const { data: matchRow, error: mhErr } = await this.client.from("match_history").select("room_code, player_count, total_days, winning_faction, reason, victory_summary").eq("session_id", sessionRow.id).maybeSingle();
+    if (mhErr) throw new Error(`Supabase match_history lookup failed: ${mhErr.message}`);
+    if (!matchRow || !matchRow.victory_summary) return { status: "not_found" };
+    const victory = matchRow.victory_summary;
+    const entry = Array.isArray(victory.fullRoster) ? victory.fullRoster.find((r) => r.playerId === String(playerRow.id)) : void 0;
+    if (!entry) return { status: "not_found" };
+    return {
+      status: "completed",
+      match: {
+        sessionId: String(sessionRow.id),
+        roomCode: String(matchRow.room_code),
+        playerId: String(playerRow.id),
+        playerCount: Number(matchRow.player_count),
+        totalDays: Number(matchRow.total_days),
+        winningFaction: String(matchRow.winning_faction),
+        myRoleId: entry.roleId,
+        myRoleName: entry.roleName,
+        myFaction: entry.faction,
+        didWin: Boolean(entry.won),
+        reason: String(matchRow.reason)
+      }
+    };
+  }
   async saveMatchArchiveAndStats(userId, input) {
-    const { data, error } = await this.client.rpc("archive_match_and_update_stats", {
+    if (!input.sessionId || !input.playerId) {
+      throw new Error("Verified sessionId and playerId are required to archive a match.");
+    }
+    const { data, error } = await this.client.rpc("archive_verified_match_and_update_stats", {
       p_owner_id: userId,
+      p_session_id: input.sessionId,
+      p_player_id: input.playerId,
       p_display_name: input.displayName,
-      p_preferred_avatar: input.preferredAvatar,
-      p_room_code: input.roomCode,
-      p_player_count: input.playerCount,
-      p_total_days: input.totalDays,
-      p_winning_faction: input.winningFaction,
-      p_my_role_id: input.myRoleId ?? "",
-      p_my_role_name: input.myRoleName,
-      p_my_faction: input.myFaction,
-      p_did_win: input.didWin,
-      p_reason: input.reason
+      p_preferred_avatar: input.preferredAvatar
     });
     if (error) throw new Error(`Supabase archive RPC failed: ${error.message}`);
     const payload = data ?? {};
-    return { archived: Boolean(payload.archived), id: payload.id };
+    return {
+      archived: Boolean(payload.archived),
+      id: payload.id,
+      conflict: payload.conflict === "seat_already_archived" ? "seat_already_archived" : void 0
+    };
   }
   async loadUserArchive(userId) {
     const [profileRes, statsRes, matchesRes] = await Promise.all([
@@ -3491,9 +3529,20 @@ var SupabasePersistenceStore = class {
     };
   }
   async deleteArchivedMatch(userId, matchId) {
-    if (!isUuid(matchId)) return false;
-    const { error } = await this.client.from("match_archives").delete().eq("owner_id", userId).eq("id", matchId);
-    return !error;
+    if (!isUuid(matchId)) return { deleted: false, reason: "not_found" };
+    const { data, error } = await this.client.rpc("delete_archived_match_and_update_stats", {
+      p_owner_id: userId,
+      p_match_id: matchId
+    });
+    if (error) throw new Error(`Supabase archive delete RPC failed: ${error.message}`);
+    const payload = data ?? {};
+    if (payload.deleted) {
+      return { deleted: true };
+    }
+    return {
+      deleted: false,
+      reason: payload.reason === "forbidden" ? "forbidden" : "not_found"
+    };
   }
 };
 
@@ -3501,6 +3550,12 @@ var SupabasePersistenceStore = class {
 import crypto3 from "node:crypto";
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
+}
+function safeTokenHashEqual(aHex, bHex) {
+  const aBuf = Buffer.from(aHex, "hex");
+  const bBuf = Buffer.from(bHex, "hex");
+  if (aBuf.length === 0 || aBuf.length !== bBuf.length) return false;
+  return crypto3.timingSafeEqual(aBuf, bBuf);
 }
 var InMemoryPersistenceStore = class {
   constructor() {
@@ -3510,6 +3565,13 @@ var InMemoryPersistenceStore = class {
     this.archives = /* @__PURE__ */ new Map();
     this.stats = /* @__PURE__ */ new Map();
     this.archiveKeys = /* @__PURE__ */ new Set();
+    this.archiveSessionOwners = /* @__PURE__ */ new Map();
+    this.archiveMeta = /* @__PURE__ */ new Map();
+    this.failNextDelete = false;
+  }
+  /** Test hook to simulate a transactional DB failure during archive deletion */
+  setFailNextDeleteForTest(shouldFail) {
+    this.failNextDelete = shouldFail;
   }
   async saveRoomSnapshot(snapshot) {
     this.rooms.set(snapshot.id, clone(snapshot));
@@ -3529,17 +3591,69 @@ var InMemoryPersistenceStore = class {
   async verifyAuthToken(_accessToken) {
     return null;
   }
+  async loadCompletedMatchByPlayerSession(roomCode, tokenHash) {
+    const normalized = roomCode.trim().toUpperCase();
+    for (const snap of this.rooms.values()) {
+      if (snap.code.toUpperCase() !== normalized) continue;
+      const player = snap.players.find((p) => safeTokenHashEqual(p.tokenHash, tokenHash));
+      if (!player) return { status: "not_found" };
+      if (snap.phase !== "GAME_OVER" || !snap.victory) {
+        return { status: "in_progress" };
+      }
+      const entry = snap.victory.fullRoster.find((r) => r.playerId === player.id);
+      if (!entry) return { status: "not_found" };
+      return {
+        status: "completed",
+        match: {
+          sessionId: snap.sessionId,
+          roomCode: snap.code,
+          playerId: player.id,
+          playerCount: snap.players.length,
+          totalDays: snap.victory.totalDays,
+          winningFaction: snap.victory.winningFaction,
+          myRoleId: entry.roleId,
+          myRoleName: entry.roleName,
+          myFaction: entry.faction,
+          didWin: entry.won,
+          reason: snap.victory.reason
+        }
+      };
+    }
+    return { status: "not_found" };
+  }
   async saveMatchArchiveAndStats(userId, input) {
-    this.profiles.set(userId, {
-      displayName: input.displayName.trim().slice(0, 24) || "Guest",
-      preferredAvatar: input.preferredAvatar
-    });
+    if (input.sessionId && input.playerId) {
+      const seatKey = `${input.sessionId}:${input.playerId}`;
+      const existingOwner = this.archiveSessionOwners.get(seatKey);
+      if (existingOwner) {
+        if (existingOwner === userId) {
+          return { archived: false };
+        }
+        return { archived: false, conflict: "seat_already_archived" };
+      }
+      const ownerSessionKey = `session:${userId}:${input.sessionId}`;
+      if (this.archiveKeys.has(ownerSessionKey)) {
+        return { archived: false };
+      }
+      this.archiveSessionOwners.set(seatKey, userId);
+      this.archiveKeys.add(ownerSessionKey);
+    }
     const dedupeKey = `${userId}:${input.roomCode.toUpperCase()}:${input.totalDays}:${input.winningFaction}`;
     if (this.archiveKeys.has(dedupeKey)) {
       return { archived: false };
     }
     this.archiveKeys.add(dedupeKey);
+    this.profiles.set(userId, {
+      displayName: input.displayName.trim().slice(0, 24) || "Guest",
+      preferredAvatar: input.preferredAvatar
+    });
     const id = crypto3.randomUUID();
+    this.archiveMeta.set(id, {
+      ownerId: userId,
+      dedupeKey,
+      ownerSessionKey: input.sessionId ? `session:${userId}:${input.sessionId}` : void 0,
+      seatKey: input.sessionId && input.playerId ? `${input.sessionId}:${input.playerId}` : void 0
+    });
     const list = this.archives.get(userId) ?? [];
     list.unshift({
       id,
@@ -3564,7 +3678,7 @@ var InMemoryPersistenceStore = class {
       if (input.myFaction === "independent") current.independentWins += 1;
     }
     current.totalDaysSurvived += Math.max(0, input.totalDays);
-    const roleKey = input.myRoleId ?? input.myRoleName.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+    const roleKey = input.myRoleId?.trim() || input.myRoleName.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "unknown_role";
     current.roleCounts[roleKey] = (current.roleCounts[roleKey] ?? 0) + 1;
     current.favoriteRole = computeFavoriteRole(current.roleCounts);
     this.stats.set(userId, current);
@@ -3579,12 +3693,210 @@ var InMemoryPersistenceStore = class {
   }
   async deleteArchivedMatch(userId, matchId) {
     const list = this.archives.get(userId) ?? [];
-    const next = list.filter((m) => m.id !== matchId);
-    if (next.length === list.length) return false;
-    this.archives.set(userId, next);
-    return true;
+    const idx = list.findIndex((m) => m.id === matchId);
+    if (idx === -1) {
+      const meta2 = this.archiveMeta.get(matchId);
+      if (meta2 && meta2.ownerId !== userId) {
+        return { deleted: false, reason: "forbidden" };
+      }
+      return { deleted: false, reason: "not_found" };
+    }
+    const prevList = clone(list);
+    const prevStats = clone(this.stats.get(userId) ?? emptyStats());
+    const meta = this.archiveMeta.get(matchId);
+    const removed = list[idx];
+    try {
+      if (this.failNextDelete) {
+        this.failNextDelete = false;
+        throw new Error("Simulated archive deletion failure");
+      }
+      const nextList = list.filter((m) => m.id !== matchId);
+      this.archives.set(userId, nextList);
+      if (meta) {
+        this.archiveKeys.delete(meta.dedupeKey);
+        if (meta.ownerSessionKey) this.archiveKeys.delete(meta.ownerSessionKey);
+        if (meta.seatKey) this.archiveSessionOwners.delete(meta.seatKey);
+        this.archiveMeta.delete(matchId);
+      }
+      const nextStats = clone(prevStats);
+      nextStats.matchesPlayed = Math.max(0, nextStats.matchesPlayed - 1);
+      if (removed.didWin) {
+        nextStats.wins = Math.max(0, nextStats.wins - 1);
+        if (removed.myFaction === "crew") nextStats.crewWins = Math.max(0, nextStats.crewWins - 1);
+        if (removed.myFaction === "imposter") {
+          nextStats.imposterWins = Math.max(0, nextStats.imposterWins - 1);
+        }
+        if (removed.myFaction === "independent") {
+          nextStats.independentWins = Math.max(0, nextStats.independentWins - 1);
+        }
+      }
+      nextStats.totalDaysSurvived = Math.max(
+        0,
+        nextStats.totalDaysSurvived - Math.max(0, removed.totalDays)
+      );
+      const roleKey = removed.myRoleId?.trim() || removed.myRoleName.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "unknown_role";
+      const currentRoleCount = Number(nextStats.roleCounts[roleKey] ?? 0);
+      if (currentRoleCount <= 1) {
+        delete nextStats.roleCounts[roleKey];
+      } else {
+        nextStats.roleCounts[roleKey] = currentRoleCount - 1;
+      }
+      nextStats.favoriteRole = computeFavoriteRole(nextStats.roleCounts);
+      this.stats.set(userId, nextStats);
+      return { deleted: true };
+    } catch (err) {
+      this.archives.set(userId, prevList);
+      this.stats.set(userId, prevStats);
+      if (meta) {
+        this.archiveKeys.add(meta.dedupeKey);
+        if (meta.ownerSessionKey) this.archiveKeys.add(meta.ownerSessionKey);
+        if (meta.seatKey) this.archiveSessionOwners.set(meta.seatKey, userId);
+        this.archiveMeta.set(matchId, meta);
+      }
+      throw err;
+    }
   }
 };
+
+// server/rateLimiter.ts
+var FixedWindowRateLimiter = class {
+  constructor(options) {
+    this.buckets = /* @__PURE__ */ new Map();
+    this.cleanupTimer = null;
+    this.windowMs = Math.max(100, options.windowMs);
+    this.max = Math.max(1, options.max);
+    this.maxEntries = Math.max(100, options.maxEntries ?? 1e4);
+    this.nowFn = options.nowFn ?? (() => Date.now());
+    const cleanupIntervalMs = options.cleanupIntervalMs ?? 6e4;
+    if (cleanupIntervalMs > 0) {
+      this.cleanupTimer = setInterval(() => this.pruneExpired(), cleanupIntervalMs);
+      this.cleanupTimer.unref?.();
+    }
+  }
+  check(key) {
+    const now = this.nowFn();
+    const safeKey = key || "unknown";
+    const existing = this.buckets.get(safeKey);
+    if (!existing || now >= existing.resetAt) {
+      if (!existing && this.buckets.size >= this.maxEntries) {
+        this.pruneExpired(now);
+        if (this.buckets.size >= this.maxEntries) {
+          const oldestKey = this.buckets.keys().next().value;
+          if (oldestKey !== void 0) {
+            this.buckets.delete(oldestKey);
+          }
+        }
+      }
+      const resetAt = now + this.windowMs;
+      this.buckets.set(safeKey, { count: 1, resetAt });
+      return {
+        allowed: true,
+        remaining: Math.max(0, this.max - 1),
+        retryAfterSec: 0,
+        resetAt
+      };
+    }
+    if (existing.count >= this.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1e3));
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSec,
+        resetAt: existing.resetAt
+      };
+    }
+    existing.count += 1;
+    this.buckets.delete(safeKey);
+    this.buckets.set(safeKey, existing);
+    return {
+      allowed: true,
+      remaining: Math.max(0, this.max - existing.count),
+      retryAfterSec: 0,
+      resetAt: existing.resetAt
+    };
+  }
+  pruneExpired(now = this.nowFn()) {
+    for (const [k, entry] of this.buckets.entries()) {
+      if (now >= entry.resetAt) {
+        this.buckets.delete(k);
+      }
+    }
+  }
+  size() {
+    return this.buckets.size;
+  }
+  dispose() {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+    this.buckets.clear();
+  }
+};
+function getClientIp(req) {
+  const ip = typeof req.ip === "string" && req.ip.trim() ? req.ip.trim() : "";
+  if (ip) return ip;
+  const remote = req.socket?.remoteAddress;
+  return typeof remote === "string" && remote.trim() ? remote.trim() : "unknown";
+}
+function createRateLimitMiddleware(params) {
+  const message = params.message ?? "Too many requests. Please slow down and try again.";
+  return (req, res, next) => {
+    const result = params.limiter.check(params.keyFn(req));
+    res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+    if (!result.allowed) {
+      res.setHeader("Retry-After", String(result.retryAfterSec));
+      res.status(429).json({
+        error: message,
+        retryAfterSec: result.retryAfterSec
+      });
+      return;
+    }
+    next();
+  };
+}
+function createDefaultRateLimitSuite() {
+  const roomCreate = new FixedWindowRateLimiter({ windowMs: 15 * 6e4, max: 20 });
+  const roomJoin = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 60 });
+  const roomDisplay = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 30 });
+  const roomLeave = new FixedWindowRateLimiter({ windowMs: 6e4, max: 30 });
+  const reconnect = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 120 });
+  const chatPerPlayer = new FixedWindowRateLimiter({ windowMs: 1e4, max: 10 });
+  const chatPerRoom = new FixedWindowRateLimiter({ windowMs: 1e4, max: 80 });
+  const gameAction = new FixedWindowRateLimiter({ windowMs: 1e4, max: 20 });
+  const gameVote = new FixedWindowRateLimiter({ windowMs: 1e4, max: 20 });
+  const gameMutation = new FixedWindowRateLimiter({ windowMs: 3e4, max: 30 });
+  const gameState = new FixedWindowRateLimiter({ windowMs: 6e4, max: 120 });
+  const archive = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 30 });
+  return {
+    roomCreate,
+    roomJoin,
+    roomDisplay,
+    roomLeave,
+    reconnect,
+    chatPerPlayer,
+    chatPerRoom,
+    gameAction,
+    gameVote,
+    gameMutation,
+    gameState,
+    archive,
+    disposeAll: () => {
+      roomCreate.dispose();
+      roomJoin.dispose();
+      roomDisplay.dispose();
+      roomLeave.dispose();
+      reconnect.dispose();
+      chatPerPlayer.dispose();
+      chatPerRoom.dispose();
+      gameAction.dispose();
+      gameVote.dispose();
+      gameMutation.dispose();
+      gameState.dispose();
+      archive.dispose();
+    }
+  };
+}
 
 // server.ts
 var PORT = Number(process.env.PORT ?? 3e3);
@@ -3605,34 +3917,66 @@ var persistence = supabaseUrl && supabaseServerKey ? new SupabasePersistenceStor
 var persistenceProvider = persistence.mode === "supabase" ? "SupabasePersistenceStore" : "InMemoryPersistenceStore";
 var recoveryStatus = persistence.mode === "supabase" ? "ok" : "memory";
 var manager = new AfterHoursGameManager(persistence);
+var rateLimits = createDefaultRateLimitSuite();
+var healthCheckSecret = process.env.HEALTH_CHECK_SECRET?.trim() || "";
 var app = express();
 app.set("trust proxy", 1);
 app.use(express.json({ limit: "64kb" }));
 var extraAllowedOrigins = new Set(
   (process.env.ALLOWED_ORIGINS ?? "").split(",").map((o) => o.trim().replace(/\/$/, "")).filter(Boolean)
 );
-function isHeaderOriginAllowed(headers) {
-  const origin = headers.origin;
-  if (!origin) return true;
-  const normalized = origin.replace(/\/$/, "");
+function isOriginValueAllowed(rawOrigin, headers) {
+  const normalized = rawOrigin.replace(/\/$/, "");
   if (extraAllowedOrigins.has(normalized)) return true;
   try {
-    const originHost = new URL(origin).host;
+    const originHost = new URL(rawOrigin).host;
     const expectedHost = headers["x-forwarded-host"]?.split(",")[0].trim() || headers.host;
     return originHost === expectedHost;
   } catch {
     return false;
   }
 }
+function isHeaderOriginAllowed(headers) {
+  const origin = headers.origin;
+  if (!origin) return true;
+  return isOriginValueAllowed(origin, headers);
+}
 function isOriginAllowed(req) {
   return isHeaderOriginAllowed(req.headers);
+}
+function isCookieMutationOriginAllowed(req) {
+  if (extractBearer(req)) return true;
+  const origin = req.headers.origin;
+  if (origin) {
+    return isOriginValueAllowed(origin, req.headers);
+  }
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      const refOrigin = new URL(referer).origin;
+      return isOriginValueAllowed(refOrigin, req.headers);
+    } catch {
+      return false;
+    }
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE]) {
+    return false;
+  }
+  return true;
+}
+function safeSecretEqual(provided, expected) {
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto4.timingSafeEqual(a, b);
 }
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   if (origin && extraAllowedOrigins.has(origin.replace(/\/$/, ""))) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Player-Session");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     res.setHeader("Vary", "Origin");
   }
@@ -3641,6 +3985,49 @@ app.use((req, res, next) => {
   }
   next();
 });
+var rlRoomCreate = createRateLimitMiddleware({
+  limiter: rateLimits.roomCreate,
+  keyFn: getClientIp,
+  message: "Too many rooms created recently. Please wait a bit before creating another."
+});
+var rlRoomJoin = createRateLimitMiddleware({
+  limiter: rateLimits.roomJoin,
+  keyFn: getClientIp,
+  message: "Too many join attempts. Please wait a moment and try again."
+});
+var rlRoomDisplay = createRateLimitMiddleware({
+  limiter: rateLimits.roomDisplay,
+  keyFn: getClientIp,
+  message: "Too many display connection attempts. Please wait a moment and try again."
+});
+var rlRoomLeave = createRateLimitMiddleware({
+  limiter: rateLimits.roomLeave,
+  keyFn: getClientIp
+});
+var rlReconnect = createRateLimitMiddleware({
+  limiter: rateLimits.reconnect,
+  keyFn: getClientIp,
+  message: "Too many reconnect attempts. Please wait a moment before retrying."
+});
+var rlGameState = createRateLimitMiddleware({
+  limiter: rateLimits.gameState,
+  keyFn: getClientIp
+});
+var rlArchive = createRateLimitMiddleware({
+  limiter: rateLimits.archive,
+  keyFn: getClientIp,
+  message: "Too many archive requests. Please wait a moment and try again."
+});
+function checkSessionRateLimit(res, limiter, key, message) {
+  const result = limiter.check(key);
+  res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+  if (!result.allowed) {
+    res.setHeader("Retry-After", String(result.retryAfterSec));
+    res.status(429).json({ error: message, retryAfterSec: result.retryAfterSec });
+    return false;
+  }
+  return true;
+}
 function parseCookies(cookieHeader) {
   const result = {};
   if (!cookieHeader) return result;
@@ -3697,11 +4084,9 @@ function extractAuth(req, explicitRoomCode) {
   return manager.authenticateToken(roomHint, token);
 }
 function requireAuth(req, res, roomCodeHint) {
-  if (req.method !== "GET" && !req.headers.authorization) {
-    if (!isOriginAllowed(req)) {
-      res.status(403).json({ error: "Cross-origin request rejected." });
-      return null;
-    }
+  if (req.method !== "GET" && !isCookieMutationOriginAllowed(req)) {
+    res.status(403).json({ error: "Cross-origin request rejected." });
+    return null;
   }
   const session = extractAuth(req, roomCodeHint);
   if (!session) {
@@ -3767,18 +4152,53 @@ var joinRoomSchema = z.object({
   avatar: z.enum(AVATARS).default("mask")
 });
 var archiveSaveSchema = z.object({
-  displayName: z.string().trim().min(1).max(24),
-  preferredAvatar: z.enum(AVATARS).default("lantern"),
   roomCode: z.string().trim().min(4).max(8).regex(/^[A-Za-z0-9]+$/),
-  playerCount: z.number().int().min(1).max(20),
-  totalDays: z.number().int().min(0).max(100),
-  winningFaction: z.enum(["crew", "imposter", "independent", "none"]),
-  myRoleId: z.string().max(32).optional(),
-  myRoleName: z.string().trim().min(1).max(64),
-  myFaction: z.enum(["crew", "imposter", "independent"]),
-  didWin: z.boolean(),
-  reason: z.string().max(240)
-});
+  displayName: z.string().trim().min(1).max(24).optional(),
+  preferredAvatar: z.enum(AVATARS).default("lantern")
+}).strip();
+async function resolveVerifiedCompletedMatch(roomCode, playerToken) {
+  const normalizedCode = roomCode.trim().toUpperCase();
+  const liveSession = manager.authenticateToken(normalizedCode, playerToken);
+  if (liveSession && liveSession.room.code.toUpperCase() === normalizedCode) {
+    if (liveSession.isDisplayMode || !liveSession.player) {
+      return { status: "display_forbidden" };
+    }
+    if (liveSession.room.phase !== "GAME_OVER" || !liveSession.room.victory) {
+      return { status: "in_progress" };
+    }
+    const entry = liveSession.room.victory.fullRoster.find(
+      (r) => r.playerId === liveSession.player.id
+    );
+    if (!entry) return { status: "not_found" };
+    return {
+      status: "completed",
+      playerName: liveSession.player.name,
+      match: {
+        sessionId: liveSession.room.sessionId,
+        roomCode: liveSession.room.code,
+        playerId: liveSession.player.id,
+        playerCount: liveSession.room.players.size,
+        totalDays: liveSession.room.victory.totalDays,
+        winningFaction: liveSession.room.victory.winningFaction,
+        myRoleId: entry.roleId,
+        myRoleName: entry.roleName,
+        myFaction: entry.faction,
+        didWin: entry.won,
+        reason: liveSession.room.victory.reason
+      }
+    };
+  }
+  const persisted = await persistence.loadCompletedMatchByPlayerSession(
+    normalizedCode,
+    hashToken(playerToken)
+  );
+  if (persisted.status !== "completed") return persisted;
+  return {
+    status: "completed",
+    playerName: "Guest",
+    match: persisted.match
+  };
+}
 var clients = /* @__PURE__ */ new Set();
 function pushStateToSocket(client) {
   if (client.ws.readyState !== WebSocket.OPEN) return;
@@ -3796,9 +4216,23 @@ manager.onRoomUpdate((room) => {
   }
 });
 app.get("/api/health", (_req, res) => {
-  const hasPersistError = Boolean(manager.getLastPersistError());
   const healthy = recoveryStatus !== "degraded";
   res.status(healthy ? 200 : 503).json({
+    ok: healthy,
+    status: healthy ? "ok" : "degraded"
+  });
+});
+app.get("/api/health/details", (req, res) => {
+  if (!healthCheckSecret) {
+    return res.status(404).json({ error: "Not found." });
+  }
+  const provided = extractBearer(req) || (typeof req.headers["x-health-token"] === "string" ? req.headers["x-health-token"].trim() : "");
+  if (!safeSecretEqual(provided, healthCheckSecret)) {
+    return res.status(401).json({ error: "Unauthorized." });
+  }
+  const hasPersistError = Boolean(manager.getLastPersistError());
+  const healthy = recoveryStatus !== "degraded";
+  return res.status(healthy ? 200 : 503).json({
     ok: healthy,
     persistence: manager.getPersistenceMode(),
     persistenceProvider,
@@ -3809,7 +4243,7 @@ app.get("/api/health", (_req, res) => {
     uptimeSec: Math.floor((Date.now() - BOOT_TIME) / 1e3)
   });
 });
-app.get("/api/archive", async (req, res) => {
+app.get("/api/archive", rlArchive, async (req, res) => {
   const user = await requireSupabaseUser(req, res);
   if (!user) return;
   try {
@@ -3820,45 +4254,93 @@ app.get("/api/archive", async (req, res) => {
     return res.status(500).json({ error: "Unable to load match archive." });
   }
 });
-app.post("/api/archive/save", async (req, res) => {
+app.post("/api/archive/save", rlArchive, async (req, res) => {
   const user = await requireSupabaseUser(req, res);
   if (!user) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.archive,
+    `archive:user:${user.id}`,
+    "Too many archive save requests. Please wait a moment and try again."
+  )) {
+    return;
+  }
   const parsed = archiveSaveSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "Invalid match archive payload." });
   }
-  try {
-    const result = await persistence.saveMatchArchiveAndStats(user.id, {
-      displayName: parsed.data.displayName,
-      preferredAvatar: parsed.data.preferredAvatar,
-      roomCode: parsed.data.roomCode.toUpperCase(),
-      playerCount: parsed.data.playerCount,
-      totalDays: parsed.data.totalDays,
-      winningFaction: parsed.data.winningFaction,
-      myRoleId: parsed.data.myRoleId,
-      myRoleName: parsed.data.myRoleName,
-      myFaction: parsed.data.myFaction,
-      didWin: parsed.data.didWin,
-      reason: parsed.data.reason
+  const cookies = parseCookies(req.headers.cookie);
+  const headerToken = typeof req.headers["x-player-session"] === "string" ? req.headers["x-player-session"].trim() : "";
+  const playerToken = headerToken || cookies[SESSION_COOKIE] || "";
+  if (!playerToken) {
+    return res.status(401).json({
+      error: "A valid player session for that match is required to archive results."
     });
-    return res.status(result.archived ? 201 : 200).json(result);
+  }
+  try {
+    const verified = await resolveVerifiedCompletedMatch(parsed.data.roomCode, playerToken);
+    if (verified.status === "display_forbidden") {
+      return res.status(403).json({
+        error: "Shared display sessions cannot archive player match records."
+      });
+    }
+    if (verified.status === "in_progress") {
+      return res.status(409).json({
+        error: "This match has not finished yet and cannot be archived."
+      });
+    }
+    if (verified.status === "not_found") {
+      return res.status(404).json({
+        error: "Completed match participation could not be verified."
+      });
+    }
+    const result = await persistence.saveMatchArchiveAndStats(user.id, {
+      displayName: parsed.data.displayName || verified.playerName || "Guest",
+      preferredAvatar: parsed.data.preferredAvatar,
+      sessionId: verified.match.sessionId,
+      playerId: verified.match.playerId,
+      roomCode: verified.match.roomCode,
+      playerCount: verified.match.playerCount,
+      totalDays: verified.match.totalDays,
+      winningFaction: verified.match.winningFaction,
+      myRoleId: verified.match.myRoleId,
+      myRoleName: verified.match.myRoleName,
+      myFaction: verified.match.myFaction,
+      didWin: verified.match.didWin,
+      reason: verified.match.reason
+    });
+    if (result.conflict === "seat_already_archived") {
+      return res.status(409).json({
+        error: "This player result has already been archived by another account."
+      });
+    }
+    return res.status(result.archived ? 201 : 200).json({
+      archived: result.archived,
+      id: result.id
+    });
   } catch (err) {
     console.error("[Archive] Save failed:", err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: "Unable to save match archive." });
   }
 });
-app.delete("/api/archive/:id", async (req, res) => {
+app.delete("/api/archive/:id", rlArchive, async (req, res) => {
   const user = await requireSupabaseUser(req, res);
   if (!user) return;
   try {
-    const ok = await persistence.deleteArchivedMatch(user.id, req.params.id);
-    return res.json({ ok });
+    const result = await persistence.deleteArchivedMatch(user.id, req.params.id);
+    if (result.deleted) {
+      return res.status(200).json({ ok: true, deleted: true });
+    }
+    if (result.reason === "forbidden") {
+      return res.status(403).json({ error: "You do not have permission to delete this archive." });
+    }
+    return res.status(404).json({ error: "Archived match not found." });
   } catch (err) {
     console.error("[Archive] Delete failed:", err instanceof Error ? err.message : String(err));
     return res.status(500).json({ error: "Unable to delete archived match." });
   }
 });
-app.post("/api/rooms/create", (req, res) => {
+app.post("/api/rooms/create", rlRoomCreate, (req, res) => {
   if (!isOriginAllowed(req)) {
     return res.status(403).json({ error: "Cross-origin request rejected." });
   }
@@ -3878,7 +4360,7 @@ app.post("/api/rooms/create", (req, res) => {
     state: manager.buildClientState(room, host, false)
   });
 });
-app.post("/api/rooms/join", (req, res) => {
+app.post("/api/rooms/join", rlRoomJoin, (req, res) => {
   if (!isOriginAllowed(req)) {
     return res.status(403).json({ error: "Cross-origin request rejected." });
   }
@@ -3901,7 +4383,7 @@ app.post("/api/rooms/join", (req, res) => {
     state: manager.buildClientState(result.room, result.player, false)
   });
 });
-app.post("/api/rooms/display", (req, res) => {
+app.post("/api/rooms/display", rlRoomDisplay, (req, res) => {
   if (!isOriginAllowed(req)) {
     return res.status(403).json({ error: "Cross-origin request rejected." });
   }
@@ -3921,7 +4403,10 @@ app.post("/api/rooms/display", (req, res) => {
     state: manager.buildClientState(result.room, null, true)
   });
 });
-app.post("/api/rooms/leave", (req, res) => {
+app.post("/api/rooms/leave", rlRoomLeave, (req, res) => {
+  if (!isCookieMutationOriginAllowed(req)) {
+    return res.status(403).json({ error: "Cross-origin request rejected." });
+  }
   const session = extractAuth(req, req.body?.roomCode);
   if (session?.player) {
     const leavingRoomId = session.room.id;
@@ -3943,6 +4428,14 @@ app.post("/api/rooms/leave", (req, res) => {
 app.post("/api/rooms/ready", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player?.id ?? getClientIp(req)}`,
+    "Too many actions. Please wait a moment."
+  )) {
+    return;
+  }
   const parsed = z.object({ ready: z.boolean() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid ready flag." });
   const result = manager.setReady(session, parsed.data.ready);
@@ -3952,6 +4445,14 @@ app.post("/api/rooms/ready", (req, res) => {
 app.post("/api/rooms/settings", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player?.id ?? getClientIp(req)}`,
+    "Too many settings updates. Please wait a moment."
+  )) {
+    return;
+  }
   const result = manager.updateSettings(session, req.body ?? {});
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
@@ -3959,6 +4460,14 @@ app.post("/api/rooms/settings", (req, res) => {
 app.post("/api/rooms/transfer-host", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player?.id ?? getClientIp(req)}`,
+    "Too many host requests. Please wait a moment."
+  )) {
+    return;
+  }
   const parsed = z.object({ targetPlayerId: z.string().min(1).max(128) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid target player." });
   const result = manager.transferHost(session, parsed.data.targetPlayerId);
@@ -3968,6 +4477,14 @@ app.post("/api/rooms/transfer-host", (req, res) => {
 app.post("/api/game/start", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player?.id ?? getClientIp(req)}`,
+    "Too many game commands. Please wait a moment."
+  )) {
+    return;
+  }
   const result = manager.startMatch(session);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
@@ -3975,6 +4492,14 @@ app.post("/api/game/start", (req, res) => {
 app.post("/api/game/restart", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player?.id ?? getClientIp(req)}`,
+    "Too many game commands. Please wait a moment."
+  )) {
+    return;
+  }
   const result = manager.restartToLobby(session);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
@@ -3982,11 +4507,19 @@ app.post("/api/game/restart", (req, res) => {
 app.post("/api/game/end", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player?.id ?? getClientIp(req)}`,
+    "Too many game commands. Please wait a moment."
+  )) {
+    return;
+  }
   const result = manager.endMatchByHost(session);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });
-app.get("/api/game/state", (req, res) => {
+app.get("/api/game/state", rlGameState, (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
   return res.json({
@@ -3996,6 +4529,14 @@ app.get("/api/game/state", (req, res) => {
 app.post("/api/game/action", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameAction,
+    `action:${session.player?.id ?? getClientIp(req)}`,
+    "Too many night action submissions. Please wait a moment."
+  )) {
+    return;
+  }
   const schema = z.object({
     promptId: z.string().min(1).max(128),
     targetId: z.string().min(1).max(128).nullable(),
@@ -4011,6 +4552,14 @@ app.post("/api/game/action", (req, res) => {
 app.post("/api/game/vote", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameVote,
+    `vote:${session.player?.id ?? getClientIp(req)}`,
+    "Too many vote submissions. Please wait a moment."
+  )) {
+    return;
+  }
   const parsed = z.object({ targetId: z.string().min(1).max(128).nullable() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid vote payload." });
   const result = manager.submitVote(session, parsed.data.targetId);
@@ -4020,6 +4569,14 @@ app.post("/api/game/vote", (req, res) => {
 app.post("/api/game/pause", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player?.id ?? getClientIp(req)}`,
+    "Too many pause requests. Please wait a moment."
+  )) {
+    return;
+  }
   const parsed = z.object({
     expectedPauseVersion: z.number().int().min(0).optional(),
     idempotencyKey: z.string().max(128).optional()
@@ -4032,6 +4589,14 @@ app.post("/api/game/pause", (req, res) => {
 app.post("/api/game/resume", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player?.id ?? getClientIp(req)}`,
+    "Too many resume requests. Please wait a moment."
+  )) {
+    return;
+  }
   const parsed = z.object({
     expectedPauseVersion: z.number().int().min(0).optional(),
     idempotencyKey: z.string().max(128).optional()
@@ -4044,11 +4609,19 @@ app.post("/api/game/resume", (req, res) => {
 app.post("/api/game/advance", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player?.id ?? getClientIp(req)}`,
+    "Too many advance requests. Please wait a moment."
+  )) {
+    return;
+  }
   const result = manager.requestAdvance(session);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });
-app.post("/api/game/reconnect", (req, res) => {
+app.post("/api/game/reconnect", rlReconnect, (req, res) => {
   const requestedCode = typeof req.body?.roomCode === "string" ? req.body.roomCode.trim().toUpperCase() : void 0;
   const session = requireAuth(req, res, requestedCode);
   if (!session) return;
@@ -4066,6 +4639,23 @@ app.post("/api/game/reconnect", (req, res) => {
 app.post("/api/chat/send", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  const playerKey = `chat:p:${session.player?.id ?? getClientIp(req)}`;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.chatPerPlayer,
+    playerKey,
+    "You are sending messages too quickly. Please wait a moment."
+  )) {
+    return;
+  }
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.chatPerRoom,
+    `chat:r:${session.room.id}`,
+    "Room chat is busy right now. Please try again in a few seconds."
+  )) {
+    return;
+  }
   const schema = z.object({
     channel: z.enum(["lobby", "public", "imposter", "ghost"]),
     body: z.string().trim().min(1).max(400)
@@ -4226,9 +4816,7 @@ async function boot() {
       app.get("/", (_req, res) => {
         res.json({
           service: "after-hours-server",
-          ok: recoveryStatus !== "degraded",
-          persistence: manager.getPersistenceMode(),
-          persistenceProvider
+          ok: recoveryStatus !== "degraded"
         });
       });
     }
@@ -4240,6 +4828,7 @@ async function boot() {
 async function shutdown(signal) {
   console.log(`Received ${signal}, flushing persistence queue...`);
   clearInterval(wsHeartbeatHandle);
+  rateLimits.disposeAll();
   manager.stopScheduler();
   await manager.flushPendingWrites();
   server.close(() => process.exit(0));
