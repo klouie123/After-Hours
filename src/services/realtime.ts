@@ -12,7 +12,8 @@ export interface RealtimeSubscription {
 
 const PING_INTERVAL_MS = 18_000;
 const PONG_STALE_TIMEOUT_MS = 42_000;
-const VISIBILITY_STALE_CHECK_MS = 25_000;
+const VISIBILITY_STALE_CHECK_MS = 20_000;
+const DISCONNECTED_POLL_INTERVAL_MS = 4_500;
 
 export function subscribeToRoom(params: {
   roomCode: string;
@@ -20,14 +21,51 @@ export function subscribeToRoom(params: {
   onStatus: (status: ConnectionStatus) => void;
   onAuthError?: () => void;
   onResume?: () => void;
+  getLocalRevision?: () => number;
+  onRevisionMismatch?: () => void;
+  onFallbackPoll?: () => void;
 }): RealtimeSubscription {
   let closed = false;
   let authFailed = false;
   let ws: WebSocket | null = null;
   let retryTimer: number | null = null;
   let pingTimer: number | null = null;
+  let fallbackPollTimer: number | null = null;
   let attempt = 0;
   let lastActivityAt = Date.now();
+  let currentStatus: ConnectionStatus = 'connecting';
+
+  const stopFallbackPoll = () => {
+    if (fallbackPollTimer !== null) {
+      window.clearInterval(fallbackPollTimer);
+      fallbackPollTimer = null;
+    }
+  };
+
+  const startFallbackPoll = () => {
+    if (closed || !params.onFallbackPoll || fallbackPollTimer !== null) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    fallbackPollTimer = window.setInterval(() => {
+      if (closed || currentStatus === 'connected') {
+        stopFallbackPoll();
+        return;
+      }
+      if (typeof document !== 'undefined' && document.hidden) return;
+      params.onFallbackPoll?.();
+    }, DISCONNECTED_POLL_INTERVAL_MS);
+  };
+
+  const setStatus = (status: ConnectionStatus) => {
+    currentStatus = status;
+    params.onStatus(status);
+    if (status === 'connected') {
+      stopFallbackPoll();
+    } else if (status === 'reconnecting' || status === 'connecting') {
+      startFallbackPoll();
+    } else {
+      stopFallbackPoll();
+    }
+  };
 
   const clearTimers = () => {
     if (retryTimer !== null) {
@@ -38,6 +76,7 @@ export function subscribeToRoom(params: {
       window.clearInterval(pingTimer);
       pingTimer = null;
     }
+    stopFallbackPoll();
   };
 
   const cleanupSocket = (socket: WebSocket | null) => {
@@ -59,11 +98,11 @@ export function subscribeToRoom(params: {
     if (closed || authFailed) return;
     if (retryTimer !== null) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      params.onStatus('offline');
+      setStatus('offline');
       return;
     }
     attempt += 1;
-    params.onStatus(attempt > 5 ? 'offline' : 'reconnecting');
+    setStatus(attempt > 5 ? 'offline' : 'reconnecting');
     const delay = Math.min(8000, 600 * Math.pow(1.55, attempt));
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
@@ -90,7 +129,7 @@ export function subscribeToRoom(params: {
       cleanupSocket(old);
     }
 
-    params.onStatus(attempt === 0 ? 'connecting' : 'reconnecting');
+    setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
     const url = buildWsUrl('/ws');
 
     let socket: WebSocket;
@@ -106,7 +145,7 @@ export function subscribeToRoom(params: {
       if (closed || socket !== ws) return;
       attempt = 0;
       lastActivityAt = Date.now();
-      params.onStatus('connected');
+      setStatus('connected');
 
       const token = getMemorySessionToken();
       try {
@@ -146,9 +185,18 @@ export function subscribeToRoom(params: {
         const msg = JSON.parse(String(event.data)) as {
           type?: string;
           payload?: ClientGameState;
+          revision?: number;
         };
         if (msg.type === 'state' && msg.payload) {
           params.onState(msg.payload);
+        } else if (
+          msg.type === 'pong' &&
+          typeof msg.revision === 'number' &&
+          params.getLocalRevision
+        ) {
+          if (msg.revision > params.getLocalRevision()) {
+            params.onRevisionMismatch?.();
+          }
         }
       } catch {
         // Ignore malformed frames
@@ -166,7 +214,7 @@ export function subscribeToRoom(params: {
 
       if (event.code === 4401) {
         authFailed = true;
-        params.onStatus('offline');
+        setStatus('offline');
         params.onAuthError?.();
         return;
       }
@@ -205,19 +253,20 @@ export function subscribeToRoom(params: {
     }
   };
 
-  const onPageShow = (event: PageTransitionEvent) => {
-    // Handles iOS/Android bfcache restore reliably without dropping session
-    if (event.persisted || !ws || ws.readyState !== WebSocket.OPEN) {
+  const onPageShow = () => {
+    // Handles iOS/Android bfcache restore and tab wake reliably without stranding retries
+    if (!ws || ws.readyState !== WebSocket.OPEN || retryTimer === null) {
       ensureLiveAfterWake();
     }
   };
 
   const onPageHide = () => {
-    // Backgrounding/bfcache entry is NOT leaving the room; only pause retry timer
+    // Backgrounding/bfcache entry is NOT leaving the room; only pause active timers
     if (retryTimer !== null) {
       window.clearTimeout(retryTimer);
       retryTimer = null;
     }
+    stopFallbackPoll();
   };
 
   const onOnline = () => {
@@ -225,7 +274,7 @@ export function subscribeToRoom(params: {
   };
 
   const onOffline = () => {
-    if (!closed) params.onStatus('offline');
+    if (!closed) setStatus('offline');
   };
 
   document.addEventListener('visibilitychange', onVisibilityChange);

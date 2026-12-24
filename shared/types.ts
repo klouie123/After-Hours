@@ -26,6 +26,7 @@ export type InstinctCardId =
 export type GamePhase =
   | 'LOBBY'
   | 'ROLE_ASSIGNMENT'
+  | 'ROLE_BRIEFING'
   | 'NIGHT_INTRO'
   | 'NIGHT_ACTIONS'
   | 'NIGHT_RESOLUTION'
@@ -141,6 +142,10 @@ export interface PublicPlayer {
   /** Read-only indicator for host-controlled QA bot players */
   isBot?: boolean;
   botProfile?: BotProfile;
+  /** True only when formally removed from the current voting round after disconnect grace expiry */
+  votingAbandoned?: boolean;
+  /** True when the player has explicitly confirmed ready during ROLE_BRIEFING */
+  briefingReady?: boolean;
 }
 
 export interface PrivateRolePayload {
@@ -212,6 +217,12 @@ export interface PublicNarratorEvent {
   timestamp: number;
   dayNumber: number;
   phase: GamePhase;
+  /** Optional structured narration template metadata for localized captions & audio registry */
+  templateKey?: string;
+  templateParams?: Record<string, string | number | boolean>;
+  audioKey?: string;
+  /** Public neutral teaser flag set strictly by server when Assassin directly eliminates a significant Crew role */
+  keyCrewLoss?: boolean;
 }
 
 export interface PrivateEvent {
@@ -262,6 +273,7 @@ export interface VoteStatusDTO {
   hasVoted: boolean;
   votesCastCount: number;
   eligibleVotersCount: number;
+  abandonedVotersCount?: number;
   voteWeight: number;
   /** Only populated after VOTING closes during EXECUTION/GAME_OVER */
   tallySummary?: {

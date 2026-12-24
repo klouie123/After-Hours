@@ -1158,8 +1158,20 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'auth') {
         attachSession(msg.token, msg.roomCode);
       } else if (msg.type === 'ping') {
-        if (activeClient) activeClient.lastPongAt = Date.now();
-        ws.send(JSON.stringify({ type: 'pong', serverTime: Date.now() }));
+        if (activeClient) {
+          activeClient.lastPongAt = Date.now();
+          const room = manager.getRoomById(activeClient.roomId);
+          ws.send(
+            JSON.stringify({
+              type: 'pong',
+              serverTime: Date.now(),
+              revision: room?.revision,
+              phase: room?.phase,
+            })
+          );
+        } else {
+          ws.send(JSON.stringify({ type: 'pong', serverTime: Date.now() }));
+        }
       }
     } catch {
       // Ignore malformed client frames

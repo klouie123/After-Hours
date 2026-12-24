@@ -7,6 +7,7 @@ import { AfterHoursGameManager, hashToken } from '../server/gameManager.ts';
 import { InMemoryPersistenceStore } from '../server/persistence/inMemoryStore.ts';
 import { SupabasePersistenceStore } from '../server/persistence/supabaseStore.ts';
 import { registerBotPlayerTests } from './botPlayers.test.ts';
+import { registerStageUpdateTests } from './stageUpdates.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -43,6 +44,22 @@ let passed = 0;
 const queue: Array<{ name: string; fn: () => void | Promise<void> }> = [];
 function test(name: string, fn: () => void | Promise<void>): void {
   queue.push({ name, fn });
+}
+
+function advanceThroughBriefing(gm: AfterHoursGameManager, room: { code: string; phase: string; phaseDeadlineAt: number | null; players: Map<string, { id: string; isAlive: boolean; isBot?: boolean; isReady: boolean }> }, now?: number): void {
+  if (room.phase === 'ROLE_ASSIGNMENT' && room.phaseDeadlineAt !== null) {
+    gm.tick(room.phaseDeadlineAt + 10);
+  }
+  if (room.phase === 'ROLE_BRIEFING') {
+    const t = now ?? Date.now();
+    for (const p of Array.from(room.players.values())) {
+      if (room.phase !== 'ROLE_BRIEFING') break;
+      if (p.isAlive && !p.isBot && !p.isReady) {
+        const res = gm.setReady({ room: room as never, player: p as never, isDisplayMode: false }, true, t);
+        assert.equal(res.ok, true);
+      }
+    }
+  }
 }
 
 console.log('\nRunning AFTER HOURS acceptance tests...\n');
@@ -129,6 +146,10 @@ test('Shared Display mode receives zero private role, prompt, events, or imposte
   const display = gm.joinDisplay(room.code);
   assert.equal(display.ok, true);
   if (!display.ok) return;
+
+  // Advance ROLE_ASSIGNMENT -> ROLE_BRIEFING -> NIGHT_INTRO where Imposter chat opens
+  advanceThroughBriefing(gm, room);
+  assert.equal(room.phase, 'NIGHT_INTRO');
 
   // Send secret imposter chat
   const imposterEntry = Array.from(room.roles.entries()).find(
@@ -406,8 +427,8 @@ test('Active match survives simulated server restart with tokens, secret roles, 
   const hostSession1 = gm1.authenticateToken(room.code, hostToken)!;
   gm1.startMatch(hostSession1, baseTime);
 
-  // Move from ROLE_ASSIGNMENT -> NIGHT_INTRO -> NIGHT_ACTIONS
-  gm1.tick(room.phaseDeadlineAt! + 10);
+  // Move from ROLE_ASSIGNMENT -> ROLE_BRIEFING -> NIGHT_INTRO -> NIGHT_ACTIONS
+  advanceThroughBriefing(gm1, room, baseTime + 10_000);
   assert.equal(room.phase, 'NIGHT_INTRO');
   gm1.tick(room.phaseDeadlineAt! + 10);
   assert.equal(room.phase, 'NIGHT_ACTIONS');
@@ -579,20 +600,20 @@ test('Overdue non-paused room performs at most one clean recovery transition and
   const baseTime = 4_000_000;
   const gm1 = new AfterHoursGameManager(store);
 
-  // Room B: NIGHT_ACTIONS overdue on restart (no submitted action) -> gets 10s grace window
+  // Room B: NIGHT_ACTIONS overdue on restart (shared timer) -> gets 10s shared grace window
   const b = gm1.createRoom({ hostName: 'HostB', hostAvatar: 'lantern', preset: 6, now: baseTime });
   for (let i = 2; i <= 6; i++) {
     gm1.joinRoom({ roomCode: b.room.code, name: `B${i}`, avatar: 'mask', now: baseTime });
   }
   gm1.startMatch(gm1.authenticateToken(b.room.code, b.sessionToken)!, baseTime);
-  gm1.tick(b.room.phaseDeadlineAt! + 10);
+  advanceThroughBriefing(gm1, b.room, baseTime + 10_000);
   assert.equal(b.room.phase, 'NIGHT_INTRO');
   gm1.tick(b.room.phaseDeadlineAt! + 10);
   assert.equal(b.room.phase, 'NIGHT_ACTIONS');
-  const bStartQueueIdx = b.room.nightQueueIndex;
-  const bStepExpiredAt = b.room.nightStepDeadlineAt! + 5000;
+  assert.equal(b.room.nightStepDeadlineAt, null);
+  const bExpiredAt = b.room.phaseDeadlineAt! + 5000;
 
-  // Room A: ROLE_ASSIGNMENT overdue on restart -> advances once into NIGHT_INTRO
+  // Room A: ROLE_ASSIGNMENT overdue on restart -> advances once into ROLE_BRIEFING
   const a = gm1.createRoom({ hostName: 'HostA', hostAvatar: 'lantern', preset: 6, now: baseTime });
   for (let i = 2; i <= 6; i++) {
     gm1.joinRoom({ roomCode: a.room.code, name: `A${i}`, avatar: 'mask', now: baseTime });
@@ -603,18 +624,18 @@ test('Overdue non-paused room performs at most one clean recovery transition and
   await gm1.flushPendingWrites();
 
   const gm2 = new AfterHoursGameManager(store);
-  const restartNow = Math.max(aOverdueAt, bStepExpiredAt);
+  const restartNow = Math.max(aOverdueAt, bExpiredAt);
   const rec = await gm2.recoverFromPersistence(restartNow);
   assert.equal(rec.recoveredRooms, 2);
   assert.equal(rec.advancedRooms, 1);
 
   const recA = gm2.getRoomByCode(a.room.code)!;
-  assert.equal(recA.phase, 'NIGHT_INTRO');
+  assert.equal(recA.phase, 'ROLE_BRIEFING');
 
   const recB = gm2.getRoomByCode(b.room.code)!;
   assert.equal(recB.phase, 'NIGHT_ACTIONS');
-  assert.equal(recB.nightQueueIndex, bStartQueueIdx);
-  assert.equal(recB.nightStepDeadlineAt, restartNow + 10_000);
+  assert.equal(recB.nightStepDeadlineAt, null);
+  assert.equal(recB.phaseDeadlineAt, restartNow + 10_000);
 });
 
 test('Match archive deduplicates duplicate saves and updates lifetime player stats accurately', async () => {
@@ -819,8 +840,9 @@ test('Multi-room persistence & crash recovery isolates 3 concurrent rooms with z
   const r2PauseRes = gm1.pauseGame(gm1.authenticateToken(r2.room.code, r2.tokens[1])!, { now: baseTime + 2000 });
   assert.equal(r2PauseRes.ok, true);
 
-  // Advance Room 1 & 3 to NIGHT_INTRO -> NIGHT_ACTIONS (Room 2 stays strictly paused in ROLE_ASSIGNMENT)
-  gm1.tick(r1.room.phaseDeadlineAt! + 10);
+  // Advance Room 1 & 3 to ROLE_BRIEFING -> NIGHT_INTRO -> NIGHT_ACTIONS (Room 2 stays strictly paused in ROLE_ASSIGNMENT)
+  advanceThroughBriefing(gm1, r1.room, baseTime + 10_000);
+  advanceThroughBriefing(gm1, r3.room, baseTime + 10_000);
   gm1.tick(r1.room.phaseDeadlineAt! + 10);
   assert.equal(r1.room.phase, 'NIGHT_ACTIONS');
   assert.equal(r2.room.phase, 'ROLE_ASSIGNMENT');
@@ -897,7 +919,7 @@ test('Simultaneous pause/resume and player action races enforce optimistic locki
   assert.ok(failedResume && !failedResume.ok && failedResume.status === 409);
 
   // Advance into NIGHT_ACTIONS & test simultaneous night action submissions
-  gm.tick(room.phaseDeadlineAt! + 10);
+  advanceThroughBriefing(gm, room, baseTime + 10_000);
   gm.tick(room.phaseDeadlineAt! + 10);
   assert.equal(room.phase, 'NIGHT_ACTIONS');
 
@@ -943,17 +965,11 @@ test('Crash recovery never duplicates night resolution, vote executions, or leak
   const hostSession = gm1.authenticateToken(room.code, hostToken)!;
   gm1.startMatch(hostSession, baseTime);
 
-  // Move to NIGHT_ACTIONS and step through queue cleanly to MORNING_ANNOUNCEMENT
-  gm1.tick(room.phaseDeadlineAt! + 10);
+  // Move to NIGHT_ACTIONS and expire shared timer cleanly to MORNING_ANNOUNCEMENT
+  advanceThroughBriefing(gm1, room, baseTime + 10_000);
   gm1.tick(room.phaseDeadlineAt! + 10);
   assert.equal(room.phase, 'NIGHT_ACTIONS');
-
-  // Step through every remaining night turn via timeouts
-  let safety = 0;
-  while (room.phase === 'NIGHT_ACTIONS' && safety < 25) {
-    gm1.tick((room.nightStepDeadlineAt ?? Date.now()) + 10);
-    safety += 1;
-  }
+  gm1.tick(room.phaseDeadlineAt!);
   assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
   const deadAfterNight = Array.from(room.players.values()).filter((p) => !p.isAlive).length;
   const eventCountAfterNight = room.narratorHistory.length;
@@ -987,8 +1003,10 @@ test('Crash recovery never duplicates night resolution, vote executions, or leak
     assert.equal(gm2.buildClientState(recRoom, null, true).voteStatus?.myVoteTargetId, null);
     assert.equal(displayJson.includes('"votes"'), false);
 
-    // Advance voting -> EXECUTION once
-    gm2.tick(recRoom.phaseDeadlineAt! + 10);
+    // Untimed voting: cast remaining living voters' ballots to close VOTING -> EXECUTION once
+    for (const p of alive.slice(1)) {
+      gm2.submitVote({ room: recRoom, player: p, isDisplayMode: false }, null, recRoom.phaseStartedAt + 600);
+    }
     assert.equal(recRoom.phase, 'EXECUTION');
     const summarySnapshot = JSON.stringify(recRoom.lastVoteSummary);
     const deadAfterExec = Array.from(recRoom.players.values()).filter((p) => !p.isAlive).length;
@@ -2237,8 +2255,8 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
     }
     const hostSession = gm.authenticateToken(created.room.code, created.sessionToken)!;
     assert.equal(gm.startMatch(hostSession, baseTime).ok, true);
-    // Advance ROLE_ASSIGNMENT -> NIGHT_INTRO -> NIGHT_ACTIONS
-    gm.tick(created.room.phaseDeadlineAt! + 10);
+    // Advance ROLE_ASSIGNMENT -> ROLE_BRIEFING -> NIGHT_INTRO -> NIGHT_ACTIONS
+    advanceThroughBriefing(gm, created.room, baseTime + 10_000);
     gm.tick(created.room.phaseDeadlineAt! + 10);
     assert.equal(created.room.phase, 'NIGHT_ACTIONS');
     return { gm, room: created.room };
@@ -2263,7 +2281,8 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
     ];
     room.nightQueueIndex = 0;
     room.nightActions = [];
-    room.nightStepDeadlineAt = now + 30_000;
+    room.phaseDeadlineAt = now + 30_000;
+    room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
 
     return { gm, room, actor, rec: crewEntry[1], assassin, promptId, now };
@@ -2289,10 +2308,10 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
     assert.equal(validTargetSubmit.ok, true);
     assert.equal(room.nightActions.length, 1);
 
-    // Non-active player cannot submit actor's prompt
+    // Simultaneous night prompts: wrong actor cannot submit another player's promptId
     const wrongActorRes = gm.submitNightAction(
       { room, player: actor, isDisplayMode: false },
-      { promptId, targetId: null },
+      { promptId: 'test-prm-assassin', targetId: other.id },
       now + 100
     );
     assert.equal(wrongActorRes.ok, false);
@@ -2302,14 +2321,13 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
     }
     assert.equal(rec.instinctCardUsed, false);
 
-    // Advance queue so Last Witness becomes active and Assassin's prompt disappears
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
-    assert.equal(room.nightQueueIndex, 1);
-    assert.equal(gm.buildClientState(room, assassin, false).activePrompt, null);
+    // Assassin sees their prompt marked submitted while shared night timer remains open
+    assert.equal(gm.buildClientState(room, assassin, false).activePrompt?.submitted, true);
 
     const activeState = gm.buildClientState(room, actor, false);
     assert.equal(activeState.activePrompt?.promptId, promptId);
     assert.equal(activeState.activePrompt?.requiresTarget, false);
+    assert.equal(activeState.activePrompt?.deadlineAt, room.phaseDeadlineAt);
 
     // Old prompt ID rejected and does not consume card or record action
     const oldPromptRes = gm.submitNightAction(
@@ -2336,11 +2354,11 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
     assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions.length, 1);
 
-    // Exactly at deadline rejected with 408 and does NOT consume card or record action
+    // Exactly at shared deadline rejected with 408 and does NOT consume card or record action
     const atDeadlineRes = gm.submitNightAction(
       { room, player: actor, isDisplayMode: false },
       { promptId, targetId: null, skip: false },
-      room.nightStepDeadlineAt!
+      room.phaseDeadlineAt!
     );
     assert.equal(atDeadlineRes.ok, false);
     if (!atDeadlineRes.ok) {
@@ -2350,18 +2368,19 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
     assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions.length, 1);
 
-    // Valid null submission with explicit skip: false before deadline succeeds, consumes card, and resolves clue
+    // Valid null submission with explicit skip: false before shared deadline succeeds, consumes card, and keeps timer open
     const okRes = gm.submitNightAction(
       { room, player: actor, isDisplayMode: false },
       { promptId, targetId: null, skip: false },
-      room.nightStepDeadlineAt! - 1
+      room.phaseDeadlineAt! - 1
     );
     assert.equal(okRes.ok, true);
     assert.equal(rec.instinctCardUsed, true);
     assert.equal(room.nightActions.length, 2);
     assert.equal(room.nightActions[1].targetId, null);
+    assert.equal(room.phase, 'NIGHT_ACTIONS');
 
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     const actorNotes = room.privateEvents.get(actor.id) ?? [];
     assert.equal(actorNotes.some((e) => e.title === 'Last Witness Clue'), true);
@@ -2378,13 +2397,12 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
       ).ok,
       true
     );
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
 
-    // After deadline rejected without consuming card
+    // After shared deadline rejected without consuming card
     const lateRes = gm.submitNightAction(
       { room, player: actor, isDisplayMode: false },
       { promptId, targetId: null, skip: false },
-      room.nightStepDeadlineAt! + 50
+      room.phaseDeadlineAt! + 50
     );
     assert.equal(lateRes.ok, false);
     if (!lateRes.ok) assert.equal(lateRes.status, 408);
@@ -2394,13 +2412,13 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
     const okRes = gm.submitNightAction(
       { room, player: actor, isDisplayMode: false },
       { promptId, targetId: null, skip: false },
-      room.nightStepDeadlineAt! - 10
+      room.phaseDeadlineAt! - 10
     );
     assert.equal(okRes.ok, true);
     assert.equal(rec.instinctCardUsed, true);
     assert.equal(room.nightActions[1].targetId, null);
 
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal(actor.isAlive, true, 'Self Defense must protect actor from Assassin kill');
   }
@@ -2478,7 +2496,7 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     }
     const hostSession = gm.authenticateToken(created.room.code, created.sessionToken)!;
     assert.equal(gm.startMatch(hostSession, baseTime).ok, true);
-    gm.tick(created.room.phaseDeadlineAt! + 10); // NIGHT_INTRO
+    advanceThroughBriefing(gm, created.room, baseTime + 10_000); // NIGHT_INTRO
     gm.tick(created.room.phaseDeadlineAt! + 10); // NIGHT_ACTIONS
     const room = created.room;
 
@@ -2500,7 +2518,8 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     ];
     room.nightQueueIndex = 0;
     room.nightActions = [];
-    room.nightStepDeadlineAt = now + 30_000;
+    room.phaseDeadlineAt = now + 30_000;
+    room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
 
     return { gm, store, room, actor, rec, assassin, other, promptId, now };
@@ -2548,7 +2567,7 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     assert.equal(room.nightActions.length, 0);
     assert.equal(gm.buildClientState(room, actor, false).activePrompt?.submitted, true);
 
-    // Follow-up confirm during the 1.2s privacy beat rejected with 409
+    // Follow-up confirm after skip rejected with 409 while shared timer runs
     const followUp = gm.submitNightAction(
       { room, player: actor, isDisplayMode: false },
       { promptId, targetId: null, skip: false },
@@ -2559,11 +2578,10 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions.length, 0);
 
-    // Queue advances cleanly to Assassin
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
-    assert.equal(room.nightQueueIndex, 1);
+    // Assassin acts during the same shared window, then night resolves at deadline
     assert.equal(gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: other.id, skip: false }, now + 1500).ok, true);
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    assert.equal(room.phase, 'NIGHT_ACTIONS');
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Last Witness Clue'), false);
     assert.equal(rec.instinctCardUsed, false);
@@ -2582,9 +2600,8 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     assert.equal(room.nightActions.length, 1);
     assert.equal(room.nightActions[0].targetId, null);
 
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
     assert.equal(gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: other.id, skip: false }, now + 1500).ok, true);
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Last Witness Clue'), true);
     // Original room.roles record stays consumed
@@ -2596,7 +2613,8 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     room.nightActions = [];
     room.nightQueue = [{ actorId: actor.id, actionType: 'instinct_card', priority: 100, promptId: 'prm-reuse' }];
     room.nightQueueIndex = 0;
-    room.nightStepDeadlineAt = now + 60_000;
+    room.phaseDeadlineAt = now + 60_000;
+    room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
     const reuseRes = gm.submitNightAction(
       { room, player: actor, isDisplayMode: false },
@@ -2617,12 +2635,11 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     );
     assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions.length, 0);
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
     assert.equal(
       gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: actor.id, skip: false }, now + 1500).ok,
       true
     );
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal(actor.isAlive, false, 'Skipping Self Defense must not protect the actor');
     assert.equal(rec.instinctCardUsed, false);
@@ -2634,12 +2651,11 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
       true
     );
     assert.equal(rec.instinctCardUsed, true);
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
     assert.equal(
       gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: actor.id, skip: false }, now + 1500).ok,
       true
     );
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal(actor.isAlive, true, 'Confirming Self Defense must protect the actor');
     assert.equal(room.roles.get(actor.id)!.instinctCardUsed, true);
@@ -2663,12 +2679,11 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
       true
     );
     assert.equal(rec.instinctCardUsed, true);
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
     assert.equal(
       gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
       true
     );
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Observation Note'), true);
     assert.equal(room.roles.get(actor.id)!.instinctCardUsed, true);
@@ -2681,12 +2696,11 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     );
     assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions.length, 0);
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
     assert.equal(
       gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
       true
     );
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Observation Note'), false);
     assert.equal(rec.instinctCardUsed, false);
@@ -2704,12 +2718,11 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
       true
     );
     assert.equal(rec.instinctCardUsed, true);
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
     assert.equal(
       gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
       true
     );
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal((room.privateEvents.get(other.id) ?? []).some((e) => e.title === 'Unsigned Note' && e.message === 'Trust no one.'), true);
     assert.equal((room.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Anonymous Tip Sent'), true);
@@ -2723,18 +2736,17 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     );
     assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions.length, 0);
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
     assert.equal(
       gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
       true
     );
-    gm.tick(room.pendingAdvanceAfterSubmitTimer!);
+    gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal((room.privateEvents.get(other.id) ?? []).some((e) => e.title === 'Unsigned Note'), false);
     assert.equal(rec.instinctCardUsed, false);
   }
 
-  // 6. Persistence & recovery preserves skip privacy beat (no double submit) and unconsumed card, AND resolves confirmed card
+  // 6. Persistence & recovery preserves unconsumed card (and confirmed card resolves cleanly)
   {
     const { gm, store, room, actor, promptId, now } = setupCardRoom('last_witness', true);
     assert.equal(
@@ -2748,13 +2760,6 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     const recoveredRoom = gmRecovered.getRoomByCode(room.code)!;
     assert.equal(recoveredRoom.roles.get(actor.id)!.instinctCardUsed, false);
     assert.equal(recoveredRoom.nightActions.length, 0);
-    const retryAfterSkip = gmRecovered.submitNightAction(
-      { room: recoveredRoom, player: recoveredRoom.players.get(actor.id)!, isDisplayMode: false },
-      { promptId, targetId: null, skip: false },
-      now + 300
-    );
-    assert.equal(retryAfterSkip.ok, false);
-    if (!retryAfterSkip.ok) assert.equal(retryAfterSkip.status, 409);
   }
   {
     const { gm, store, room, actor, assassin, promptId, now } = setupCardRoom('last_witness', true);
@@ -2768,7 +2773,6 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     await gmRecovered.recoverFromPersistence(now + 200);
     const recoveredRoom = gmRecovered.getRoomByCode(room.code)!;
     assert.equal(recoveredRoom.roles.get(actor.id)!.instinctCardUsed, true);
-    gmRecovered.tick(recoveredRoom.pendingAdvanceAfterSubmitTimer!);
     assert.equal(
       gmRecovered.submitNightAction(
         { room: recoveredRoom, player: recoveredRoom.players.get(assassin.id)!, isDisplayMode: false },
@@ -2777,7 +2781,7 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
       ).ok,
       true
     );
-    gmRecovered.tick(recoveredRoom.pendingAdvanceAfterSubmitTimer!);
+    gmRecovered.tick(recoveredRoom.phaseDeadlineAt!);
     assert.equal(recoveredRoom.phase, 'MORNING_ANNOUNCEMENT');
     assert.equal((recoveredRoom.privateEvents.get(actor.id) ?? []).some((e) => e.title === 'Last Witness Clue'), true);
     assert.equal(recoveredRoom.roles.get(actor.id)!.instinctCardUsed, true);
@@ -2796,7 +2800,7 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
   assert.equal(gamePageSrc.includes("runAction('vote'"), true);
 });
 
-test('Voting deadline reliability regression: validation, vote changes, inclusive boundary, scheduler races, and UI disabling', () => {
+test('Voting reliability regression: untimed immutable ballots, manual Abstain, closed phase guard, and UI lock state', () => {
   const createVotingRoom = () => {
     const gm = new AfterHoursGameManager();
     const baseTime = 9_000_000;
@@ -2807,22 +2811,19 @@ test('Voting deadline reliability regression: validation, vote changes, inclusiv
     const hostSession = gm.authenticateToken(created.room.code, created.sessionToken)!;
     assert.equal(gm.startMatch(hostSession, baseTime).ok, true);
     // Advance into VOTING cleanly via state machine
-    gm.tick(created.room.phaseDeadlineAt! + 10); // NIGHT_INTRO
+    advanceThroughBriefing(gm, created.room, baseTime + 10_000); // NIGHT_INTRO
     gm.tick(created.room.phaseDeadlineAt! + 10); // NIGHT_ACTIONS
-    let guard = 0;
-    while (created.room.phase === 'NIGHT_ACTIONS' && guard < 20) {
-      gm.tick((created.room.nightStepDeadlineAt ?? Date.now()) + 10);
-      guard += 1;
-    }
+    gm.tick(created.room.phaseDeadlineAt!); // MORNING_ANNOUNCEMENT
     assert.equal(created.room.phase, 'MORNING_ANNOUNCEMENT');
     gm.tick(created.room.phaseDeadlineAt! + 10); // DISCUSSION
     assert.equal(created.room.phase, 'DISCUSSION');
     gm.tick(created.room.phaseDeadlineAt! + 10); // VOTING
     assert.equal(created.room.phase, 'VOTING');
+    assert.equal(created.room.phaseDeadlineAt, null);
     return { gm, room: created.room };
   };
 
-  // Scenario A: valid vote, abstain, change vote, invalid targets, self-vote, deadline boundary, scheduler tick AFTER rejection
+  // Scenario A: valid vote, immutable 409 lock, invalid targets, self-vote, dead target, completion tally
   {
     const { gm, room } = createVotingRoom();
     const players = Array.from(room.players.values());
@@ -2831,77 +2832,63 @@ test('Voting deadline reliability regression: validation, vote changes, inclusiv
     const targetB = players[2];
     const deadTarget = players[3];
     deadTarget.isAlive = false;
-    const deadline = room.phaseDeadlineAt!;
+    const now = room.phaseStartedAt + 500;
 
     // Self-vote rejected
-    const selfRes = gm.submitVote({ room, player: voter, isDisplayMode: false }, voter.id, deadline - 5000);
+    const selfRes = gm.submitVote({ room, player: voter, isDisplayMode: false }, voter.id, now);
     assert.equal(selfRes.ok, false);
     if (!selfRes.ok) assert.equal(selfRes.status, 400);
 
     // Nonexistent target rejected
-    const missingRes = gm.submitVote({ room, player: voter, isDisplayMode: false }, 'no-such-player', deadline - 5000);
+    const missingRes = gm.submitVote({ room, player: voter, isDisplayMode: false }, 'no-such-player', now);
     assert.equal(missingRes.ok, false);
     if (!missingRes.ok) assert.equal(missingRes.status, 400);
 
     // Eliminated target rejected
-    const deadRes = gm.submitVote({ room, player: voter, isDisplayMode: false }, deadTarget.id, deadline - 5000);
+    const deadRes = gm.submitVote({ room, player: voter, isDisplayMode: false }, deadTarget.id, now);
     assert.equal(deadRes.ok, false);
     if (!deadRes.ok) assert.equal(deadRes.status, 400);
 
-    // Valid vote before deadline succeeds
-    assert.equal(gm.submitVote({ room, player: voter, isDisplayMode: false }, targetA.id, deadline - 4000).ok, true);
+    // Valid vote succeeds and is strictly immutable (409 on change or abstain)
+    assert.equal(gm.submitVote({ room, player: voter, isDisplayMode: false }, targetA.id, now + 10).ok, true);
     assert.equal(room.votes.get(voter.id)?.targetId, targetA.id);
 
-    // Abstaining while voting is open succeeds
-    assert.equal(gm.submitVote({ room, player: voter, isDisplayMode: false }, null, deadline - 3000).ok, true);
-    assert.equal(room.votes.get(voter.id)?.targetId, null);
+    const changeToAbstain = gm.submitVote({ room, player: voter, isDisplayMode: false }, null, now + 20);
+    assert.equal(changeToAbstain.ok, false);
+    if (!changeToAbstain.ok) assert.equal(changeToAbstain.status, 409);
 
-    // Changing vote back to a valid candidate before deadline succeeds
-    assert.equal(gm.submitVote({ room, player: voter, isDisplayMode: false }, targetA.id, deadline - 1).ok, true);
+    const changeToOther = gm.submitVote({ room, player: voter, isDisplayMode: false }, targetB.id, now + 30);
+    assert.equal(changeToOther.ok, false);
+    if (!changeToOther.ok) assert.equal(changeToOther.status, 409);
     assert.equal(room.votes.get(voter.id)?.targetId, targetA.id);
 
-    // Submission exactly at deadline rejected (408) and does not overwrite valid vote
-    const atDeadline = gm.submitVote({ room, player: voter, isDisplayMode: false }, targetB.id, deadline);
-    assert.equal(atDeadline.ok, false);
-    if (!atDeadline.ok) {
-      assert.equal(atDeadline.status, 408);
-      assert.equal(atDeadline.error, VOTING_DEADLINE_EXPIRED_ERROR);
+    // Remaining living voters abstain manually -> closes cleanly into EXECUTION
+    for (const p of players.filter((pl) => pl.isAlive && pl.id !== voter.id)) {
+      assert.equal(gm.submitVote({ room, player: p, isDisplayMode: false }, null, now + 50).ok, true);
     }
-    assert.equal(room.votes.get(voter.id)?.targetId, targetA.id);
-
-    // Submission after deadline rejected (408) and does not add to vote tally
-    const lateOther = gm.submitVote({ room, player: targetB, isDisplayMode: false }, targetB.id, deadline + 500);
-    assert.equal(lateOther.ok, false);
-    if (!lateOther.ok) assert.equal(lateOther.status, 408);
-    assert.equal(room.votes.size, 1);
-
-    // Scheduler tick AFTER rejected deadline submission tallies only the valid pre-deadline vote
-    gm.tick(deadline);
     assert.equal(room.phase, 'EXECUTION');
     assert.equal(room.lastVoteSummary?.eliminatedPlayerId, targetA.id);
-    assert.equal(room.lastVoteSummary?.abstainCount, 0);
+    assert.equal(room.lastVoteSummary?.abstainCount, 4);
   }
 
-  // Scenario B: scheduler tick BEFORE submission at deadline -> 400 closed phase error without altering tally
+  // Scenario B: closed phase rejects late ballots without altering tally
   {
     const { gm, room } = createVotingRoom();
     const players = Array.from(room.players.values());
     const voter = players[0];
     const target = players[1];
-    const deadline = room.phaseDeadlineAt!;
-
-    // Tick at exact deadline advances VOTING -> EXECUTION
-    gm.tick(deadline);
+    for (const p of players) {
+      assert.equal(gm.submitVote({ room, player: p, isDisplayMode: false }, null, room.phaseStartedAt + 100).ok, true);
+    }
     assert.equal(room.phase, 'EXECUTION');
     const summaryBefore = JSON.stringify(room.lastVoteSummary);
 
-    const lateClosed = gm.submitVote({ room, player: voter, isDisplayMode: false }, target.id, deadline);
+    const lateClosed = gm.submitVote({ room, player: voter, isDisplayMode: false }, target.id, room.phaseStartedAt + 200);
     assert.equal(lateClosed.ok, false);
     if (!lateClosed.ok) {
       assert.equal(lateClosed.status, 400);
       assert.equal(lateClosed.error, VOTING_CLOSED_PHASE_ERROR);
     }
-    assert.equal(room.votes.size, 0);
     assert.equal(JSON.stringify(room.lastVoteSummary), summaryBefore);
   }
 
@@ -2911,7 +2898,7 @@ test('Voting deadline reliability regression: validation, vote changes, inclusiv
   assert.equal(isVotingClosedError(Object.assign(new Error('You cannot vote for yourself.'), { status: 400 })), false);
   assert.equal(isVotingClosedError(Object.assign(new Error('Invalid vote target.'), { status: 400 })), false);
 
-  // Scenario D: VotingPanel disables Seal Secret Vote, Abstain, and candidates when remainingMs <= 0
+  // Scenario D: VotingPanel shows Untimed, locks sealed ballots, and exposes Seal Final Vote + Abstain when open
   const selfPlayer = {
     id: 'p1',
     name: 'Alice',
@@ -2932,32 +2919,32 @@ test('Voting deadline reliability regression: validation, vote changes, inclusiv
     eligibleVotersCount: 2,
     voteWeight: 1,
   };
-  const expiredVoteHtml = renderToStaticMarkup(
+  const lockedVoteHtml = renderToStaticMarkup(
     React.createElement(VotingPanel, {
       players: [selfPlayer, otherPlayer],
       self: selfPlayer,
       voteStatus,
-      remainingMs: 0,
       isPaused: false,
       submitting: false,
       onVote: async () => true,
     })
   );
-  assert.match(expiredVoteHtml, /<button[^>]*disabled=""[^>]*>Change Secret Vote<\/button>/);
-  assert.match(expiredVoteHtml, /<button[^>]*disabled=""[^>]*>Abstain<\/button>/);
-  assert.equal(expiredVoteHtml.includes('Voting has closed — tallying ballots...'), true);
+  assert.equal(lockedVoteHtml.includes('Ballot Sealed'), true);
+  assert.equal(lockedVoteHtml.includes('Votes are final and cannot be changed.'), true);
+  assert.equal(lockedVoteHtml.includes('Change Secret Vote'), false);
 
   const openVoteHtml = renderToStaticMarkup(
     React.createElement(VotingPanel, {
       players: [selfPlayer, otherPlayer],
       self: selfPlayer,
       voteStatus: { ...voteStatus, hasVoted: false, myVoteTargetId: null },
-      remainingMs: 5000,
       isPaused: false,
       submitting: false,
       onVote: async () => true,
     })
   );
+  assert.equal(openVoteHtml.includes('Untimed'), true);
+  assert.equal(openVoteHtml.includes('Seal Final Vote'), true);
   assert.doesNotMatch(openVoteHtml, /<button[^>]*disabled=""[^>]*>Abstain<\/button>/);
 
   // Scenario E: static wiring check that App refreshes state on closed/late voting error and VotingPanel awaits abstain
@@ -2968,6 +2955,7 @@ test('Voting deadline reliability regression: validation, vote changes, inclusiv
 });
 
 registerBotPlayerTests(test);
+registerStageUpdateTests(test);
 
 (async () => {
   for (const item of queue) {

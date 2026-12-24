@@ -419,35 +419,31 @@ export function registerBotPlayerTests(test: TestFn): void {
     const startRes = gm.startMatch(hostSession, now0);
     assert.equal(startRes.ok, true);
 
-    // Advance into NIGHT_ACTIONS
+    // Advance into ROLE_BRIEFING (bots auto-ready; human host confirms ready) -> NIGHT_INTRO -> NIGHT_ACTIONS
     gm.tick(room.phaseDeadlineAt!);
+    assert.equal(room.phase, 'ROLE_BRIEFING');
+    assert.equal(gm.setReady(hostSession, true, now0 + 20_000).ok, true);
+    assert.equal(room.phase, 'NIGHT_INTRO');
     gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'NIGHT_ACTIONS');
+    assert.equal(room.nightStepDeadlineAt, null);
 
     // Verify bots NEVER act while paused
-    const pauseRes = gm.pauseGame(hostSession, { now: now0 + 50_000 });
+    const nightStartAt = room.phaseStartedAt;
+    const pauseRes = gm.pauseGame(hostSession, { now: nightStartAt + 100 });
     assert.equal(pauseRes.ok, true);
     const nightActionsBeforePause = room.nightActions.length;
-    gm.tick(now0 + 60_000);
-    gm.tick(now0 + 120_000);
+    gm.tick(nightStartAt + 10_000);
+    gm.tick(nightStartAt + 60_000);
     assert.equal(room.nightActions.length, nightActionsBeforePause);
-    gm.resumeGame(hostSession, { now: now0 + 120_000 });
+    gm.resumeGame(hostSession, { now: nightStartAt + 60_000 });
 
-    // Verify bots do not dispatch during the 1.2s post-submit privacy beat
-    const origPending = room.pendingAdvanceAfterSubmitTimer;
-    room.pendingAdvanceAfterSubmitTimer = now0 + 200_000;
-    const actionsDuringBeat = room.nightActions.length;
-    gm.processBots(room, now0 + 121_000);
-    assert.equal(room.nightActions.length, actionsDuringBeat);
-    room.pendingAdvanceAfterSubmitTimer = origPending ?? null;
-
-    // Verify if now >= nightStepDeadlineAt, step advances BEFORE bot can act on expired prompt
-    const expiredAt = room.nightStepDeadlineAt!;
-    const beforeIdx = room.nightQueueIndex;
+    // Verify if now >= phaseDeadlineAt, night resolves BEFORE bots can act on expired prompt
+    const expiredAt = room.phaseDeadlineAt!;
     gm.tick(expiredAt);
-    assert.equal(room.nightQueueIndex > beforeIdx || (room.phase as string) !== 'NIGHT_ACTIONS', true);
+    assert.equal((room.phase as string) !== 'NIGHT_ACTIONS', true);
 
-    // Drive forward through night & voting safely verifying zero chat from bots
+    // Drive forward through night & untimed voting safely verifying zero chat from bots
     let t = expiredAt + 500;
     for (let step = 0; step < 300 && (room.phase as string) !== 'GAME_OVER'; step++) {
       gm.tick(t);

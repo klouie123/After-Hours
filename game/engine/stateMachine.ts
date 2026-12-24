@@ -2,7 +2,8 @@ import type { GamePhase } from '../../shared/types.ts';
 
 export const ALLOWED_TRANSITIONS: Record<GamePhase, GamePhase[]> = {
   LOBBY: ['ROLE_ASSIGNMENT'],
-  ROLE_ASSIGNMENT: ['NIGHT_INTRO', 'LOBBY'],
+  ROLE_ASSIGNMENT: ['ROLE_BRIEFING', 'LOBBY'],
+  ROLE_BRIEFING: ['NIGHT_INTRO', 'LOBBY'],
   NIGHT_INTRO: ['NIGHT_ACTIONS'],
   NIGHT_ACTIONS: ['NIGHT_RESOLUTION'],
   NIGHT_RESOLUTION: ['MORNING_ANNOUNCEMENT'],
@@ -40,6 +41,8 @@ export function getNextDefaultPhase(
     case 'LOBBY':
       return 'ROLE_ASSIGNMENT';
     case 'ROLE_ASSIGNMENT':
+      return 'ROLE_BRIEFING';
+    case 'ROLE_BRIEFING':
       return 'NIGHT_INTRO';
     case 'NIGHT_INTRO':
       return 'NIGHT_ACTIONS';

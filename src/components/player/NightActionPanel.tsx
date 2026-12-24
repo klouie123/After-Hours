@@ -38,8 +38,13 @@ export function NightActionPanel({
         </div>
         <h3 className="font-display text-2xl text-[#F0EDE6]">Decision Sealed</h3>
         <p className="text-xs text-[#9B968B] leading-relaxed max-w-sm mx-auto">
-          Your private choice is recorded. Wait quietly for dawn—do not react out loud.
+          Your private choice is recorded. Dawn arrives when the shared night timer ends—do not react out loud.
         </p>
+        {remainingMs !== null && (
+          <p className="font-mono tabular-nums text-xs text-[#DFD0AE] pt-1">
+            {formatDuration(remainingMs)} remaining
+          </p>
+        )}
       </div>
     );
   }
@@ -56,7 +61,7 @@ export function NightActionPanel({
           <p className="text-xs md:text-sm text-[#9B968B] leading-relaxed">{prompt.instruction}</p>
         </div>
         {remainingMs !== null && (
-          <div className="font-mono tabular-nums text-sm text-[#DFD0AE] shrink-0">
+          <div className="font-mono tabular-nums text-sm text-[#DFD0AE] shrink-0" title="Shared night timer">
             {formatDuration(remainingMs)}
           </div>
         )}

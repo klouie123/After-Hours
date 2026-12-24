@@ -81,26 +81,19 @@ export function HostSettingsPanel({
           />
         </label>
 
-        <label className="space-y-1.5 block">
+        <div className="space-y-1.5">
           <span className="text-xs text-[#CFCAC0] flex justify-between">
             <span>Voting</span>
-            <span className="font-mono tabular-nums text-[#DFD0AE]">{settings.votingDurationSec}s</span>
+            <span className="text-[11px] uppercase tracking-wider text-[#DFD0AE]">Untimed</span>
           </span>
-          <input
-            type="range"
-            min={20}
-            max={180}
-            step={10}
-            disabled={!isHost || saving}
-            value={settings.votingDurationSec}
-            onChange={(e) => onUpdate({ votingDurationSec: Number(e.target.value) })}
-            className="w-full accent-[#C9A45C]"
-          />
-        </label>
+          <p className="text-[11px] text-[#9B968B] leading-snug pt-0.5">
+            One sealed, final vote per eligible guest.
+          </p>
+        </div>
 
         <label className="space-y-1.5 block">
           <span className="text-xs text-[#CFCAC0] flex justify-between">
-            <span>Night Action</span>
+            <span>Shared Night</span>
             <span className="font-mono tabular-nums text-[#DFD0AE]">{settings.nightActionDurationSec}s</span>
           </span>
           <input

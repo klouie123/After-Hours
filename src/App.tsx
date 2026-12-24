@@ -289,6 +289,36 @@ function AfterHoursApp() {
     void attemptReconnect(cleanParam, { isInitialBoot: true });
   }, [attemptReconnect]);
 
+  const deadlineReconcileTimersRef = useRef<number[]>([]);
+  const clearDeadlineReconcile = useCallback(() => {
+    for (const id of deadlineReconcileTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    deadlineReconcileTimersRef.current = [];
+  }, []);
+  useEffect(() => () => clearDeadlineReconcile(), [clearDeadlineReconcile]);
+
+  const handlePhaseDeadlineExpired = useCallback(
+    (_deadlineAt: number, expiredPhase: ClientGameState['phase']) => {
+      clearDeadlineReconcile();
+      const attemptSync = () => {
+        const cur = gameStateRef.current;
+        if (!cur || cur.pause.isPaused || cur.phase !== expiredPhase) {
+          clearDeadlineReconcile();
+          return;
+        }
+        void refreshAuthoritativeState();
+      };
+      // Immediate check + bounded backoff retries only if server hasn't moved phase yet
+      attemptSync();
+      for (const delay of [600, 1500, 3000]) {
+        const id = window.setTimeout(attemptSync, delay);
+        deadlineReconcileTimersRef.current.push(id);
+      }
+    },
+    [clearDeadlineReconcile, refreshAuthoritativeState]
+  );
+
   // Attach authoritative WebSocket subscription scoped strictly to active roomCode
   const activeRoomCode = gameState?.roomCode ?? null;
   useEffect(() => {
@@ -300,7 +330,10 @@ function AfterHoursApp() {
 
     const sub = subscribeToRoom({
       roomCode: activeRoomCode,
-      onState: applyAuthoritativeState,
+      onState: (next) => {
+        clearDeadlineReconcile();
+        applyAuthoritativeState(next);
+      },
       onStatus: setConnectionStatus,
       onAuthError: () => {
         void attemptReconnect(activeRoomCode);
@@ -308,13 +341,27 @@ function AfterHoursApp() {
       onResume: () => {
         void attemptReconnect(activeRoomCode);
       },
+      getLocalRevision: () => gameStateRef.current?.revision ?? 0,
+      onRevisionMismatch: () => {
+        void refreshAuthoritativeState();
+      },
+      onFallbackPoll: () => {
+        void refreshAuthoritativeState();
+      },
     });
     subRef.current = sub;
     return () => {
+      clearDeadlineReconcile();
       sub.close();
       subRef.current = null;
     };
-  }, [activeRoomCode, applyAuthoritativeState, attemptReconnect]);
+  }, [
+    activeRoomCode,
+    applyAuthoritativeState,
+    attemptReconnect,
+    clearDeadlineReconcile,
+    refreshAuthoritativeState,
+  ]);
 
   const handleLoadArchive = async () => {
     if (!authUser) return;
@@ -542,6 +589,7 @@ function AfterHoursApp() {
           state={gameState}
           connectionStatus={connectionStatus}
           onRetryConnection={handleManualRetry}
+          onPhaseDeadlineExpired={handlePhaseDeadlineExpired}
           onPause={async () => {
             const res = await gameApi.pauseGame(gameState.pause.pauseVersion);
             applyAuthoritativeState(res.state);
@@ -572,6 +620,10 @@ function AfterHoursApp() {
               }
               throw err;
             }
+          }}
+          onBriefingReady={async () => {
+            const res = await gameApi.setReady(true);
+            applyAuthoritativeState(res.state);
           }}
           onSendChat={(channel, body) => gameApi.sendChat(channel, body)}
           onAdvance={async () => {

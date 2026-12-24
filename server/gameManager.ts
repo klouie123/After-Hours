@@ -56,7 +56,9 @@ import {
   buildNightIntroNarration,
   buildPauseNarration,
   buildRoleAssignmentNarration,
+  buildRoleBriefingNarration,
   buildVotingNarration,
+  isSignificantCrewRole,
 } from '../game/narration/narratorTemplates.ts';
 import {
   createDefaultSettings,
@@ -120,6 +122,7 @@ export interface ServerPlayer {
   botProfile?: BotProfile;
   botSeed?: number;
   botRngState?: number;
+  disconnectedAt?: number | null;
 }
 
 interface NightQueueItem {
@@ -165,6 +168,8 @@ export interface ServerRoom {
   hostDisconnectedAt: number | null;
   pendingAdvanceAfterSubmitTimer?: number | null;
   hasBotParticipants?: boolean;
+  abandonedVoterIds?: Set<string>;
+  nightSkippedPromptIds?: Set<string>;
 }
 
 type BotStepStatus = 'pending' | 'completed' | 'permanent_failed' | 'retry_exhausted';
@@ -187,9 +192,11 @@ export interface AuthSession {
 export type BroadcastListener = (room: ServerRoom) => void;
 
 export const DEFAULT_HOST_DISCONNECT_GRACE_MS = 60_000;
+export const DEFAULT_PLAYER_DISCONNECT_GRACE_MS = 60_000;
 
 export interface GameManagerOptions {
   hostDisconnectGraceMs?: number;
+  playerDisconnectGraceMs?: number;
 }
 
 export class AfterHoursGameManager {
@@ -203,6 +210,7 @@ export class AfterHoursGameManager {
   private botSchedules = new Map<string, BotActionSchedule>();
   private lastPersistError: string | null = null;
   private readonly hostDisconnectGraceMs: number;
+  private readonly playerDisconnectGraceMs: number;
 
   constructor(persistence?: PersistenceRepository | null, options?: GameManagerOptions) {
     this.persistence = persistence ?? null;
@@ -211,10 +219,36 @@ export class AfterHoursGameManager {
       options?.hostDisconnectGraceMs ??
       (Number.isFinite(envGrace) && envGrace > 0 ? envGrace : DEFAULT_HOST_DISCONNECT_GRACE_MS);
     this.hostDisconnectGraceMs = Math.max(0, configured);
+
+    const envPlayerGrace = Number(process.env.PLAYER_DISCONNECT_GRACE_MS);
+    const configuredPlayerGrace =
+      options?.playerDisconnectGraceMs ??
+      (Number.isFinite(envPlayerGrace) && envPlayerGrace > 0
+        ? envPlayerGrace
+        : DEFAULT_PLAYER_DISCONNECT_GRACE_MS);
+    this.playerDisconnectGraceMs = Math.max(0, configuredPlayerGrace);
   }
 
   public getHostDisconnectGraceMs(): number {
     return this.hostDisconnectGraceMs;
+  }
+
+  public getPlayerDisconnectGraceMs(): number {
+    return this.playerDisconnectGraceMs;
+  }
+
+  private getAbandonedVoterIds(room: ServerRoom): Set<string> {
+    if (!room.abandonedVoterIds) {
+      room.abandonedVoterIds = new Set();
+    }
+    return room.abandonedVoterIds;
+  }
+
+  private getNightSkippedPromptIds(room: ServerRoom): Set<string> {
+    if (!room.nightSkippedPromptIds) {
+      room.nightSkippedPromptIds = new Set();
+    }
+    return room.nightSkippedPromptIds;
   }
 
   public getPersistenceMode(): 'supabase' | 'memory' | 'none' {
@@ -482,8 +516,10 @@ export class AfterHoursGameManager {
         if (p.isBot) {
           p.isHost = false;
           p.isConnected = true;
+          p.disconnectedAt = null;
         } else {
           p.isConnected = false;
+          p.disconnectedAt = p.disconnectedAt ?? now;
         }
       }
 
@@ -507,10 +543,14 @@ export class AfterHoursGameManager {
         if (room.pendingAdvanceAfterSubmitTimer && room.pendingAdvanceAfterSubmitTimer <= now) {
           this.tickRoom(room, now);
         } else {
-          // Give the active player a fresh minimum grace window (10s) after a server restart
-          room.nightStepDeadlineAt = now + 10_000;
-          room.phaseDeadlineAt = now + Math.max(10_000, (room.nightQueue.length - room.nightQueueIndex) * room.settings.nightActionDurationSec * 1000);
+          // Legacy snapshot fallback: convert to shared grace window
+          room.nightStepDeadlineAt = null;
+          room.phaseDeadlineAt = now + 10_000;
         }
+      } else if (room.phase === 'NIGHT_ACTIONS' && room.phaseDeadlineAt !== null && room.phaseDeadlineAt <= now) {
+        // Give reconnecting players a fresh minimum shared grace window (10s) after a server restart
+        room.nightStepDeadlineAt = null;
+        room.phaseDeadlineAt = now + 10_000;
       } else if (room.phaseDeadlineAt && room.phaseDeadlineAt <= now) {
         this.tickRoom(room, now);
       }
@@ -759,15 +799,42 @@ export class AfterHoursGameManager {
 
   public setReady(
     session: AuthSession,
-    ready: boolean
+    ready: boolean,
+    now = Date.now()
   ): { ok: true } | { ok: false; status: number; error: string } {
     if (!session.player) return { ok: false, status: 403, error: 'Display mode cannot mark ready.' };
-    if (session.room.phase !== 'LOBBY') {
-      return { ok: false, status: 400, error: 'Ready status can only change in the lobby.' };
+    const room = session.room;
+    if (room.phase === 'LOBBY') {
+      session.player.isReady = Boolean(ready);
+      this.emit(room);
+      return { ok: true };
     }
-    session.player.isReady = Boolean(ready);
-    this.emit(session.room);
-    return { ok: true };
+    if (room.phase === 'ROLE_BRIEFING') {
+      if (room.pause.isPaused) {
+        return { ok: false, status: 409, error: 'The match is paused.' };
+      }
+      if (!session.player.isAlive) {
+        return { ok: false, status: 403, error: 'Only eligible living players can confirm briefing readiness.' };
+      }
+      // Strictly self-only readiness; hosts cannot mark other humans ready.
+      session.player.isReady = true;
+      if (this.areAllBriefingPlayersReady(room)) {
+        this.enterNightIntro(room, now);
+      } else {
+        this.emit(room);
+      }
+      return { ok: true };
+    }
+    return { ok: false, status: 400, error: 'Ready status can only change in the lobby or role briefing.' };
+  }
+
+  private areAllBriefingPlayersReady(room: ServerRoom): boolean {
+    for (const p of room.players.values()) {
+      if (!p.isAlive) continue;
+      if (p.isBot) continue; // Bots are automatically ready
+      if (!p.isReady) return false;
+    }
+    return true;
   }
 
   public updateSettings(
@@ -1100,12 +1167,18 @@ export class AfterHoursGameManager {
     session.player.isConnected = connected;
     session.player.lastSeenAt = now;
 
-    if (!connected && session.player.isHost) {
+    if (!connected) {
       // Preserve earliest disconnect timestamp so repeated close events never extend grace indefinitely
-      room.hostDisconnectedAt = room.hostDisconnectedAt ?? now;
-    } else if (connected && session.player.isHost) {
-      // Host returned before grace expiry — clear timer and retain ownership
-      room.hostDisconnectedAt = null;
+      session.player.disconnectedAt = session.player.disconnectedAt ?? now;
+      if (session.player.isHost) {
+        room.hostDisconnectedAt = room.hostDisconnectedAt ?? now;
+      }
+    } else {
+      session.player.disconnectedAt = null;
+      if (session.player.isHost) {
+        // Host returned before grace expiry — clear timer and retain ownership
+        room.hostDisconnectedAt = null;
+      }
     }
 
     const changed =
@@ -1128,6 +1201,7 @@ export class AfterHoursGameManager {
     const room = session.room;
     session.player.isConnected = false;
     session.player.lastSeenAt = now;
+    session.player.disconnectedAt = session.player.disconnectedAt ?? now;
 
     let migratedToHostId: string | null = null;
     if (session.player.isHost) {
@@ -1274,13 +1348,15 @@ export class AfterHoursGameManager {
     }
     this.clearBotSchedulesForRoom(room.id);
 
-    // Reset match state cleanly
+    // Reset match state cleanly (humans start unready for ROLE_BRIEFING; bots auto-ready)
     for (const p of room.players.values()) {
       p.isAlive = true;
+      p.isReady = Boolean(p.isBot);
       p.revealedRole = undefined;
       p.revealedFaction = undefined;
       p.eliminationReason = undefined;
       p.eliminatedDay = undefined;
+      p.disconnectedAt = p.isConnected || p.isBot ? null : p.disconnectedAt ?? now;
     }
 
     const playerIds = Array.from(room.players.keys());
@@ -1295,9 +1371,11 @@ export class AfterHoursGameManager {
     room.nightQueue = [];
     room.nightQueueIndex = 0;
     room.nightStepDeadlineAt = null;
+    room.nightSkippedPromptIds = new Set();
     room.nightSilenceIds = new Set();
     room.lastNightSummaryClue = 'The previous night passed without incident.';
     room.votes = new Map();
+    room.abandonedVoterIds = new Set();
     room.lastVoteSummary = undefined;
     room.independentWinners = [];
     room.victory = null;
@@ -1336,7 +1414,9 @@ export class AfterHoursGameManager {
     room.nightQueue = [];
     room.nightQueueIndex = 0;
     room.nightStepDeadlineAt = null;
+    room.nightSkippedPromptIds = new Set();
     room.votes = new Map();
+    room.abandonedVoterIds = new Set();
     room.lastVoteSummary = undefined;
     room.independentWinners = [];
     room.victory = null;
@@ -1351,6 +1431,7 @@ export class AfterHoursGameManager {
       p.revealedFaction = undefined;
       p.eliminationReason = undefined;
       p.eliminatedDay = undefined;
+      p.disconnectedAt = p.isConnected || p.isBot ? null : p.disconnectedAt;
     }
 
     this.pushNarrator(room, buildLobbyNarration(this.nextId('nar'), room.code));
@@ -1508,35 +1589,38 @@ export class AfterHoursGameManager {
       return { ok: true };
     }
 
-    const active = room.nightQueue[room.nightQueueIndex];
-    if (!active || active.actorId !== player.id || active.promptId !== payload.promptId) {
+    const active = room.nightQueue.find(
+      (item) => item.actorId === player.id && item.promptId === payload.promptId
+    );
+    if (!active) {
       return { ok: false, status: 403, error: 'No active night action is assigned to you right now.' };
     }
 
-    if (room.nightStepDeadlineAt && now >= room.nightStepDeadlineAt) {
+    // Shared simultaneous night deadline (inclusive)
+    if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
       return { ok: false, status: 408, error: 'The window for this action has expired.' };
     }
 
-    // Reject duplicate action submissions (including a follow-up submit during the 1.2s skip/confirm privacy beat)
+    const skippedPrompts = this.getNightSkippedPromptIds(room);
     const duplicate = room.nightActions.some(
       (a) =>
         a.nightNumber === room.dayNumber &&
         a.actorId === player.id &&
         a.actionType === active.actionType
     );
-    if (duplicate || room.pendingAdvanceAfterSubmitTimer !== null) {
+    if (duplicate || skippedPrompts.has(active.promptId)) {
       return { ok: false, status: 409, error: 'You have already submitted this action.' };
     }
 
     const rec = room.roles.get(player.id);
     if (!rec) return { ok: false, status: 400, error: 'Role assignment missing.' };
 
-    // Explicit Skip Tonight: never activates, consumes, or records an action; advances the queue.
+    // Explicit Skip Tonight: never activates, consumes, or records an action; keeps shared countdown running.
     if (payload.skip === true) {
       if (payload.targetId !== null) {
         return { ok: false, status: 400, error: 'Cannot specify a target when skipping an action.' };
       }
-      room.pendingAdvanceAfterSubmitTimer = now + 1200;
+      skippedPrompts.add(active.promptId);
       this.emit(room);
       return { ok: true };
     }
@@ -1565,7 +1649,7 @@ export class AfterHoursGameManager {
         return { ok: false, status: 400, error: 'Select a valid target.' };
       }
       // Preserve legacy skip behavior for role abilities omitting `skip` with `targetId: null`
-      room.pendingAdvanceAfterSubmitTimer = now + 1200;
+      skippedPrompts.add(active.promptId);
       this.emit(room);
       return { ok: true };
     }
@@ -1626,9 +1710,7 @@ export class AfterHoursGameManager {
       rec.instinctCardUsed = true;
     }
 
-    // Privacy beat: delay advancing to next queued actor slightly (1.2s)
-    // so response timing cannot betray which player/role acted immediately.
-    room.pendingAdvanceAfterSubmitTimer = now + 1200;
+    // Shared countdown stays active until phaseDeadlineAt — never end night early when everyone submits.
     this.emit(room);
     return { ok: true };
   }
@@ -1646,8 +1728,16 @@ export class AfterHoursGameManager {
     if (room.phase !== 'VOTING') {
       return { ok: false, status: 400, error: 'Voting is not currently open.' };
     }
-    if (room.phaseDeadlineAt && now >= room.phaseDeadlineAt) {
+    if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
       return { ok: false, status: 408, error: 'Voting has closed.' };
+    }
+    const abandoned = this.getAbandonedVoterIds(room);
+    if (abandoned.has(player.id)) {
+      return { ok: false, status: 403, error: 'Your voting eligibility expired while disconnected.' };
+    }
+    // Untimed immutable voting: each eligible player submits strictly ONE unchangeable ballot.
+    if (room.votes.has(player.id)) {
+      return { ok: false, status: 409, error: 'Your vote has already been cast and cannot be changed.' };
     }
 
     if (targetId !== null) {
@@ -1669,14 +1759,58 @@ export class AfterHoursGameManager {
       weight,
     });
 
-    // If all living players have voted, close voting gracefully after 1.5s
-    const aliveCount = Array.from(room.players.values()).filter((p) => p.isAlive).length;
-    if (room.votes.size >= aliveCount && room.phaseDeadlineAt) {
-      room.phaseDeadlineAt = Math.min(room.phaseDeadlineAt, now + 1500);
+    const resolved = this.checkVotingCompletion(room, now);
+    if (!resolved) {
+      this.emit(room);
+    }
+    return { ok: true };
+  }
+
+  private getEligibleVoters(room: ServerRoom): ServerPlayer[] {
+    const abandoned = this.getAbandonedVoterIds(room);
+    return Array.from(room.players.values()).filter(
+      (p) => p.isAlive && !abandoned.has(p.id)
+    );
+  }
+
+  private checkVotingCompletion(room: ServerRoom, now: number): boolean {
+    if (room.phase !== 'VOTING' || room.pause.isPaused) return false;
+    const eligible = this.getEligibleVoters(room);
+    const allCast = eligible.every((p) => room.votes.has(p.id));
+    if (allCast) {
+      this.enterExecution(room, now);
+      return true;
+    }
+    return false;
+  }
+
+  private checkPlayerAbandonmentExpiry(room: ServerRoom, now: number): boolean {
+    if (room.phase !== 'VOTING' || room.pause.isPaused) return false;
+    const abandoned = this.getAbandonedVoterIds(room);
+    let newlyAbandoned = false;
+
+    for (const p of room.players.values()) {
+      if (!p.isAlive || p.isBot) continue;
+      if (room.votes.has(p.id) || abandoned.has(p.id)) continue;
+      if (p.isConnected) {
+        if (p.disconnectedAt !== null) p.disconnectedAt = null;
+        continue;
+      }
+      if (p.disconnectedAt === null || p.disconnectedAt === undefined) continue;
+      if (now - p.disconnectedAt >= this.playerDisconnectGraceMs) {
+        abandoned.add(p.id);
+        newlyAbandoned = true;
+      }
     }
 
-    this.emit(room);
-    return { ok: true };
+    if (newlyAbandoned) {
+      const resolved = this.checkVotingCompletion(room, now);
+      if (!resolved) {
+        this.emit(room);
+      }
+      return true;
+    }
+    return false;
   }
 
   public sendChatMessage(
@@ -1735,6 +1869,11 @@ export class AfterHoursGameManager {
     return { ok: false, status: 400, error: 'This phase advances automatically on the server schedule.' };
   }
 
+  private isImposterChatOpenInPhase(phase: GamePhase): boolean {
+    // Approved rule: Imposter chat opens ONLY starting from NIGHT_INTRO (unavailable in ROLE_ASSIGNMENT / ROLE_BRIEFING).
+    return phase !== 'LOBBY' && phase !== 'ROLE_ASSIGNMENT' && phase !== 'ROLE_BRIEFING';
+  }
+
   private getAllowedReadChatChannels(room: ServerRoom, player: ServerPlayer | null): ChatChannel[] {
     if (!player) {
       // Shared display sees only lobby/public
@@ -1752,7 +1891,8 @@ export class AfterHoursGameManager {
     if (
       rec &&
       ROLE_REGISTRY[rec.roleId].faction === 'imposter' &&
-      room.settings.imposterChatEnabled
+      room.settings.imposterChatEnabled &&
+      this.isImposterChatOpenInPhase(room.phase)
     ) {
       channels.push('imposter');
     }
@@ -1780,7 +1920,8 @@ export class AfterHoursGameManager {
     if (
       rec &&
       ROLE_REGISTRY[rec.roleId].faction === 'imposter' &&
-      room.settings.imposterChatEnabled
+      room.settings.imposterChatEnabled &&
+      this.isImposterChatOpenInPhase(room.phase)
     ) {
       channels.push('imposter');
     }
@@ -1859,70 +2000,66 @@ export class AfterHoursGameManager {
     if (!isMatchActive(room.phase)) return;
     if (room.pause.isPaused) return; // HARD GUARANTEE: nothing ticks while paused!
 
+    if (room.phase === 'ROLE_BRIEFING') {
+      // Advance ONLY once every living eligible human has confirmed ready (no timer, no host override).
+      if (this.areAllBriefingPlayersReady(room)) {
+        this.enterNightIntro(room, now);
+      }
+      return;
+    }
+
     if (room.phase === 'NIGHT_ACTIONS') {
-        const shouldAdvanceStep =
-          (room.pendingAdvanceAfterSubmitTimer && now >= room.pendingAdvanceAfterSubmitTimer) ||
-          (room.nightStepDeadlineAt && now >= room.nightStepDeadlineAt);
-
-        if (shouldAdvanceStep) {
-          room.pendingAdvanceAfterSubmitTimer = null;
-          room.nightQueueIndex += 1;
-          room.nightPulseCounter += 1;
-
-          if (room.nightQueueIndex >= room.nightQueue.length) {
-            this.enterNightResolution(room, now);
-          } else {
-            room.nightStepDeadlineAt = now + room.settings.nightActionDurationSec * 1000;
-            this.pushNarrator(
-              room,
-              buildNeutralNightActionNarration(
-                this.nextId('nar'),
-                room.dayNumber,
-                room.nightPulseCounter
-              )
-            );
-            this.emit(room);
-          }
-        }
-        if (room.phase === 'NIGHT_ACTIONS' && room.pendingAdvanceAfterSubmitTimer === null) {
-          this.processBots(room, now);
-        }
+      // Single shared night countdown: stays active until phaseDeadlineAt even when everyone submits early.
+      if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
+        this.enterNightResolution(room, now);
         return;
       }
-
-      if (room.phaseDeadlineAt && now >= room.phaseDeadlineAt) {
-        switch (room.phase) {
-          case 'ROLE_ASSIGNMENT':
-            this.enterNightIntro(room, now);
-            break;
-          case 'NIGHT_INTRO':
-            this.enterNightActions(room, now);
-            break;
-          case 'MORNING_ANNOUNCEMENT':
-            this.checkVictoryAfterMorning(room, now);
-            break;
-          case 'DISCUSSION':
-            this.enterVoting(room, now);
-            break;
-          case 'VOTING':
-            this.enterExecution(room, now);
-            break;
-          case 'EXECUTION':
-            this.checkVictoryAfterExecution(room, now);
-            break;
-          default:
-            break;
-        }
-      }
-
-      // Run bots strictly AFTER expiration/transition/victory checks complete.
       this.processBots(room, now);
+      return;
+    }
+
+    if (room.phase === 'VOTING') {
+      // Untimed voting: check formal player disconnect abandonment grace expiry and completion.
+      this.checkPlayerAbandonmentExpiry(room, now);
+      if (room.phase === 'VOTING') {
+        this.checkVotingCompletion(room, now);
+      }
+      if (room.phase === 'VOTING') {
+        this.processBots(room, now);
+      }
+      return;
+    }
+
+    if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
+      switch (room.phase) {
+        case 'ROLE_ASSIGNMENT':
+          this.enterRoleBriefing(room, now);
+          break;
+        case 'NIGHT_INTRO':
+          this.enterNightActions(room, now);
+          break;
+        case 'MORNING_ANNOUNCEMENT':
+          this.checkVictoryAfterMorning(room, now);
+          break;
+        case 'DISCUSSION':
+          this.enterVoting(room, now);
+          break;
+        case 'EXECUTION':
+          this.checkVictoryAfterExecution(room, now);
+          break;
+        default:
+          break;
+      }
+    }
+
+    // Run bots strictly AFTER expiration/transition/victory checks complete.
+    this.processBots(room, now);
   }
 
   /**
    * Executes host-controlled QA bot decisions strictly within the existing 500ms tick.
-   * - Never runs when inactive, paused, or during the 1.2s night privacy beat.
-   * - Re-validates phase, active prompt, actor eligibility, and deadline immediately before dispatch.
+   * - Never runs when inactive or paused.
+   * - Supports simultaneous shared-timer NIGHT_ACTIONS and untimed VOTING (phaseDeadlineAt === null).
    * - Distinguishes permanent validation rejections (never retry) from transient errors
    *   (bounded max 2 retries with 500ms -> 1000ms backoff).
    * - Isolates each bot in its own try/catch so one failure never blocks others or humans.
@@ -1942,108 +2079,97 @@ export class AfterHoursGameManager {
     }
 
     if (room.phase === 'NIGHT_ACTIONS') {
-      if (room.pendingAdvanceAfterSubmitTimer !== null) return;
-      const active = room.nightQueue[room.nightQueueIndex];
-      if (!active) return;
-      const bot = room.players.get(active.actorId);
-      if (!bot || !bot.isBot || !bot.isAlive) return;
-
-      const deadlineAt = room.nightStepDeadlineAt;
+      const deadlineAt = room.phaseDeadlineAt;
       if (deadlineAt !== null && now >= deadlineAt) return;
+      const skippedPrompts = this.getNightSkippedPromptIds(room);
 
-      const actionKey = `NIGHT_ACTIONS:${room.dayNumber}:${active.promptId}`;
-      const scheduleKey = `${room.id}:${bot.id}`;
-      let sched = this.botSchedules.get(scheduleKey);
-      if (!sched || sched.actionKey !== actionKey) {
-        const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
-        const delayDraw = drawBotThinkDelayMs(currentRng, 1000, 3000);
-        bot.botRngState = delayDraw.nextRngState;
-        const desiredAt = now + delayDraw.delayMs;
-        const scheduledAt =
-          deadlineAt !== null ? Math.min(desiredAt, Math.max(now, deadlineAt - 1000)) : desiredAt;
-        sched = {
-          actionKey,
-          scheduledAt,
-          status: 'pending',
-          transientAttempts: 0,
-          nextRetryAt: scheduledAt,
-        };
-        this.botSchedules.set(scheduleKey, sched);
-      }
+      const eligibleBotItems = room.nightQueue.filter((item) => {
+        const bot = room.players.get(item.actorId);
+        return Boolean(bot && bot.isBot && bot.isAlive);
+      });
 
-      if (sched.status !== 'pending' || now < sched.nextRetryAt) return;
+      for (const active of eligibleBotItems) {
+        if (room.phase !== 'NIGHT_ACTIONS' || room.pause.isPaused) return;
+        const bot = room.players.get(active.actorId);
+        if (!bot || !bot.isBot || !bot.isAlive) continue;
 
-      try {
-        // Immediate pre-dispatch validation
-        if (
-          room.phase !== 'NIGHT_ACTIONS' ||
-          room.pause.isPaused ||
-          room.pendingAdvanceAfterSubmitTimer !== null ||
-          !bot.isAlive
-        ) {
-          return;
-        }
-        const liveActive = room.nightQueue[room.nightQueueIndex];
-        if (!liveActive || liveActive.actorId !== bot.id || liveActive.promptId !== active.promptId) {
-          sched.status = 'permanent_failed';
-          sched.lastErrorKind = 'permanent';
-          return;
-        }
-        if (room.nightStepDeadlineAt !== null && now >= room.nightStepDeadlineAt) {
-          sched.status = 'permanent_failed';
-          sched.lastErrorKind = 'permanent';
-          return;
-        }
         const alreadySubmitted = room.nightActions.some(
           (a) =>
             a.nightNumber === room.dayNumber &&
             a.actorId === bot.id &&
-            a.actionType === liveActive.actionType
+            a.actionType === active.actionType
         );
-        if (alreadySubmitted) {
-          sched.status = 'completed';
-          return;
+        if (alreadySubmitted || skippedPrompts.has(active.promptId)) continue;
+
+        const actionKey = `NIGHT_ACTIONS:${room.dayNumber}:${active.promptId}`;
+        const scheduleKey = `${room.id}:${bot.id}`;
+        let sched = this.botSchedules.get(scheduleKey);
+        if (!sched || sched.actionKey !== actionKey) {
+          const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
+          const delayDraw = drawBotThinkDelayMs(currentRng, 1000, 3000);
+          bot.botRngState = delayDraw.nextRngState;
+          const desiredAt = now + delayDraw.delayMs;
+          const scheduledAt =
+            deadlineAt !== null ? Math.min(desiredAt, Math.max(now, deadlineAt - 1000)) : desiredAt;
+          sched = {
+            actionKey,
+            scheduledAt,
+            status: 'pending',
+            transientAttempts: 0,
+            nextRetryAt: scheduledAt,
+          };
+          this.botSchedules.set(scheduleKey, sched);
         }
 
-        const obs = buildBotObservation(this.buildClientState(room, bot, false, now));
-        if (!obs || !obs.activePrompt || obs.activePrompt.submitted || obs.activePrompt.promptId !== active.promptId) {
+        if (sched.status !== 'pending' || now < sched.nextRetryAt) continue;
+
+        try {
+          if (room.phase !== 'NIGHT_ACTIONS' || room.pause.isPaused || !bot.isAlive) continue;
+          if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
+            sched.status = 'permanent_failed';
+            sched.lastErrorKind = 'permanent';
+            continue;
+          }
+
+          const obs = buildBotObservation(this.buildClientState(room, bot, false, now));
+          if (!obs || !obs.activePrompt || obs.activePrompt.submitted || obs.activePrompt.promptId !== active.promptId) {
+            sched.status = 'permanent_failed';
+            sched.lastErrorKind = 'permanent';
+            continue;
+          }
+
+          const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
+          const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? 'random', currentRng, now);
+          bot.botRngState = nextRngState;
+
+          if (decision.kind !== 'night_action' || decision.payload.promptId !== active.promptId) {
+            sched.status = 'permanent_failed';
+            sched.lastErrorKind = 'permanent';
+            continue;
+          }
+
+          const result = this.submitNightAction({ room, player: bot, isDisplayMode: false }, decision.payload, now);
+          if (result.ok) {
+            sched.status = 'completed';
+            continue;
+          }
+          if (result.status >= 500) {
+            this.handleTransientBotFailure(sched, now, room.phaseDeadlineAt);
+            continue;
+          }
           sched.status = 'permanent_failed';
           sched.lastErrorKind = 'permanent';
-          return;
+        } catch (err) {
+          console.error(`[Bots] Transient night error for ${bot.name} in ${room.code}:`, err instanceof Error ? err.message : String(err));
+          this.handleTransientBotFailure(sched, now, room.phaseDeadlineAt);
         }
-
-        const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
-        const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? 'random', currentRng, now);
-        bot.botRngState = nextRngState;
-
-        if (decision.kind !== 'night_action' || decision.payload.promptId !== active.promptId) {
-          sched.status = 'permanent_failed';
-          sched.lastErrorKind = 'permanent';
-          return;
-        }
-
-        const result = this.submitNightAction({ room, player: bot, isDisplayMode: false }, decision.payload, now);
-        if (result.ok) {
-          sched.status = 'completed';
-          return;
-        }
-        if (result.status >= 500) {
-          this.handleTransientBotFailure(sched, now, room.nightStepDeadlineAt);
-          return;
-        }
-        // Permanent validation/auth/stale/deadline rejection — NEVER retry
-        sched.status = 'permanent_failed';
-        sched.lastErrorKind = 'permanent';
-      } catch (err) {
-        console.error(`[Bots] Transient night error for ${bot.name} in ${room.code}:`, err instanceof Error ? err.message : String(err));
-        this.handleTransientBotFailure(sched, now, room.nightStepDeadlineAt);
       }
       return;
     }
 
-    // VOTING phase
+    // VOTING phase — supports UNTIMED voting (phaseDeadlineAt === null) without freezing bots!
     const initialDeadlineAt = room.phaseDeadlineAt;
-    if (initialDeadlineAt === null || now >= initialDeadlineAt) return;
+    if (initialDeadlineAt !== null && now >= initialDeadlineAt) return;
 
     const livingBots = Array.from(room.players.values())
       .filter((p) => p.isBot && p.isAlive)
@@ -2052,7 +2178,7 @@ export class AfterHoursGameManager {
     for (const bot of livingBots) {
       if (room.phase !== 'VOTING' || room.pause.isPaused) return;
       const liveDeadline = room.phaseDeadlineAt;
-      if (liveDeadline === null || now >= liveDeadline) return;
+      if (liveDeadline !== null && now >= liveDeadline) return;
 
       const actionKey = `VOTING:${room.dayNumber}:vote`;
       const scheduleKey = `${room.id}:${bot.id}`;
@@ -2062,7 +2188,8 @@ export class AfterHoursGameManager {
         const delayDraw = drawBotThinkDelayMs(currentRng, 2000, 6000);
         bot.botRngState = delayDraw.nextRngState;
         const desiredAt = now + delayDraw.delayMs;
-        const scheduledAt = Math.min(desiredAt, Math.max(now, liveDeadline - 1000));
+        const scheduledAt =
+          liveDeadline !== null ? Math.min(desiredAt, Math.max(now, liveDeadline - 1000)) : desiredAt;
         sched = {
           actionKey,
           scheduledAt,
@@ -2076,9 +2203,8 @@ export class AfterHoursGameManager {
       if (sched.status !== 'pending' || now < sched.nextRetryAt) continue;
 
       try {
-        // Immediate pre-dispatch validation (including updated compressed deadline from earlier votes)
         if (room.phase !== 'VOTING' || room.pause.isPaused || !bot.isAlive) continue;
-        if (room.phaseDeadlineAt === null || now >= room.phaseDeadlineAt) continue;
+        if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) continue;
         if (room.votes.has(bot.id)) {
           sched.status = 'completed';
           continue;
@@ -2140,6 +2266,24 @@ export class AfterHoursGameManager {
     sched.nextRetryAt = nextRetryAt;
   }
 
+  private enterRoleBriefing(room: ServerRoom, now: number): void {
+    assertTransition(room.phase, 'ROLE_BRIEFING');
+    room.phase = 'ROLE_BRIEFING';
+    room.dayNumber = 1; // Approved decision #5
+    room.phaseStartedAt = now;
+    room.phaseDeadlineAt = null; // Untimed: waits until all eligible humans confirm ready
+    room.nightStepDeadlineAt = null;
+    for (const p of room.players.values()) {
+      p.isReady = Boolean(p.isBot);
+    }
+    this.pushNarrator(room, buildRoleBriefingNarration(this.nextId('nar')));
+    if (this.areAllBriefingPlayersReady(room)) {
+      this.enterNightIntro(room, now);
+      return;
+    }
+    this.emit(room);
+  }
+
   private enterNightIntro(room: ServerRoom, now: number): void {
     assertTransition(room.phase, 'NIGHT_INTRO');
     room.phase = 'NIGHT_INTRO';
@@ -2147,6 +2291,7 @@ export class AfterHoursGameManager {
     room.phaseDeadlineAt = now + room.settings.nightIntroDurationSec * 1000;
     room.nightActions = [];
     room.nightSilenceIds = new Set();
+    room.nightSkippedPromptIds = new Set();
     room.cameFromMorning = false;
     this.pushNarrator(room, buildNightIntroNarration(this.nextId('nar'), room.dayNumber));
     this.emit(room);
@@ -2160,16 +2305,11 @@ export class AfterHoursGameManager {
     room.nightQueueIndex = 0;
     room.nightPulseCounter += 1;
     room.pendingAdvanceAfterSubmitTimer = null;
+    room.nightSkippedPromptIds = new Set();
 
-    if (room.nightQueue.length === 0) {
-      this.enterNightResolution(room, now);
-      return;
-    }
-
-    const totalEstimateMs =
-      room.nightQueue.length * room.settings.nightActionDurationSec * 1000;
-    room.phaseDeadlineAt = now + totalEstimateMs;
-    room.nightStepDeadlineAt = now + room.settings.nightActionDurationSec * 1000;
+    // Single shared night countdown — remains active even if everyone submits early or zero actors exist.
+    room.phaseDeadlineAt = now + room.settings.nightActionDurationSec * 1000;
+    room.nightStepDeadlineAt = null;
 
     this.pushNarrator(
       room,
@@ -2267,11 +2407,20 @@ export class AfterHoursGameManager {
       buildMorningAnnouncementNarration(
         this.nextId('nar'),
         room.dayNumber,
-        resolution.deaths.map((d) => ({
-          name: d.playerName,
-          revealedRoleName: d.revealedRoleName,
-          reason: d.reason,
-        }))
+        resolution.deaths.map((d) => {
+          const rec = room.roles.get(d.playerId);
+          // Trigger strictly for direct Assassin night attacks on explicit significant Crew roles (NOT bodyguard sacrifice).
+          const significance: 'standard' | 'key_crew_loss' =
+            d.reason === 'night_attack' && isSignificantCrewRole(rec?.roleId)
+              ? 'key_crew_loss'
+              : 'standard';
+          return {
+            name: d.playerName,
+            revealedRoleName: d.revealedRoleName,
+            reason: d.reason,
+            significance,
+          };
+        })
       )
     );
     this.emit(room);
@@ -2309,8 +2458,10 @@ export class AfterHoursGameManager {
     assertTransition(room.phase, 'VOTING');
     room.phase = 'VOTING';
     room.phaseStartedAt = now;
-    room.phaseDeadlineAt = now + room.settings.votingDurationSec * 1000;
+    // Untimed voting: strictly null deadline; closes once all eligible non-abandoned voters submit.
+    room.phaseDeadlineAt = null;
     room.votes = new Map();
+    room.abandonedVoterIds = new Set();
     room.lastVoteSummary = undefined;
     this.pushNarrator(room, buildVotingNarration(this.nextId('nar'), room.dayNumber));
     this.emit(room);
@@ -2484,7 +2635,7 @@ export class AfterHoursGameManager {
     this.emit(room);
   }
 
-  private toPublicPlayer(p: ServerPlayer): PublicPlayer {
+  private toPublicPlayer(p: ServerPlayer, room?: ServerRoom): PublicPlayer {
     const pub: PublicPlayer = {
       id: p.id,
       name: p.name,
@@ -2504,6 +2655,12 @@ export class AfterHoursGameManager {
       pub.isBot = true;
       pub.botProfile = p.botProfile ?? 'random';
     }
+    if (room?.phase === 'ROLE_BRIEFING') {
+      pub.briefingReady = p.isBot ? true : p.isReady;
+    }
+    if (room?.phase === 'VOTING' && room.abandonedVoterIds?.has(p.id)) {
+      pub.votingAbandoned = true;
+    }
     return pub;
   }
 
@@ -2519,9 +2676,9 @@ export class AfterHoursGameManager {
   ): ClientGameState {
     const players = Array.from(room.players.values())
       .sort((a, b) => a.seatIndex - b.seatIndex)
-      .map((p) => this.toPublicPlayer(p));
+      .map((p) => this.toPublicPlayer(p, room));
 
-    const self = player ? this.toPublicPlayer(player) : null;
+    const self = player ? this.toPublicPlayer(player, room) : null;
 
     // Private role ONLY for self, NEVER in Lobby, NEVER for Display mode, NEVER for other players
     let privateRole: PrivateRolePayload | null = null;
@@ -2577,7 +2734,7 @@ export class AfterHoursGameManager {
       }
     }
 
-    // Active private night prompt ONLY for the currently queued actor
+    // Simultaneous private night prompts for ALL eligible living actors during NIGHT_ACTIONS
     let activePrompt: PrivateActionPrompt | null = null;
     if (
       player &&
@@ -2586,8 +2743,8 @@ export class AfterHoursGameManager {
       room.phase === 'NIGHT_ACTIONS' &&
       !room.pause.isPaused
     ) {
-      const current = room.nightQueue[room.nightQueueIndex];
-      if (current && current.actorId === player.id) {
+      const current = room.nightQueue.find((q) => q.actorId === player.id);
+      if (current) {
         const rec = room.roles.get(player.id);
         if (rec) {
           const alreadySubmitted = room.nightActions.find(
@@ -2596,6 +2753,7 @@ export class AfterHoursGameManager {
               a.actorId === player.id &&
               a.actionType === current.actionType
           );
+          const alreadySkipped = Boolean(room.nightSkippedPromptIds?.has(current.promptId));
 
           if (current.actionType === 'role_ability') {
             const def = ROLE_REGISTRY[rec.roleId];
@@ -2617,11 +2775,11 @@ export class AfterHoursGameManager {
               roleId: rec.roleId,
               title: def.abilityName,
               instruction: def.abilityDescription,
-              deadlineAt: room.nightStepDeadlineAt,
+              deadlineAt: room.phaseDeadlineAt,
               eligibleTargets,
               requiresTarget: def.targetRequirement !== 'none',
               allowsSkip: true,
-              submitted: Boolean(alreadySubmitted || room.pendingAdvanceAfterSubmitTimer !== null),
+              submitted: Boolean(alreadySubmitted || alreadySkipped),
               submittedTargetId: alreadySubmitted?.targetId ?? null,
             };
           } else if (current.actionType === 'instinct_card' && rec.instinctCardId) {
@@ -2640,12 +2798,12 @@ export class AfterHoursGameManager {
               instinctCardId: card.id,
               title: `Instinct Card · ${card.name}`,
               instruction: card.description,
-              deadlineAt: room.nightStepDeadlineAt,
+              deadlineAt: room.phaseDeadlineAt,
               eligibleTargets,
               requiresTarget: card.requiresTarget,
               allowsSkip: true,
               allowMessage: card.id === 'anonymous_tip',
-              submitted: Boolean(alreadySubmitted || room.pendingAdvanceAfterSubmitTimer !== null),
+              submitted: Boolean(alreadySubmitted || alreadySkipped),
               submittedTargetId: alreadySubmitted?.targetId ?? null,
             };
           }
@@ -2684,15 +2842,18 @@ export class AfterHoursGameManager {
     // Secret voting status (NEVER reveals who voted for whom)
     let voteStatus: VoteStatusDTO | null = null;
     if (room.phase === 'VOTING' || room.phase === 'EXECUTION' || room.phase === 'GAME_OVER') {
-      const aliveCount = Array.from(room.players.values()).filter((p) => p.isAlive).length;
+      const abandonedCount = room.abandonedVoterIds?.size ?? 0;
+      const eligibleVotersCount = this.getEligibleVoters(room).length;
       const myVote = player ? room.votes.get(player.id) : undefined;
       const rec = player ? room.roles.get(player.id) : undefined;
+      const playerAbandoned = Boolean(player && room.abandonedVoterIds?.has(player.id));
       voteStatus = {
-        votingOpen: room.phase === 'VOTING' && !room.pause.isPaused,
+        votingOpen: room.phase === 'VOTING' && !room.pause.isPaused && !playerAbandoned,
         myVoteTargetId: myVote?.targetId ?? null,
         hasVoted: Boolean(myVote),
         votesCastCount: room.votes.size,
-        eligibleVotersCount: aliveCount,
+        eligibleVotersCount,
+        abandonedVotersCount: abandonedCount,
         voteWeight: rec ? ROLE_REGISTRY[rec.roleId].voteWeight : 1,
         tallySummary: room.phase !== 'VOTING' ? room.lastVoteSummary : undefined,
       };

@@ -9,55 +9,55 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | Phase | Scope | Status | Gate |
 | --- | --- | --- | --- |
 | **Phase 1** | Establish coding-loop workflow, compatibility assessment, reusable docs, and read-only verification | **COMPLETE (approved)** | Approved prior to Phase 2 |
-| **Phase 2** | Host-Controlled Bot Players (strict allowlist observation, advancing RNG, scheduler/retry guards, QA persistence isolation, host-only API/UI, tests, `removeBot()` compensating recovery correction, audit) | **COMPLETE (local verification & audit passed)** | Ready for human push/deploy review |
+| **Phase 2** | Host-Controlled Bot Players (strict allowlist observation, advancing RNG, scheduler/retry guards, QA persistence isolation, host-only API/UI, tests, `removeBot()` compensating recovery correction, audit) | **COMPLETE (local verification & audit passed)** | Present in baseline `eb51baa` |
+| **Stages 1–6** | Mobile sync & sealed role card, `ROLE_BRIEFING` phase & Imposter chat gate, simultaneous shared night timer & key crew loss teaser, untimed immutable voting & 60s abandonment grace & bot fix, hybrid EN/FIL narrator & audio architecture, regression verification | **COMPLETE (local verification passed)** | Ready for human review; NOT pushed/deployed |
 
 ---
 
 ## Environment Facts
 - **Runtime:** Google AI Studio Build (React 19 + Vite + Express + `ws` + TypeScript).
-- **Local Git metadata:** Absent in `/app/applet` (`git status` fails with `fatal: not a git repository`); perform `git diff` / commits / pushes in your external Git checkout.
+- **Local Git baseline:** `main` HEAD = `eb51baad1649d601fecfef242ac3c8171a4d045f` (local changes uncommitted; nothing pushed/deployed). Pre-existing container-generated `bun.lock` left untouched.
 - **Formal skill loading:** Not supported for custom user skills in Google AI Studio Build. Use `AGENTS.md` + `docs/coding-loop/*.md`.
-- **Hosting architecture:** Split Vercel (`dist/`) + Render/Railway single instance (`node server.js`) + Supabase PostgreSQL (`supabase/migrations/001`–`003`).
+- **Hosting architecture:** Split Vercel (`dist/`) + Render/Railway single instance (`node server.js`) + Supabase PostgreSQL (`supabase/migrations/001`–`003`, zero new migrations).
 
 ---
 
-## Last Verified Snapshot (Phase 2 Final Targeted Correction)
-Verified locally after `removeBot()` compensating recovery fix:
-- `npm test` (`tsx tests/runAllTests.ts`): **40/40 suites passed** (30 existing + 10 bot suites including the new `removeBot()` persistence consistency regression suite).
-- `npm run lint` (`tsc --noEmit`): **0 errors**.
-- `npm run build` (`vite build` + `esbuild server.ts` → `server.js`): **passed** (`dist/` built in 1.82s, `server.js` 221.4kb built in 56ms).
-- `server.js` parity & read-only Checker inspection: **passed** (all 3 compensating recovery strings present in rebuilt `server.js`; delete-before-metadata ordering and recovery orphan scrubbing verified).
-- Live production (Vercel + Render + Supabase): **not verified / not deployed**.
+## Last Verified Snapshot (Final Pre-Push Audit)
+Verified locally after final pre-push audit fixes (`recoverFromPersistence()` and `leaveRoom()` initializing `disconnectedAt` to prevent untimed `VOTING` deadlocks, and `ROLE_BRIEFING` enforcing pause freeze on `setReady()`):
+- `npx tsc --noEmit`: **0 errors**.
+- `npm test` (`tsx tests/runAllTests.ts`): **48/48 suites passed** (30 updated/existing + 10 bot suites + 8 `tests/stageUpdates.test.ts` suites).
+- `npm run build` (`vite build` + `esbuild server.ts` → `server.js`): **passed** (`dist/` built in 929ms, `server.js` 229.5kb built in 21ms).
+- `server.js` parity check: verified `ROLE_BRIEFING`, `DEFAULT_PLAYER_DISCONNECT_GRACE_MS`, `SIGNIFICANT_CREW_ROLES`, `votingAbandoned`, `The window for this action has expired.`, `compensating restore failed for bot`, `isImposterChatOpenInPhase`, `checkPlayerAbandonmentExpiry`, and audit fixes.
+- Client secret scan: **0** occurrences of `SUPABASE_SECRET_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `VITE_SUPABASE_SECRET`, or `VITE_SUPABASE_SERVICE_ROLE` in `src/`.
+- Real browser / mobile Safari WebView / multi-client live gameplay: **NOT VERIFIED** (no Chromium/Playwright binary available in container).
+- Live production (Vercel + Render + Supabase): **NOT VERIFIED / NOT DEPLOYED**.
+- Audio recordings (`public/audio/{en,fil}/`): **0 bundled files**; all 23 manifest entries remain honestly marked `status: 'pending_recording'`.
 
 ---
 
 ## Locked Invariants (Do Not Break)
-- `game/engine/stateMachine.ts`: `EXECUTION → VICTORY_CHECK`, `MORNING_ANNOUNCEMENT → VICTORY_CHECK`, `VICTORY_CHECK → GAME_OVER | NIGHT_INTRO | DISCUSSION`.
+- `game/engine/stateMachine.ts`: `ROLE_ASSIGNMENT → ROLE_BRIEFING → NIGHT_INTRO`; `EXECUTION → VICTORY_CHECK`, `MORNING_ANNOUNCEMENT → VICTORY_CHECK`, `VICTORY_CHECK → GAME_OVER | NIGHT_INTRO | DISCUSSION`.
 - `server/gameManager.ts`:
-  - `checkVictoryAfterMorning`, `checkVictoryAfterExecution`, and `finalizeGameOver` route synchronously through `VICTORY_CHECK` with `assertTransition(...)`.
-  - `submitNightAction` enforces explicit `skip: false` for confirming no-target instinct cards and `skip: true` for Skip Tonight (no action recorded, no card/cooldown consumed, 1.2s privacy beat blocks follow-up duplicates).
-  - `enterNightResolution` uses shallow-copied `rolesForResolution` without mutating `room.roles`.
-  - Inclusive deadline checks (`now >= deadline`) in both `submitNightAction` and `submitVote`.
-  - Voting privacy: `buildClientState` exposes only own ballot, counts, weight, and post-voting `tallySummary`.
-  - Bot safety: strict allowlist `BotObservation`, advancing Mulberry32 `botRngState`, bots excluded from `authenticateToken`, `transferHost`, `checkHostGraceExpiry`, `migrateHostDeterministically`, and `sendChatMessage`; permanent `hasBotParticipants` / `qa_bot_match` latch prevents `match_history` upsert and archive/stats writes.
-- `src/pages/GamePage.tsx`: per-scope `inFlightActionsRef` (`Set<string>`) and `busyScopes`; Save to Archive hidden on QA bot matches.
-- `src/App.tsx`: stale night-action and closed-voting rejections call `refreshAuthoritativeState()` via `next.revision >= prev.revision` without retrying or auto-submitting.
-- Security: no `SUPABASE_SECRET_KEY` / `SUPABASE_SERVICE_ROLE_KEY` in `src/` or `VITE_*` variables; migrations `001`–`003` unchanged; zero new npm dependencies.
+  - `ROLE_BRIEFING` uses `dayNumber = 1`, `phaseDeadlineAt = null`, bots auto-ready, self-only human readiness, no host force-ready or force-advance.
+  - `isImposterChatOpenInPhase()` blocks Imposter chat (read + write) in `LOBBY`, `ROLE_ASSIGNMENT`, and `ROLE_BRIEFING`; opens starting at `NIGHT_INTRO`.
+  - Simultaneous shared night timer (`room.phaseDeadlineAt`, `room.nightStepDeadlineAt = null`) stays active even when every actor submits early; `submitNightAction` preserves explicit `skip: false` vs `skip: true` and uses exact `The window for this action has expired.` message for client `isStaleNightActionError()` parity.
+  - `recoverFromPersistence()` grants a 10s shared grace window for overdue non-paused `NIGHT_ACTIONS` rooms.
+  - `enterNightResolution` uses shallow-copied `rolesForResolution` without mutating `room.roles`; `keyCrewLoss` triggers strictly on `d.reason === 'night_attack' && isSignificantCrewRole(rec?.roleId)`.
+  - Untimed immutable voting (`phaseDeadlineAt = null`, `409 Conflict` on change, manual `Abstain` preserved, `DEFAULT_PLAYER_DISCONNECT_GRACE_MS = 60_000` formal abandonment with no auto-abstain, bots vote cleanly when `phaseDeadlineAt === null`).
+  - Bot safety: strict allowlist `BotObservation`, advancing Mulberry32 `botRngState`, bots excluded from auth/host/chat; permanent `hasBotParticipants` / `qa_bot_match` latch persists across `restartToLobby()`.
+- `src/components/roles/PrivateRoleCard.tsx`: WebKit-safe 3D card (`overflow-hidden`/`overflow-y-auto` moved onto inner children off `.backface-hidden`, `visibility`/`pointerEvents`/`aria-hidden` gating, secret content unmounted when concealed, `inlineMode` on desktop `ROLE_BRIEFING`).
+- `src/services/audio.ts`: silent graceful fallback for pending assets, event-ID deduplication (`seedPlayedEvents`), no live AI voice generation, no robotic browser TTS.
+- Security: no privileged Supabase keys in `src/` or `VITE_*`; migrations `001`–`003` unchanged; zero new npm dependencies.
 
 ---
 
-## Known Non-Blocking Risks (Carried Forward)
-1. **Pause during 1.2s post-skip privacy beat (`server/gameManager.ts`)**: `pauseGame()` clears `pendingAdvanceAfterSubmitTimer = null`.
-2. **Pre-existing idempotency ordering (`server/gameManager.ts`)**: `recordIdempotency()` runs before active-actor, prompt ID, and deadline checks when an `idempotencyKey` is supplied.
-3. **Unused `'archive'` scope in `src/pages/GamePage.tsx`**: Save to Archive relies on `archivedSaved` instead of calling `runAction('archive', ...)`.
-4. **Non-transactional `removeBot()` DB cleanup (`server/gameManager.ts`) — mitigated by compensating recovery**: `deleteLobbyPlayerStrict()` and `persistRoomStrict()` still run sequentially without a SQL transaction (zero-migration constraint). Delete-first ordering ensures recovery never resurrects a deleted bot as a human player; if snapshot persistence fails, compensating recovery calls `persistRoomStrict(room)` to restore both `room_players` and `rooms.settings.qa_bots` with exact bot metadata (`profile`, `seed`, `rngState`). **Residual limitation:** if both snapshot persistence and compensating recovery fail, the DB retains an orphaned `qa_bots` key until the next snapshot write or server recovery scrubs it, while memory, UI, and `room_players` stay aligned on the committed deletion.
-5. **Permanent `qa_bot_match` latch on reused `sessionId`**: Because `restartToLobby()` preserves `room.sessionId`, any room that starts a bot match stays permanently non-archivable; create a fresh room for archivable human matches.
-6. **Crash between RNG draw and async snapshot save**: May replay one step's RNG draw on restart; gameplay duplicates remain blocked by `nightActions`/`votes` checks.
-7. **Live HTTP `POST /api/archive/save` `403` for QA bots**: Verified via `inMemoryStore` test, `supabaseStore` mock test, and code inspection of `server.ts`; live HTTP auth-verified check requires a Supabase Auth JWT not configured in local tests.
-8. **No local `.git` history**: Always review `git status` and `git diff` in your Git repo before pushing.
+## Known Non-Blocking Risks & Open Items
+1. **Unrecorded narrator audio assets:** Record/commission and encode EN + FIL clips listed in `docs/audio/AUDIO_MANIFEST.md`, place under `public/audio/{en,fil}/`, and flip manifest entries to `status: 'ready'` after listening QA.
+2. **Real-browser & multi-client verification pending:** Run manual iOS Safari, Android Chrome, desktop, and 6+ client walkthroughs (including role-card flip bleed, background/foreground reconnect, shared night timer, untimed voting abandonment grace, and EN/FIL captions) before release.
+3. **Carried-forward items:** non-transactional `removeBot()` DB cleanup (mitigated by delete-first + compensating recovery), permanent `qa_bot_match` latch on reused `sessionId`, pre-existing `recordIdempotency()` ordering, unused `'archive'` scope in `src/pages/GamePage.tsx`, and live HTTP `POST /api/archive/save` `403` check requiring a Supabase Auth JWT.
 
 ---
 
-## Next Action (Waiting for Approval)
-- Human reviews the Phase 2 final targeted correction report and decides whether to commit/push/deploy from the external Git checkout.
-- No commit, push, or deployment has occurred.
+## Next Action (Waiting for Human Review)
+- Human reviews uncommitted local diff (leave pre-existing `bun.lock` untouched), runs live browser/mobile QA on preview or staging, supplies EN/FIL audio assets when ready, and decides when to commit/push/deploy.
+- Nothing has been pushed, deployed, or modified in production.

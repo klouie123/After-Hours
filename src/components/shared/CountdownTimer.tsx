@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { audioEngine } from '../../services/audio.ts';
 
 export function useServerCountdown(
@@ -6,7 +6,8 @@ export function useServerCountdown(
   serverTime: number,
   isPaused: boolean,
   pausedRemainingMs: number | null,
-  tickSound = false
+  tickSound = false,
+  onExpire?: (deadlineAt: number) => void
 ): number | null {
   const [remainingMs, setRemainingMs] = useState<number | null>(() => {
     if (isPaused) return pausedRemainingMs;
@@ -14,12 +15,17 @@ export function useServerCountdown(
     return Math.max(0, deadlineAt - serverTime);
   });
 
+  const onExpireRef = useRef(onExpire);
+  onExpireRef.current = onExpire;
+  const firedDeadlineRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (isPaused) {
       setRemainingMs(pausedRemainingMs);
       return;
     }
     if (!deadlineAt) {
+      firedDeadlineRef.current = null;
       setRemainingMs(null);
       return;
     }
@@ -32,6 +38,10 @@ export function useServerCountdown(
       const serverNow = Date.now() + offset;
       const ms = Math.max(0, deadlineAt - serverNow);
       setRemainingMs(ms);
+      if (ms === 0 && firedDeadlineRef.current !== deadlineAt) {
+        firedDeadlineRef.current = deadlineAt;
+        onExpireRef.current?.(deadlineAt);
+      }
       const sec = Math.ceil(ms / 1000);
       if (tickSound && sec > 0 && sec <= 5 && sec !== lastSec) {
         audioEngine.playTick();

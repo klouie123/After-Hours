@@ -33,6 +33,7 @@ type SidePanelTab = 'chat' | 'players' | 'role';
 const PHASE_LABELS: Record<GamePhase, string> = {
   LOBBY: 'Lobby',
   ROLE_ASSIGNMENT: 'Identity Assignment',
+  ROLE_BRIEFING: 'Role Briefing',
   NIGHT_INTRO: 'Nightfall',
   NIGHT_ACTIONS: 'Night',
   NIGHT_RESOLUTION: 'Resolving Night',
@@ -48,10 +49,12 @@ export function GamePage({
   state,
   connectionStatus,
   onRetryConnection,
+  onPhaseDeadlineExpired,
   onPause,
   onResume,
   onSubmitAction,
   onVote,
+  onBriefingReady,
   onSendChat,
   onAdvance,
   onRestart,
@@ -64,6 +67,7 @@ export function GamePage({
   state: ClientGameState;
   connectionStatus: ConnectionStatus;
   onRetryConnection?: () => Promise<void>;
+  onPhaseDeadlineExpired?: (deadlineAt: number, phase: GamePhase) => void;
   onPause: () => Promise<void>;
   onResume: () => Promise<void>;
   onSubmitAction: (
@@ -73,6 +77,7 @@ export function GamePage({
     skip?: boolean
   ) => Promise<void>;
   onVote: (targetId: string | null) => Promise<void>;
+  onBriefingReady?: () => Promise<void>;
   onSendChat: (channel: ChatChannel, body: string) => Promise<void>;
   onAdvance: () => Promise<void>;
   onRestart: () => Promise<void>;
@@ -95,19 +100,36 @@ export function GamePage({
 
   const prevPhaseRef = useRef<GamePhase>(state.phase);
   const prevPausedRef = useRef<boolean>(state.pause.isPaused);
+  const prevPromptIdRef = useRef<string | null>(state.activePrompt?.promptId ?? null);
+  const seededHistoryRef = useRef(false);
+
+  // Seed historical narrator event IDs once on mount/reconnect so past lines never replay audio.
+  useEffect(() => {
+    if (seededHistoryRef.current) return;
+    seededHistoryRef.current = true;
+    const prior = state.narratorHistory.filter((ev) => ev.id !== state.narrator.id);
+    audioEngine.seedPlayedEvents(prior);
+  }, [state.narratorHistory, state.narrator.id]);
 
   const remainingMs = useServerCountdown(
     state.phaseDeadlineAt,
     state.serverTime,
     state.pause.isPaused,
     state.pause.pausedRemainingMs,
-    state.phase === 'VOTING'
+    state.phase === 'NIGHT_ACTIONS' || state.phase === 'DISCUSSION',
+    (expiredAt) => {
+      onPhaseDeadlineExpired?.(expiredAt, state.phase);
+    }
   );
 
-  // Neutral audio feedback on phase / pause changes (never role-specific!)
+  // Neutral audio feedback & adaptive atmosphere on phase / pause changes (never role-specific!)
   useEffect(() => {
     audioEngine.setMuted(muted);
   }, [muted]);
+
+  useEffect(() => {
+    audioEngine.applyPhaseAtmosphere(state.phase, state.pause.isPaused);
+  }, [state.phase, state.pause.isPaused]);
 
   useEffect(() => {
     if (prevPausedRef.current !== state.pause.isPaused) {
@@ -117,11 +139,38 @@ export function GamePage({
       prevPhaseRef.current = state.phase;
       if (state.phase === 'GAME_OVER' || state.phase === 'MORNING_ANNOUNCEMENT') {
         audioEngine.playRevealChord();
+      } else if (state.phase === 'EXECUTION') {
+        audioEngine.playExecutionImpact();
       } else {
         audioEngine.playNeutralTransition();
       }
+      // Gently bring mobile players back to Story when VOTING or ROLE_BRIEFING opens (unless typing)
+      if (state.phase === 'VOTING' || state.phase === 'ROLE_BRIEFING') {
+        const activeEl = document.activeElement;
+        const isTyping =
+          activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
+        if (!isTyping) {
+          setIsRoleRevealed(false);
+          setMobileTab('story');
+        }
+      }
     }
   }, [state.phase, state.pause.isPaused]);
+
+  useEffect(() => {
+    const nextPromptId = state.activePrompt && !state.activePrompt.submitted
+      ? state.activePrompt.promptId
+      : null;
+    if (nextPromptId && nextPromptId !== prevPromptIdRef.current) {
+      const activeEl = document.activeElement;
+      const isTyping =
+        activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
+      if (!isTyping) {
+        setMobileTab('story');
+      }
+    }
+    prevPromptIdRef.current = nextPromptId;
+  }, [state.activePrompt]);
 
   // Mandatory privacy rule: re-conceal role card whenever switching away from Role view or backgrounding page
   const switchMobileTab = (next: MobileTab) => {
@@ -403,6 +452,74 @@ export function GamePage({
             />
           )}
 
+          {/* Dedicated ROLE_BRIEFING view: desktop inline (no flip needed), mobile sealed flip card */}
+          {state.phase === 'ROLE_BRIEFING' && state.privateRole && (() => {
+            const eligibleHumans = state.players.filter((p) => p.isAlive && !p.isBot);
+            const readyCount = eligibleHumans.filter((p) => p.briefingReady || p.isReady).length;
+            const myReady = Boolean(state.self?.briefingReady || state.self?.isReady);
+            return (
+              <section className="space-y-4">
+                <div className="bg-[#18181D] border border-[#C9A45C]/35 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <p className="text-sm font-medium text-[#F0EDE6]">
+                      Private Role Briefing · {readyCount} of {eligibleHumans.length} guests ready
+                    </p>
+                    <p className="text-xs text-[#9B968B]">
+                      Review your role, ability, and objective carefully. The first night starts once every guest confirms ready.
+                    </p>
+                  </div>
+                  {state.self?.isAlive && (
+                    <button
+                      type="button"
+                      disabled={myReady || isBusy('briefingReady')}
+                      onClick={() => {
+                        audioEngine.unlock();
+                        if (onBriefingReady) {
+                          void runAction('briefingReady', onBriefingReady);
+                        }
+                      }}
+                      className={`min-h-[46px] px-5 py-2.5 rounded-lg font-semibold text-xs whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 transition-colors ${
+                        myReady
+                          ? 'bg-[#C9A45C]/20 text-[#DFD0AE] border border-[#C9A45C]/40 cursor-default'
+                          : 'bg-[#C9A45C] text-[#0A0A0C] hover:bg-[#DFD0AE]'
+                      }`}
+                    >
+                      {myReady ? (
+                        <>
+                          <Check className="w-4 h-4" />
+                          <span>Ready — Waiting for Others</span>
+                        </>
+                      ) : isBusy('briefingReady') ? (
+                        <span>Confirming...</span>
+                      ) : (
+                        <span>I&apos;m Ready</span>
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {/* Desktop: accessible unified panel without flipping */}
+                <div className="hidden md:block">
+                  <PrivateRoleCard
+                    role={state.privateRole}
+                    revealed={true}
+                    onToggleReveal={setIsRoleRevealed}
+                    inlineMode={true}
+                  />
+                </div>
+
+                {/* Mobile: sealed tap-to-reveal card */}
+                <div className="md:hidden">
+                  <PrivateRoleCard
+                    role={state.privateRole}
+                    revealed={isRoleRevealed}
+                    onToggleReveal={setIsRoleRevealed}
+                  />
+                </div>
+              </section>
+            );
+          })()}
+
           {/* Quick reminder to check role card during ROLE_ASSIGNMENT */}
           {state.phase === 'ROLE_ASSIGNMENT' && (
             <div className="bg-[#18181D] border border-[#C9A45C]/30 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -662,10 +779,24 @@ export function GamePage({
         aria-label="Primary game navigation"
       >
         {[
-          { id: 'story' as const, label: 'Story', icon: BookOpen },
-          { id: 'role' as const, label: 'Role', icon: EyeOff },
-          { id: 'chat' as const, label: 'Chat', icon: MessageSquare },
-          { id: 'players' as const, label: 'Players', icon: Users },
+          {
+            id: 'story' as const,
+            label: 'Story',
+            icon: BookOpen,
+            badge: Boolean(
+              (state.activePrompt && !state.activePrompt.submitted) ||
+                (state.phase === 'VOTING' &&
+                  state.self?.isAlive &&
+                  state.voteStatus?.votingOpen &&
+                  !state.voteStatus.hasVoted) ||
+                (state.phase === 'ROLE_BRIEFING' &&
+                  state.self?.isAlive &&
+                  !(state.self.briefingReady || state.self.isReady))
+            ),
+          },
+          { id: 'role' as const, label: 'Role', icon: EyeOff, badge: false },
+          { id: 'chat' as const, label: 'Chat', icon: MessageSquare, badge: false },
+          { id: 'players' as const, label: 'Players', icon: Users, badge: false },
         ].map((item) => {
           const Icon = item.icon;
           const active = mobileTab === item.id;
@@ -674,11 +805,19 @@ export function GamePage({
               key={item.id}
               type="button"
               onClick={() => switchMobileTab(item.id)}
-              className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors ${
+              className={`relative min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors ${
                 active ? 'text-[#C9A45C]' : 'text-[#9B968B]'
               }`}
             >
-              <Icon className="w-5 h-5" strokeWidth={active ? 2 : 1.6} />
+              <span className="relative">
+                <Icon className="w-5 h-5" strokeWidth={active ? 2 : 1.6} />
+                {item.badge && (
+                  <span
+                    className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-[#C9A45C]"
+                    aria-label="Action waiting"
+                  />
+                )}
+              </span>
               <span className="text-[10px] font-medium tracking-tight">{item.label}</span>
             </button>
           );
