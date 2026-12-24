@@ -42,6 +42,8 @@ export type TextSpeed = 'slow' | 'normal' | 'instant';
 
 export type PresetKey = 6 | 8 | 10 | 12 | 15 | 20;
 
+export type BotProfile = 'random' | 'defensive' | 'aggressive';
+
 export type AvatarId =
   | 'lantern'
   | 'mask'
@@ -136,6 +138,9 @@ export interface PublicPlayer {
   revealedFaction?: Faction;
   eliminationReason?: 'night_attack' | 'day_vote' | 'bodyguard_sacrifice';
   eliminatedDay?: number;
+  /** Read-only indicator for host-controlled QA bot players */
+  isBot?: boolean;
+  botProfile?: BotProfile;
 }
 
 export interface PrivateRolePayload {
@@ -329,6 +334,8 @@ export interface ClientGameState {
   chat: Record<ChatChannel, ChatMessageDTO[]>;
   victory: VictorySummaryDTO | null;
   hasNightActionPending: boolean;
+  /** Read-only server-managed latch indicating this room/session started a QA bot match */
+  isQaBotMatch?: boolean;
 }
 
 export interface ArchiveMatchSummary {

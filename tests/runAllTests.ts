@@ -6,6 +6,7 @@ import net from 'node:net';
 import { AfterHoursGameManager, hashToken } from '../server/gameManager.ts';
 import { InMemoryPersistenceStore } from '../server/persistence/inMemoryStore.ts';
 import { SupabasePersistenceStore } from '../server/persistence/supabaseStore.ts';
+import { registerBotPlayerTests } from './botPlayers.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -2965,6 +2966,8 @@ test('Voting deadline reliability regression: validation, vote changes, inclusiv
   const votePanelSrc = fs.readFileSync('src/components/voting/VotingPanel.tsx', 'utf8');
   assert.equal(votePanelSrc.includes('const ok = await onVote(null);'), true);
 });
+
+registerBotPlayerTests(test);
 
 (async () => {
   for (const item of queue) {

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   AvatarId,
+  BotProfile,
   ChatChannel,
   ChatMessageDTO,
   Faction,
@@ -73,6 +74,26 @@ export class SupabasePersistenceStore implements PersistenceRepository {
   public async saveRoomSnapshot(snapshot: PersistedRoomSnapshot): Promise<void> {
     const hostPlayer = snapshot.players.find((p) => p.isHost) ?? null;
 
+    const hasBots = snapshot.players.some((p) => p.isBot);
+    const persistedSettings: Record<string, unknown> = { ...(snapshot.settings as unknown as Record<string, unknown>) };
+    delete persistedSettings.qa_bots;
+    delete persistedSettings.qa_bot_match;
+    if (hasBots) {
+      const qaBots: Record<string, { profile: BotProfile; seed: number; rngState: number }> = {};
+      for (const p of snapshot.players) {
+        if (!p.isBot) continue;
+        qaBots[p.id] = {
+          profile: p.botProfile ?? 'random',
+          seed: typeof p.botSeed === 'number' ? p.botSeed : 1,
+          rngState: typeof p.botRngState === 'number' ? p.botRngState : (typeof p.botSeed === 'number' ? p.botSeed : 1),
+        };
+      }
+      persistedSettings.qa_bots = qaBots;
+    }
+    if (snapshot.isQaBotMatch) {
+      persistedSettings.qa_bot_match = true;
+    }
+
     // 1. Upsert room record
     const { error: roomErr } = await this.client.from('rooms').upsert(
       {
@@ -80,7 +101,7 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         code: snapshot.code,
         status: snapshot.phase,
         host_player_id: hostPlayer?.id ?? null,
-        settings: snapshot.settings,
+        settings: persistedSettings,
         created_at: toIso(snapshot.createdAt),
       },
       { onConflict: 'id' }
@@ -315,7 +336,11 @@ export class SupabasePersistenceStore implements PersistenceRepository {
     }
 
     // 12. Record completed match summary in match_history atomically (duplicate-proof by session_id)
-    if (snapshot.phase === 'GAME_OVER' && snapshot.victory) {
+    // HARD ISOLATION: Never write QA bot matches into match_history.
+    // Because archive_verified_match_and_update_stats requires a match_history row,
+    // skipping this write also prevents QA bot matches from ever creating match_archives,
+    // profiles, or player_stats records via any database RPC path.
+    if (snapshot.phase === 'GAME_OVER' && snapshot.victory && !snapshot.isQaBotMatch) {
       const { error: mhErr } = await this.client.from('match_history').upsert(
         {
           session_id: snapshot.sessionId,
@@ -383,23 +408,49 @@ export class SupabasePersistenceStore implements PersistenceRepository {
       if (eventsRes.error) throw new Error(`Supabase recovery failed reading game_events for ${r.code}: ${eventsRes.error.message}`);
       if (privRes.error) throw new Error(`Supabase recovery failed reading private_events for ${r.code}: ${privRes.error.message}`);
 
-      const players: PersistedPlayer[] = (playersRes.data ?? []).map((p) => ({
-        id: String(p.id),
-        name: String(p.display_name),
-        avatar: String(p.avatar) as AvatarId,
-        tokenHash: String(p.session_token_hash),
-        isHost: Boolean(p.is_host),
-        isReady: Boolean(p.is_ready),
-        isAlive: Boolean(p.is_alive),
-        isConnected: false, // Wait for WebSockets to re-attach after restart
-        seatIndex: Number(p.seat_index),
-        joinedAt: toMs(p.joined_at) ?? Date.now(),
-        lastSeenAt: toMs(p.last_seen_at) ?? Date.now(),
-        revealedRole: p.revealed_role ? (String(p.revealed_role) as RoleId) : undefined,
-        revealedFaction: p.revealed_faction ? (String(p.revealed_faction) as Faction) : undefined,
-        eliminationReason: p.elimination_reason ?? undefined,
-        eliminatedDay: typeof p.eliminated_day === 'number' ? p.eliminated_day : undefined,
-      }));
+      const rawSettings = (r.settings && typeof r.settings === 'object'
+        ? (r.settings as Record<string, unknown>)
+        : {}) as Record<string, unknown>;
+      const rawQaBots =
+        rawSettings.qa_bots && typeof rawSettings.qa_bots === 'object'
+          ? (rawSettings.qa_bots as Record<string, { profile?: BotProfile; seed?: number; rngState?: number }>)
+          : {};
+      const isQaBotMatch = Boolean(rawSettings.qa_bot_match);
+      const cleanSettings: Record<string, unknown> = { ...rawSettings };
+      delete cleanSettings.qa_bots;
+      delete cleanSettings.qa_bot_match;
+
+      const players: PersistedPlayer[] = (playersRes.data ?? []).map((p) => {
+        const pid = String(p.id);
+        const botMeta = Object.prototype.hasOwnProperty.call(rawQaBots, pid) ? rawQaBots[pid] : undefined;
+        const isBot = Boolean(botMeta);
+        const botSeed = typeof botMeta?.seed === 'number' ? botMeta.seed : undefined;
+        const botRngState = typeof botMeta?.rngState === 'number' ? botMeta.rngState : botSeed;
+        const botProfile: BotProfile | undefined =
+          botMeta?.profile === 'defensive' || botMeta?.profile === 'aggressive' || botMeta?.profile === 'random'
+            ? botMeta.profile
+            : isBot
+              ? 'random'
+              : undefined;
+        return {
+          id: pid,
+          name: String(p.display_name),
+          avatar: String(p.avatar) as AvatarId,
+          tokenHash: String(p.session_token_hash),
+          isHost: isBot ? false : Boolean(p.is_host),
+          isReady: isBot ? true : Boolean(p.is_ready),
+          isAlive: Boolean(p.is_alive),
+          isConnected: isBot, // Bots have no WebSocket; human players wait for WS re-attach
+          seatIndex: Number(p.seat_index),
+          joinedAt: toMs(p.joined_at) ?? Date.now(),
+          lastSeenAt: toMs(p.last_seen_at) ?? Date.now(),
+          revealedRole: p.revealed_role ? (String(p.revealed_role) as RoleId) : undefined,
+          revealedFaction: p.revealed_faction ? (String(p.revealed_faction) as Faction) : undefined,
+          eliminationReason: p.elimination_reason ?? undefined,
+          eliminatedDay: typeof p.eliminated_day === 'number' ? p.eliminated_day : undefined,
+          ...(isBot ? { isBot: true, botProfile, botSeed, botRngState } : {}),
+        };
+      });
 
       const narratorHistory: PublicNarratorEvent[] = (eventsRes.data ?? []).map((ev) => ({
         id: String(ev.event_uid || ev.id),
@@ -469,7 +520,8 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         phaseStartedAt: toMs(sess.phase_started_at) ?? Date.now(),
         phaseDeadlineAt: toMs(sess.phase_deadline_at),
         cameFromMorning: Boolean(sess.came_from_morning),
-        settings: r.settings as RoomSettings,
+        settings: cleanSettings as unknown as RoomSettings,
+        isQaBotMatch,
         players,
         displayTokenHashes: (dispRes.data ?? []).map((d) => String(d.token_hash)),
         roles: (rolesRes.data ?? []).map((role) => ({
@@ -555,22 +607,40 @@ export class SupabasePersistenceStore implements PersistenceRepository {
     return { id: data.user.id, email: data.user.email };
   }
 
+  public async deleteLobbyPlayer(roomId: string, playerId: string): Promise<void> {
+    const { error } = await this.client
+      .from('room_players')
+      .delete()
+      .eq('room_id', roomId)
+      .eq('id', playerId);
+    if (error) throw new Error(`Supabase lobby player delete failed: ${error.message}`);
+  }
+
   public async loadCompletedMatchByPlayerSession(
     roomCode: string,
     tokenHash: string
   ): Promise<
     | { status: 'completed'; match: VerifiedCompletedMatch }
     | { status: 'in_progress' }
+    | { status: 'qa_bot_forbidden' }
     | { status: 'not_found' }
   > {
     const normalized = roomCode.trim().toUpperCase();
     const { data: roomRow, error: roomErr } = await this.client
       .from('rooms')
-      .select('id, code, status')
+      .select('id, code, status, settings')
       .eq('code', normalized)
       .maybeSingle();
     if (roomErr) throw new Error(`Supabase rooms lookup failed: ${roomErr.message}`);
     if (!roomRow) return { status: 'not_found' };
+
+    const rawSettings =
+      roomRow.settings && typeof roomRow.settings === 'object'
+        ? (roomRow.settings as Record<string, unknown>)
+        : {};
+    if (rawSettings.qa_bot_match === true) {
+      return { status: 'qa_bot_forbidden' };
+    }
 
     const { data: playerRow, error: playerErr } = await this.client
       .from('room_players')
@@ -580,6 +650,13 @@ export class SupabasePersistenceStore implements PersistenceRepository {
       .maybeSingle();
     if (playerErr) throw new Error(`Supabase room_players lookup failed: ${playerErr.message}`);
     if (!playerRow) return { status: 'not_found' };
+    const qaBots =
+      rawSettings.qa_bots && typeof rawSettings.qa_bots === 'object'
+        ? (rawSettings.qa_bots as Record<string, unknown>)
+        : {};
+    if (Object.prototype.hasOwnProperty.call(qaBots, String(playerRow.id))) {
+      return { status: 'not_found' };
+    }
 
     const { data: sessionRow, error: sessErr } = await this.client
       .from('game_sessions')

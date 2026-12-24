@@ -327,6 +327,7 @@ async function resolveVerifiedCompletedMatch(
 ): Promise<
   | { status: 'completed'; match: VerifiedCompletedMatch; playerName: string }
   | { status: 'display_forbidden' }
+  | { status: 'qa_bot_forbidden' }
   | { status: 'in_progress' }
   | { status: 'not_found' }
 > {
@@ -335,6 +336,12 @@ async function resolveVerifiedCompletedMatch(
   if (liveSession && liveSession.room.code.toUpperCase() === normalizedCode) {
     if (liveSession.isDisplayMode || !liveSession.player) {
       return { status: 'display_forbidden' };
+    }
+    if (liveSession.player.isBot) {
+      return { status: 'not_found' };
+    }
+    if (liveSession.room.hasBotParticipants) {
+      return { status: 'qa_bot_forbidden' };
     }
     if (liveSession.room.phase !== 'GAME_OVER' || !liveSession.room.victory) {
       return { status: 'in_progress' };
@@ -487,6 +494,11 @@ app.post('/api/archive/save', rlArchive, async (req, res) => {
     if (verified.status === 'display_forbidden') {
       return res.status(403).json({
         error: 'Shared display sessions cannot archive player match records.',
+      });
+    }
+    if (verified.status === 'qa_bot_forbidden') {
+      return res.status(403).json({
+        error: 'QA matches with bot players cannot be archived or counted toward player statistics.',
       });
     }
     if (verified.status === 'in_progress') {
@@ -694,6 +706,116 @@ app.post('/api/rooms/transfer-host', (req, res) => {
   const parsed = z.object({ targetPlayerId: z.string().min(1).max(128) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid target player.' });
   const result = manager.transferHost(session, parsed.data.targetPlayerId);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
+});
+
+const botProfileSchema = z.enum(['random', 'defensive', 'aggressive']);
+
+app.post('/api/rooms/bots/add', async (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+    return res.status(403).json({ error: 'Only the human room host can manage bot players.' });
+  }
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player.id}`,
+      'Too many bot management requests. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
+  const parsed = z
+    .object({
+      profile: botProfileSchema.default('random'),
+      count: z.number().int().min(1).max(20).optional(),
+    })
+    .safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid bot request.' });
+  const result = await manager.addBots(session, parsed.data);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.status(201).json({
+    addedBotIds: result.addedBotIds,
+    state: manager.buildClientState(session.room, session.player, session.isDisplayMode),
+  });
+});
+
+app.post('/api/rooms/bots/fill', async (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+    return res.status(403).json({ error: 'Only the human room host can manage bot players.' });
+  }
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player.id}`,
+      'Too many bot management requests. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
+  const parsed = z.object({ profile: botProfileSchema.default('random') }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid bot profile.' });
+  const result = await manager.fillBotsToMin(session, parsed.data);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.status(200).json({
+    addedBotIds: result.addedBotIds,
+    state: manager.buildClientState(session.room, session.player, session.isDisplayMode),
+  });
+});
+
+app.post('/api/rooms/bots/update', async (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+    return res.status(403).json({ error: 'Only the human room host can manage bot players.' });
+  }
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player.id}`,
+      'Too many bot management requests. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
+  const parsed = z
+    .object({
+      playerId: z.string().min(1).max(128),
+      profile: botProfileSchema,
+    })
+    .safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid bot update request.' });
+  const result = await manager.updateBotProfile(session, parsed.data.playerId, parsed.data.profile);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
+});
+
+app.post('/api/rooms/bots/remove', async (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+    return res.status(403).json({ error: 'Only the human room host can manage bot players.' });
+  }
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player.id}`,
+      'Too many bot management requests. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
+  const parsed = z.object({ playerId: z.string().min(1).max(128) }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid bot removal request.' });
+  const result = await manager.removeBot(session, parsed.data.playerId);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });

@@ -66,6 +66,12 @@ export class InMemoryPersistenceStore implements PersistenceRepository {
     this.rooms.delete(roomId);
   }
 
+  public async deleteLobbyPlayer(roomId: string, playerId: string): Promise<void> {
+    const snap = this.rooms.get(roomId);
+    if (!snap || snap.phase !== 'LOBBY') return;
+    snap.players = snap.players.filter((p) => p.id !== playerId);
+  }
+
   public async verifyAuthToken(_accessToken: string): Promise<VerifiedAuthUser | null> {
     // Never accept unsigned tokens when Supabase Auth is not configured
     return null;
@@ -77,13 +83,16 @@ export class InMemoryPersistenceStore implements PersistenceRepository {
   ): Promise<
     | { status: 'completed'; match: VerifiedCompletedMatch }
     | { status: 'in_progress' }
+    | { status: 'qa_bot_forbidden' }
     | { status: 'not_found' }
   > {
     const normalized = roomCode.trim().toUpperCase();
     for (const snap of this.rooms.values()) {
       if (snap.code.toUpperCase() !== normalized) continue;
+      if (snap.isQaBotMatch) return { status: 'qa_bot_forbidden' };
       const player = snap.players.find((p) => safeTokenHashEqual(p.tokenHash, tokenHash));
       if (!player) return { status: 'not_found' };
+      if (player.isBot) return { status: 'not_found' };
       if (snap.phase !== 'GAME_OVER' || !snap.victory) {
         return { status: 'in_progress' };
       }

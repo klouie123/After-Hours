@@ -1,6 +1,7 @@
 import type {
   ArchiveMatchSummary,
   AvatarId,
+  BotProfile,
   ChatChannel,
   ChatMessageDTO,
   Faction,
@@ -33,6 +34,10 @@ export interface PersistedPlayer {
   revealedFaction?: Faction;
   eliminationReason?: 'night_attack' | 'day_vote' | 'bodyguard_sacrifice';
   eliminatedDay?: number;
+  isBot?: boolean;
+  botProfile?: BotProfile;
+  botSeed?: number;
+  botRngState?: number;
 }
 
 export interface PersistedNightQueueItem {
@@ -77,6 +82,7 @@ export interface PersistedRoomSnapshot {
   idempotencyKeys: string[];
   hostDisconnectedAt: number | null;
   pendingAdvanceAfterSubmitTimer: number | null;
+  isQaBotMatch?: boolean;
 }
 
 export interface VerifiedAuthUser {
@@ -139,6 +145,7 @@ export interface PersistenceRepository {
   saveRoomSnapshot(snapshot: PersistedRoomSnapshot): Promise<void>;
   loadActiveRoomSnapshots(): Promise<PersistedRoomSnapshot[]>;
   deleteRoom(roomId: string): Promise<void>;
+  deleteLobbyPlayer(roomId: string, playerId: string): Promise<void>;
   verifyAuthToken(accessToken: string): Promise<VerifiedAuthUser | null>;
   loadCompletedMatchByPlayerSession(
     roomCode: string,
@@ -146,6 +153,7 @@ export interface PersistenceRepository {
   ): Promise<
     | { status: 'completed'; match: VerifiedCompletedMatch }
     | { status: 'in_progress' }
+    | { status: 'qa_bot_forbidden' }
     | { status: 'not_found' }
   >;
   saveMatchArchiveAndStats(

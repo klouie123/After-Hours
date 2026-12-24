@@ -514,6 +514,22 @@ function AfterHoursApp() {
             }}
             onSendChat={(channel: ChatChannel, body: string) => gameApi.sendChat(channel, body)}
             onLeave={handleLeave}
+            onAddBot={async (profile) => {
+              const res = await gameApi.addBots(profile, 1);
+              applyAuthoritativeState(res.state);
+            }}
+            onFillBotsToMin={async (profile) => {
+              const res = await gameApi.fillBotsToMin(profile);
+              applyAuthoritativeState(res.state);
+            }}
+            onUpdateBotProfile={async (playerId, profile) => {
+              const res = await gameApi.updateBotProfile(playerId, profile);
+              applyAuthoritativeState(res.state);
+            }}
+            onRemoveBot={async (playerId) => {
+              const res = await gameApi.removeBot(playerId);
+              applyAuthoritativeState(res.state);
+            }}
           />
         </>
       );

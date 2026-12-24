@@ -11,6 +11,468 @@ import "dotenv/config";
 // server/gameManager.ts
 import crypto from "node:crypto";
 
+// server/bots/botObservation.ts
+function buildBotObservation(state) {
+  if (!state || state.isDisplayMode || !state.self) {
+    return null;
+  }
+  const players = [];
+  if (Array.isArray(state.players)) {
+    for (const p of state.players) {
+      if (!p || typeof p.id !== "string") continue;
+      const entry = {
+        id: String(p.id),
+        seatIndex: Number(p.seatIndex),
+        isAlive: Boolean(p.isAlive)
+      };
+      if (p.revealedRole !== void 0) {
+        entry.revealedRole = p.revealedRole;
+      }
+      if (p.revealedFaction !== void 0) {
+        entry.revealedFaction = p.revealedFaction;
+      }
+      players.push(Object.freeze(entry));
+    }
+  }
+  let privateRole = null;
+  if (state.privateRole) {
+    const srcRole = state.privateRole;
+    const builtRole = {
+      roleId: srcRole.roleId,
+      faction: srcRole.faction,
+      silencedThisNight: Boolean(srcRole.silencedThisNight)
+    };
+    if (typeof srcRole.usesRemaining === "number") {
+      builtRole.usesRemaining = srcRole.usesRemaining;
+    }
+    if (typeof srcRole.lastProtectedTargetId === "string") {
+      builtRole.lastProtectedTargetId = srcRole.lastProtectedTargetId;
+    }
+    if (typeof srcRole.promotedToAssassin === "boolean") {
+      builtRole.promotedToAssassin = srcRole.promotedToAssassin;
+    }
+    if (typeof srcRole.executionerTargetId === "string") {
+      builtRole.executionerTargetId = srcRole.executionerTargetId;
+    }
+    if (srcRole.instinctCard) {
+      builtRole.instinctCardId = srcRole.instinctCard.id;
+      builtRole.instinctCardUsed = Boolean(srcRole.instinctCard.used);
+    }
+    if (srcRole.faction === "imposter" && Array.isArray(srcRole.fellowImposters)) {
+      const fellows = [];
+      for (const f of srcRole.fellowImposters) {
+        if (!f || typeof f.id !== "string") continue;
+        fellows.push(
+          Object.freeze({
+            id: String(f.id),
+            isAlive: Boolean(f.isAlive)
+          })
+        );
+      }
+      builtRole.fellowImposters = Object.freeze(fellows);
+    }
+    privateRole = Object.freeze(builtRole);
+  }
+  let activePrompt = null;
+  if (state.activePrompt) {
+    const srcPrompt = state.activePrompt;
+    const eligibleTargetIds = [];
+    if (Array.isArray(srcPrompt.eligibleTargets)) {
+      for (const t of srcPrompt.eligibleTargets) {
+        if (t && typeof t.id === "string") {
+          eligibleTargetIds.push(String(t.id));
+        }
+      }
+    }
+    const builtPrompt = {
+      promptId: String(srcPrompt.promptId),
+      nightNumber: Number(srcPrompt.nightNumber),
+      actionType: srcPrompt.actionType,
+      deadlineAt: typeof srcPrompt.deadlineAt === "number" ? srcPrompt.deadlineAt : null,
+      eligibleTargetIds: Object.freeze(eligibleTargetIds),
+      requiresTarget: Boolean(srcPrompt.requiresTarget),
+      allowsSkip: Boolean(srcPrompt.allowsSkip),
+      allowMessage: Boolean(srcPrompt.allowMessage),
+      submitted: Boolean(srcPrompt.submitted)
+    };
+    if (srcPrompt.roleId !== void 0) {
+      builtPrompt.roleId = srcPrompt.roleId;
+    }
+    if (srcPrompt.instinctCardId !== void 0) {
+      builtPrompt.instinctCardId = srcPrompt.instinctCardId;
+    }
+    activePrompt = Object.freeze(builtPrompt);
+  }
+  const privateEvents = [];
+  if (Array.isArray(state.privateEvents)) {
+    for (const ev of state.privateEvents) {
+      if (!ev || typeof ev.id !== "string") continue;
+      privateEvents.push(
+        Object.freeze({
+          id: String(ev.id),
+          type: ev.type,
+          message: String(ev.message),
+          nightNumber: Number(ev.nightNumber)
+        })
+      );
+    }
+  }
+  let voteStatus = null;
+  if (state.voteStatus) {
+    voteStatus = Object.freeze({
+      votingOpen: Boolean(state.voteStatus.votingOpen),
+      hasVoted: Boolean(state.voteStatus.hasVoted),
+      myVoteTargetId: typeof state.voteStatus.myVoteTargetId === "string" ? state.voteStatus.myVoteTargetId : null,
+      votesCastCount: Number(state.voteStatus.votesCastCount),
+      eligibleVotersCount: Number(state.voteStatus.eligibleVotersCount),
+      voteWeight: Number(state.voteStatus.voteWeight)
+    });
+  }
+  return Object.freeze({
+    phase: state.phase,
+    dayNumber: Number(state.dayNumber),
+    serverTime: Number(state.serverTime),
+    phaseDeadlineAt: typeof state.phaseDeadlineAt === "number" ? state.phaseDeadlineAt : null,
+    isPaused: Boolean(state.pause?.isPaused),
+    selfId: String(state.self.id),
+    selfIsAlive: Boolean(state.self.isAlive),
+    players: Object.freeze(players),
+    privateRole,
+    activePrompt,
+    privateEvents: Object.freeze(privateEvents),
+    voteStatus
+  });
+}
+
+// server/bots/botEngine.ts
+var ANONYMOUS_TIP_TEMPLATES = Object.freeze([
+  "Suspicious movement spotted after midnight.",
+  "A quiet presence lingered near the hall.",
+  "Keep an eye on unusual tonight activity."
+]);
+var PROTECTIVE_OR_INFO_ROLES = /* @__PURE__ */ new Set([
+  "doctor",
+  "bodyguard",
+  "detective",
+  "sheriff",
+  "tracker",
+  "psychic"
+]);
+var OFFENSIVE_OR_DISRUPTION_ROLES = /* @__PURE__ */ new Set([
+  "assassin",
+  "manipulator",
+  "silencer",
+  "accomplice"
+]);
+function nextRng(state) {
+  const nextState = state + 1831565813 | 0;
+  let t = nextState;
+  t = Math.imul(t ^ t >>> 15, t | 1);
+  t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+  const value = ((t ^ t >>> 14) >>> 0) / 4294967296;
+  return { value, nextState };
+}
+function drawIndex(state, length) {
+  if (length <= 1) {
+    const step2 = nextRng(state);
+    return { index: 0, nextState: step2.nextState };
+  }
+  const step = nextRng(state);
+  return {
+    index: Math.floor(step.value * length) % length,
+    nextState: step.nextState
+  };
+}
+function getKnownImposterIds(observation) {
+  const ids = /* @__PURE__ */ new Set();
+  if (observation.privateRole?.faction === "imposter") {
+    ids.add(observation.selfId);
+    for (const fellow of observation.privateRole.fellowImposters ?? []) {
+      ids.add(fellow.id);
+    }
+  }
+  return ids;
+}
+function pickTargetAvoiding(candidates, avoidIds, rngState) {
+  if (candidates.length === 0) {
+    return { targetId: null, nextRngState: rngState };
+  }
+  const preferred = candidates.filter((id) => !avoidIds.has(id));
+  const pool = preferred.length > 0 ? preferred : candidates;
+  const pick2 = drawIndex(rngState, pool.length);
+  return { targetId: pool[pick2.index] ?? null, nextRngState: pick2.nextState };
+}
+function pickAnonymousTip(rngState) {
+  const pick2 = drawIndex(rngState, ANONYMOUS_TIP_TEMPLATES.length);
+  return {
+    message: ANONYMOUS_TIP_TEMPLATES[pick2.index] ?? ANONYMOUS_TIP_TEMPLATES[0],
+    nextRngState: pick2.nextState
+  };
+}
+function decideInstinctCard(observation, profile, rngState) {
+  const prompt = observation.activePrompt;
+  if (!prompt || prompt.actionType !== "instinct_card" || !prompt.instinctCardId) {
+    return { decision: { kind: "none" }, nextRngState: rngState };
+  }
+  const cardId = prompt.instinctCardId;
+  const targets = prompt.eligibleTargetIds;
+  const skipRoll = nextRng(rngState);
+  let state = skipRoll.nextState;
+  let skipChance = 0.25;
+  if (profile === "defensive") {
+    skipChance = cardId === "self_defense" || cardId === "last_witness" ? 0 : cardId === "observation" ? 0.1 : 0.45;
+  } else if (profile === "aggressive") {
+    skipChance = 0;
+  }
+  if (prompt.allowsSkip && skipRoll.value < skipChance) {
+    return {
+      decision: {
+        kind: "night_action",
+        payload: {
+          promptId: prompt.promptId,
+          targetId: null,
+          skip: true
+        }
+      },
+      nextRngState: state
+    };
+  }
+  if (!prompt.requiresTarget) {
+    return {
+      decision: {
+        kind: "night_action",
+        payload: {
+          promptId: prompt.promptId,
+          targetId: null,
+          skip: false
+        }
+      },
+      nextRngState: state
+    };
+  }
+  if (targets.length === 0) {
+    if (prompt.allowsSkip) {
+      return {
+        decision: {
+          kind: "night_action",
+          payload: {
+            promptId: prompt.promptId,
+            targetId: null,
+            skip: true
+          }
+        },
+        nextRngState: state
+      };
+    }
+    return { decision: { kind: "none" }, nextRngState: state };
+  }
+  const avoid = getKnownImposterIds(observation);
+  const chosen = pickTargetAvoiding(targets, avoid, state);
+  state = chosen.nextRngState;
+  if (!chosen.targetId) {
+    return { decision: { kind: "none" }, nextRngState: state };
+  }
+  let message;
+  if (prompt.allowMessage && cardId === "anonymous_tip") {
+    const tip = pickAnonymousTip(state);
+    message = tip.message;
+    state = tip.nextRngState;
+  }
+  return {
+    decision: {
+      kind: "night_action",
+      payload: {
+        promptId: prompt.promptId,
+        targetId: chosen.targetId,
+        skip: false,
+        ...message ? { message } : {}
+      }
+    },
+    nextRngState: state
+  };
+}
+function decideRoleAbility(observation, profile, rngState) {
+  const prompt = observation.activePrompt;
+  if (!prompt || prompt.actionType !== "role_ability") {
+    return { decision: { kind: "none" }, nextRngState: rngState };
+  }
+  const roleId = prompt.roleId ?? observation.privateRole?.roleId;
+  const targets = prompt.eligibleTargetIds;
+  const skipRoll = nextRng(rngState);
+  let state = skipRoll.nextState;
+  let skipChance = 0.15;
+  if (profile === "defensive") {
+    if (roleId && PROTECTIVE_OR_INFO_ROLES.has(roleId)) {
+      skipChance = 0;
+    } else if (roleId && OFFENSIVE_OR_DISRUPTION_ROLES.has(roleId)) {
+      skipChance = 0.15;
+    } else {
+      skipChance = 0.25;
+    }
+  } else if (profile === "aggressive") {
+    skipChance = 0;
+  }
+  if (prompt.allowsSkip && (skipRoll.value < skipChance || prompt.requiresTarget && targets.length === 0)) {
+    return {
+      decision: {
+        kind: "night_action",
+        payload: {
+          promptId: prompt.promptId,
+          targetId: null,
+          skip: true
+        }
+      },
+      nextRngState: state
+    };
+  }
+  if (!prompt.requiresTarget) {
+    return {
+      decision: {
+        kind: "night_action",
+        payload: {
+          promptId: prompt.promptId,
+          targetId: null,
+          skip: false
+        }
+      },
+      nextRngState: state
+    };
+  }
+  const avoid = /* @__PURE__ */ new Set();
+  const knownImposters = getKnownImposterIds(observation);
+  if (roleId && OFFENSIVE_OR_DISRUPTION_ROLES.has(roleId)) {
+    for (const id of knownImposters) avoid.add(id);
+  }
+  if (observation.privateRole?.lastProtectedTargetId) {
+    avoid.add(observation.privateRole.lastProtectedTargetId);
+  }
+  if (profile === "defensive" && roleId === "doctor" && targets.includes(observation.selfId) && observation.privateRole?.lastProtectedTargetId !== observation.selfId) {
+    const selfRoll = nextRng(state);
+    state = selfRoll.nextState;
+    if (selfRoll.value < 0.35) {
+      return {
+        decision: {
+          kind: "night_action",
+          payload: {
+            promptId: prompt.promptId,
+            targetId: observation.selfId,
+            skip: false
+          }
+        },
+        nextRngState: state
+      };
+    }
+  }
+  if (profile === "aggressive" && observation.privateRole?.executionerTargetId && targets.includes(observation.privateRole.executionerTargetId)) {
+    return {
+      decision: {
+        kind: "night_action",
+        payload: {
+          promptId: prompt.promptId,
+          targetId: observation.privateRole.executionerTargetId,
+          skip: false
+        }
+      },
+      nextRngState: state
+    };
+  }
+  const chosen = pickTargetAvoiding(targets, avoid, state);
+  state = chosen.nextRngState;
+  if (!chosen.targetId) {
+    if (prompt.allowsSkip) {
+      return {
+        decision: {
+          kind: "night_action",
+          payload: {
+            promptId: prompt.promptId,
+            targetId: null,
+            skip: true
+          }
+        },
+        nextRngState: state
+      };
+    }
+    return { decision: { kind: "none" }, nextRngState: state };
+  }
+  return {
+    decision: {
+      kind: "night_action",
+      payload: {
+        promptId: prompt.promptId,
+        targetId: chosen.targetId,
+        skip: false
+      }
+    },
+    nextRngState: state
+  };
+}
+function decideVote(observation, profile, rngState) {
+  if (!observation.voteStatus?.votingOpen || observation.voteStatus.hasVoted) {
+    return { decision: { kind: "none" }, nextRngState: rngState };
+  }
+  const eligible = observation.players.filter((p) => p.isAlive && p.id !== observation.selfId).map((p) => p.id);
+  const abstainRoll = nextRng(rngState);
+  let state = abstainRoll.nextState;
+  let abstainChance = 1 / (eligible.length + 1);
+  if (profile === "defensive") {
+    abstainChance = observation.dayNumber <= 1 ? 0.55 : 0.3;
+  } else if (profile === "aggressive") {
+    abstainChance = 0.05;
+  }
+  if (eligible.length === 0 || abstainRoll.value < abstainChance) {
+    return {
+      decision: { kind: "vote", targetId: null },
+      nextRngState: state
+    };
+  }
+  const execTargetId = observation.privateRole?.executionerTargetId;
+  if (execTargetId && eligible.includes(execTargetId) && profile !== "random") {
+    return {
+      decision: { kind: "vote", targetId: execTargetId },
+      nextRngState: state
+    };
+  }
+  const avoid = getKnownImposterIds(observation);
+  const chosen = pickTargetAvoiding(eligible, avoid, state);
+  return {
+    decision: { kind: "vote", targetId: chosen.targetId },
+    nextRngState: chosen.nextRngState
+  };
+}
+function decideBotAction(observation, profile, rngState, now) {
+  if (!observation.selfIsAlive || observation.isPaused) {
+    return { decision: { kind: "none" }, nextRngState: rngState };
+  }
+  if (observation.phase === "NIGHT_ACTIONS") {
+    const prompt = observation.activePrompt;
+    if (!prompt || prompt.submitted) {
+      return { decision: { kind: "none" }, nextRngState: rngState };
+    }
+    if (prompt.deadlineAt !== null && now >= prompt.deadlineAt) {
+      return { decision: { kind: "none" }, nextRngState: rngState };
+    }
+    if (prompt.actionType === "instinct_card") {
+      return decideInstinctCard(observation, profile, rngState);
+    }
+    return decideRoleAbility(observation, profile, rngState);
+  }
+  if (observation.phase === "VOTING") {
+    if (observation.phaseDeadlineAt !== null && now >= observation.phaseDeadlineAt) {
+      return { decision: { kind: "none" }, nextRngState: rngState };
+    }
+    return decideVote(observation, profile, rngState);
+  }
+  return { decision: { kind: "none" }, nextRngState: rngState };
+}
+function drawBotThinkDelayMs(rngState, minMs, maxMs) {
+  const step = nextRng(rngState);
+  const span = Math.max(0, maxMs - minMs);
+  return {
+    delayMs: minMs + Math.floor(step.value * (span + 1)),
+    nextRngState: step.nextState
+  };
+}
+
 // game/roles/roleRegistry.ts
 var ROLE_REGISTRY = {
   assassin: {
@@ -1448,6 +1910,7 @@ var AfterHoursGameManager = class {
     this.schedulerHandle = null;
     this.eventCounter = 0;
     this.writeChains = /* @__PURE__ */ new Map();
+    this.botSchedules = /* @__PURE__ */ new Map();
     this.lastPersistError = null;
     this.persistence = persistence2 ?? null;
     const envGrace = Number(process.env.HOST_DISCONNECT_GRACE_MS);
@@ -1520,7 +1983,8 @@ var AfterHoursGameManager = class {
       },
       idempotencyKeys: Array.from(room.idempotencyKeys).slice(-250),
       hostDisconnectedAt: room.hostDisconnectedAt,
-      pendingAdvanceAfterSubmitTimer: room.pendingAdvanceAfterSubmitTimer ?? null
+      pendingAdvanceAfterSubmitTimer: room.pendingAdvanceAfterSubmitTimer ?? null,
+      isQaBotMatch: Boolean(room.hasBotParticipants)
     };
   }
   hydrateRoom(snapshot) {
@@ -1581,7 +2045,8 @@ var AfterHoursGameManager = class {
       },
       idempotencyKeys: new Set(snapshot.idempotencyKeys),
       hostDisconnectedAt: snapshot.hostDisconnectedAt,
-      pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer
+      pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer,
+      hasBotParticipants: Boolean(snapshot.isQaBotMatch)
     };
   }
   /**
@@ -1601,6 +2066,68 @@ var AfterHoursGameManager = class {
       console.error(`[Persistence] Failed saving room ${room.code}:`, message);
     });
     this.writeChains.set(room.id, next);
+  }
+  /**
+   * Persists a room snapshot synchronously inside the room's write chain and rejects
+   * if persistence fails so callers can roll back in-memory state cleanly.
+   */
+  async persistRoomStrict(room) {
+    if (!this.persistence) return;
+    const repo = this.persistence;
+    const snapshot = this.serializeRoom(room);
+    const prev = this.writeChains.get(room.id) ?? Promise.resolve();
+    let capturedError = null;
+    const next = prev.catch(() => void 0).then(async () => {
+      try {
+        await repo.saveRoomSnapshot(snapshot);
+        this.lastPersistError = null;
+      } catch (err) {
+        capturedError = err;
+        const message = err instanceof Error ? err.message : String(err);
+        this.lastPersistError = message;
+        console.error(`[Persistence] Strict save failed for room ${room.code}:`, message);
+      }
+    });
+    this.writeChains.set(room.id, next);
+    await next;
+    if (capturedError) {
+      throw capturedError;
+    }
+  }
+  async deleteLobbyPlayerStrict(room, playerId) {
+    if (!this.persistence) return;
+    const repo = this.persistence;
+    const prev = this.writeChains.get(room.id) ?? Promise.resolve();
+    let capturedError = null;
+    const next = prev.catch(() => void 0).then(async () => {
+      try {
+        await repo.deleteLobbyPlayer(room.id, playerId);
+        this.lastPersistError = null;
+      } catch (err) {
+        capturedError = err;
+        const message = err instanceof Error ? err.message : String(err);
+        this.lastPersistError = message;
+        console.error(`[Persistence] Lobby player delete failed for room ${room.code}:`, message);
+      }
+    });
+    this.writeChains.set(room.id, next);
+    await next;
+    if (capturedError) {
+      throw capturedError;
+    }
+  }
+  broadcastRoom(room) {
+    for (const listener of this.listeners) {
+      listener(room);
+    }
+  }
+  clearBotSchedulesForRoom(roomId) {
+    const prefix = `${roomId}:`;
+    for (const key of this.botSchedules.keys()) {
+      if (key.startsWith(prefix)) {
+        this.botSchedules.delete(key);
+      }
+    }
   }
   async flushPendingWrites() {
     await Promise.allSettled(Array.from(this.writeChains.values()));
@@ -1624,7 +2151,12 @@ var AfterHoursGameManager = class {
       const room = this.hydrateRoom(snap);
       room.recoveryLockVersion += 1;
       for (const p of room.players.values()) {
-        p.isConnected = false;
+        if (p.isBot) {
+          p.isHost = false;
+          p.isConnected = true;
+        } else {
+          p.isConnected = false;
+        }
       }
       this.roomsById.set(room.id, room);
       this.roomIdByCode.set(room.code, room.id);
@@ -1706,6 +2238,7 @@ var AfterHoursGameManager = class {
     ) : Array.from(this.roomsById.values());
     for (const room of searchRooms) {
       for (const player of room.players.values()) {
+        if (player.isBot) continue;
         if (safeTokenEqual(player.tokenHash, tokenHash)) {
           return { room, player, isDisplayMode: false };
         }
@@ -1919,12 +2452,184 @@ var AfterHoursGameManager = class {
     }
     const target = session.room.players.get(targetPlayerId);
     if (!target) return { ok: false, status: 404, error: "Player not found." };
+    if (target.isBot) {
+      return { ok: false, status: 400, error: "Host ownership cannot be transferred to a bot player." };
+    }
     if (target.id === session.player.id) return { ok: true };
     for (const p of session.room.players.values()) {
       p.isHost = p.id === target.id;
     }
     session.room.hostDisconnectedAt = target.isConnected ? null : Date.now();
     this.emit(session.room);
+    return { ok: true };
+  }
+  getNextBotName(room) {
+    const used = new Set(Array.from(room.players.values()).map((p) => p.name.toLowerCase()));
+    let n = 1;
+    while (used.has(`bot ${n}`)) n += 1;
+    return `Bot ${n}`;
+  }
+  createBotPlayer(room, profile, now, seedOverride) {
+    const usedSeats = new Set(Array.from(room.players.values()).map((p) => p.seatIndex));
+    let seatIndex = 0;
+    while (usedSeats.has(seatIndex)) seatIndex += 1;
+    const avatars = ["pocketwatch", "spectacles", "compass", "owl", "key", "chess", "lantern", "seal"];
+    const seed = typeof seedOverride === "number" && Number.isFinite(seedOverride) ? seedOverride | 0 : crypto.randomInt(1, 2147483647);
+    return {
+      id: crypto.randomUUID(),
+      name: this.getNextBotName(room),
+      avatar: avatars[seatIndex % avatars.length],
+      // Unrecoverable random hash — never issued to any client and rejected by authenticateToken
+      tokenHash: hashToken(crypto.randomBytes(48).toString("hex")),
+      isHost: false,
+      isReady: true,
+      isAlive: true,
+      isConnected: true,
+      seatIndex,
+      joinedAt: now,
+      lastSeenAt: now,
+      isBot: true,
+      botProfile: profile,
+      botSeed: seed,
+      botRngState: seed
+    };
+  }
+  async addBots(session, params) {
+    if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+      return { ok: false, status: 403, error: "Only the human room host can manage bot players." };
+    }
+    const room = session.room;
+    if (room.phase !== "LOBBY") {
+      return { ok: false, status: 400, error: "Bot players can only be added in the lobby." };
+    }
+    const count = Math.max(1, Math.min(20, Math.floor(params.count ?? 1)));
+    if (room.players.size + count > room.settings.maxPlayers) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Cannot add ${count} bot(s): room capacity is ${room.settings.maxPlayers}.`
+      };
+    }
+    const now = params.now ?? Date.now();
+    const prevRevision = room.revision;
+    const added = [];
+    for (let i = 0; i < count; i++) {
+      const bot = this.createBotPlayer(room, params.profile, now + i, params.seeds?.[i]);
+      room.players.set(bot.id, bot);
+      added.push(bot);
+    }
+    room.revision += 1;
+    try {
+      await this.persistRoomStrict(room);
+    } catch {
+      for (const bot of added) {
+        room.players.delete(bot.id);
+        this.botSchedules.delete(`${room.id}:${bot.id}`);
+      }
+      room.revision = prevRevision;
+      return { ok: false, status: 500, error: "Unable to save bot players right now. Please try again." };
+    }
+    this.broadcastRoom(room);
+    return { ok: true, addedBotIds: added.map((b) => b.id) };
+  }
+  async fillBotsToMin(session, params) {
+    if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+      return { ok: false, status: 403, error: "Only the human room host can manage bot players." };
+    }
+    const room = session.room;
+    if (room.phase !== "LOBBY") {
+      return { ok: false, status: 400, error: "Bot players can only be added in the lobby." };
+    }
+    const targetCount = Math.min(room.settings.minPlayers, room.settings.maxPlayers);
+    const needed = targetCount - room.players.size;
+    if (needed <= 0) {
+      return { ok: true, addedBotIds: [] };
+    }
+    return this.addBots(session, { profile: params.profile, count: needed, now: params.now });
+  }
+  async updateBotProfile(session, targetPlayerId, profile) {
+    if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+      return { ok: false, status: 403, error: "Only the human room host can manage bot players." };
+    }
+    const room = session.room;
+    if (room.phase !== "LOBBY") {
+      return { ok: false, status: 400, error: "Bot profiles can only be changed in the lobby." };
+    }
+    const target = room.players.get(targetPlayerId);
+    if (!target) return { ok: false, status: 404, error: "Bot player not found." };
+    if (!target.isBot) return { ok: false, status: 400, error: "Selected player is not a bot." };
+    const prevProfile = target.botProfile;
+    const prevRevision = room.revision;
+    target.botProfile = profile;
+    room.revision += 1;
+    try {
+      await this.persistRoomStrict(room);
+    } catch {
+      target.botProfile = prevProfile;
+      room.revision = prevRevision;
+      return { ok: false, status: 500, error: "Unable to update bot profile right now. Please try again." };
+    }
+    this.broadcastRoom(room);
+    return { ok: true };
+  }
+  async removeBot(session, targetPlayerId) {
+    if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+      return { ok: false, status: 403, error: "Only the human room host can manage bot players." };
+    }
+    const room = session.room;
+    if (room.phase !== "LOBBY") {
+      return { ok: false, status: 400, error: "Bot players can only be removed in the lobby." };
+    }
+    const target = room.players.get(targetPlayerId);
+    if (!target) return { ok: false, status: 404, error: "Bot player not found." };
+    if (!target.isBot) return { ok: false, status: 400, error: "Only bot players can be removed." };
+    const prevRevision = room.revision;
+    const targetSnapshot = { ...target };
+    room.players.delete(targetPlayerId);
+    room.revision += 1;
+    try {
+      await this.deleteLobbyPlayerStrict(room, targetPlayerId);
+    } catch {
+      room.players.set(targetSnapshot.id, targetSnapshot);
+      room.revision = prevRevision;
+      return {
+        ok: false,
+        status: 500,
+        error: "Unable to remove bot player right now. Please try again."
+      };
+    }
+    try {
+      await this.persistRoomStrict(room);
+    } catch {
+      room.players.set(targetSnapshot.id, targetSnapshot);
+      room.revision = prevRevision;
+      try {
+        await this.persistRoomStrict(room);
+        return {
+          ok: false,
+          status: 500,
+          error: "Unable to remove bot player right now. The bot was restored."
+        };
+      } catch (compErr) {
+        const msg = compErr instanceof Error ? compErr.message : String(compErr);
+        this.lastPersistError = msg;
+        console.error(
+          `[Persistence] CRITICAL: compensating restore failed for bot ${targetSnapshot.id} in room ${room.code}:`,
+          msg
+        );
+        room.players.delete(targetPlayerId);
+        room.revision = prevRevision + 1;
+        this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
+        this.broadcastRoom(room);
+        return {
+          ok: false,
+          status: 500,
+          error: "Bot removal could not be fully confirmed. Please refresh the lobby to verify the roster."
+        };
+      }
+    }
+    this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
+    this.broadcastRoom(room);
     return { ok: true };
   }
   /**
@@ -1972,7 +2677,14 @@ var AfterHoursGameManager = class {
     return { ok: true, migratedToHostId };
   }
   checkHostGraceExpiry(room, now) {
-    const hosts = Array.from(room.players.values()).filter((p) => p.isHost);
+    let strippedBotHost = false;
+    for (const p of room.players.values()) {
+      if (p.isBot && p.isHost) {
+        p.isHost = false;
+        strippedBotHost = true;
+      }
+    }
+    const hosts = Array.from(room.players.values()).filter((p) => p.isHost && !p.isBot);
     if (hosts.length > 1) {
       const keep = hosts.slice().sort((a, b) => {
         if (a.isConnected !== b.isConnected) return a.isConnected ? -1 : 1;
@@ -1983,6 +2695,15 @@ var AfterHoursGameManager = class {
         p.isHost = p.id === keep.id;
       }
       room.hostDisconnectedAt = keep.isConnected ? null : room.hostDisconnectedAt ?? now;
+      this.emit(room);
+      return true;
+    }
+    if (strippedBotHost) {
+      const elected = hosts[0] ?? this.migrateHostDeterministically(room, "");
+      if (elected) {
+        this.emit(room);
+        return true;
+      }
       this.emit(room);
       return true;
     }
@@ -2017,7 +2738,7 @@ var AfterHoursGameManager = class {
     return false;
   }
   migrateHostDeterministically(room, departingHostId) {
-    const candidates = Array.from(room.players.values()).filter((p) => p.id !== departingHostId && p.isConnected).sort((a, b) => {
+    const candidates = Array.from(room.players.values()).filter((p) => !p.isBot && p.id !== departingHostId && p.isConnected).sort((a, b) => {
       if (a.isAlive !== b.isAlive) return a.isAlive ? -1 : 1;
       return a.joinedAt - b.joinedAt;
     });
@@ -2055,6 +2776,10 @@ var AfterHoursGameManager = class {
         return { ok: false, status: 400, error: check.errors[0] };
       }
     }
+    if (Array.from(room.players.values()).some((p) => p.isBot)) {
+      room.hasBotParticipants = true;
+    }
+    this.clearBotSchedulesForRoom(room.id);
     for (const p of room.players.values()) {
       p.isAlive = true;
       p.revealedRole = void 0;
@@ -2115,9 +2840,10 @@ var AfterHoursGameManager = class {
     room.independentWinners = [];
     room.victory = null;
     room.pendingAdvanceAfterSubmitTimer = null;
+    this.clearBotSchedulesForRoom(room.id);
     for (const p of room.players.values()) {
       p.isAlive = true;
-      p.isReady = p.isHost;
+      p.isReady = p.isBot ? true : p.isHost;
       p.revealedRole = void 0;
       p.revealedFaction = void 0;
       p.eliminationReason = void 0;
@@ -2391,6 +3117,7 @@ var AfterHoursGameManager = class {
     const player = session.player;
     const room = session.room;
     if (!player) return { ok: false, status: 403, error: "Display mode cannot send chat messages." };
+    if (player.isBot) return { ok: false, status: 403, error: "Bot players cannot send chat messages." };
     const body = params.body.trim().slice(0, 400);
     if (!body) return { ok: false, status: 400, error: "Message cannot be empty." };
     const allowedWrite = this.getWritableChatChannels(room, player);
@@ -2537,31 +3264,215 @@ var AfterHoursGameManager = class {
           this.emit(room);
         }
       }
+      if (room.phase === "NIGHT_ACTIONS" && room.pendingAdvanceAfterSubmitTimer === null) {
+        this.processBots(room, now);
+      }
       return;
     }
-    if (!room.phaseDeadlineAt || now < room.phaseDeadlineAt) return;
-    switch (room.phase) {
-      case "ROLE_ASSIGNMENT":
-        this.enterNightIntro(room, now);
-        break;
-      case "NIGHT_INTRO":
-        this.enterNightActions(room, now);
-        break;
-      case "MORNING_ANNOUNCEMENT":
-        this.checkVictoryAfterMorning(room, now);
-        break;
-      case "DISCUSSION":
-        this.enterVoting(room, now);
-        break;
-      case "VOTING":
-        this.enterExecution(room, now);
-        break;
-      case "EXECUTION":
-        this.checkVictoryAfterExecution(room, now);
-        break;
-      default:
-        break;
+    if (room.phaseDeadlineAt && now >= room.phaseDeadlineAt) {
+      switch (room.phase) {
+        case "ROLE_ASSIGNMENT":
+          this.enterNightIntro(room, now);
+          break;
+        case "NIGHT_INTRO":
+          this.enterNightActions(room, now);
+          break;
+        case "MORNING_ANNOUNCEMENT":
+          this.checkVictoryAfterMorning(room, now);
+          break;
+        case "DISCUSSION":
+          this.enterVoting(room, now);
+          break;
+        case "VOTING":
+          this.enterExecution(room, now);
+          break;
+        case "EXECUTION":
+          this.checkVictoryAfterExecution(room, now);
+          break;
+        default:
+          break;
+      }
     }
+    this.processBots(room, now);
+  }
+  /**
+   * Executes host-controlled QA bot decisions strictly within the existing 500ms tick.
+   * - Never runs when inactive, paused, or during the 1.2s night privacy beat.
+   * - Re-validates phase, active prompt, actor eligibility, and deadline immediately before dispatch.
+   * - Distinguishes permanent validation rejections (never retry) from transient errors
+   *   (bounded max 2 retries with 500ms -> 1000ms backoff).
+   * - Isolates each bot in its own try/catch so one failure never blocks others or humans.
+   */
+  processBots(room, now = Date.now()) {
+    if (!isMatchActive(room.phase)) return;
+    if (room.pause.isPaused) return;
+    if (room.phase !== "NIGHT_ACTIONS" && room.phase !== "VOTING") return;
+    const roomPrefix = `${room.id}:`;
+    for (const key of this.botSchedules.keys()) {
+      if (!key.startsWith(roomPrefix)) continue;
+      const pid = key.slice(roomPrefix.length);
+      if (!room.players.has(pid)) {
+        this.botSchedules.delete(key);
+      }
+    }
+    if (room.phase === "NIGHT_ACTIONS") {
+      if (room.pendingAdvanceAfterSubmitTimer !== null) return;
+      const active = room.nightQueue[room.nightQueueIndex];
+      if (!active) return;
+      const bot = room.players.get(active.actorId);
+      if (!bot || !bot.isBot || !bot.isAlive) return;
+      const deadlineAt = room.nightStepDeadlineAt;
+      if (deadlineAt !== null && now >= deadlineAt) return;
+      const actionKey = `NIGHT_ACTIONS:${room.dayNumber}:${active.promptId}`;
+      const scheduleKey = `${room.id}:${bot.id}`;
+      let sched = this.botSchedules.get(scheduleKey);
+      if (!sched || sched.actionKey !== actionKey) {
+        const currentRng = typeof bot.botRngState === "number" ? bot.botRngState : bot.botSeed ?? 1;
+        const delayDraw = drawBotThinkDelayMs(currentRng, 1e3, 3e3);
+        bot.botRngState = delayDraw.nextRngState;
+        const desiredAt = now + delayDraw.delayMs;
+        const scheduledAt = deadlineAt !== null ? Math.min(desiredAt, Math.max(now, deadlineAt - 1e3)) : desiredAt;
+        sched = {
+          actionKey,
+          scheduledAt,
+          status: "pending",
+          transientAttempts: 0,
+          nextRetryAt: scheduledAt
+        };
+        this.botSchedules.set(scheduleKey, sched);
+      }
+      if (sched.status !== "pending" || now < sched.nextRetryAt) return;
+      try {
+        if (room.phase !== "NIGHT_ACTIONS" || room.pause.isPaused || room.pendingAdvanceAfterSubmitTimer !== null || !bot.isAlive) {
+          return;
+        }
+        const liveActive = room.nightQueue[room.nightQueueIndex];
+        if (!liveActive || liveActive.actorId !== bot.id || liveActive.promptId !== active.promptId) {
+          sched.status = "permanent_failed";
+          sched.lastErrorKind = "permanent";
+          return;
+        }
+        if (room.nightStepDeadlineAt !== null && now >= room.nightStepDeadlineAt) {
+          sched.status = "permanent_failed";
+          sched.lastErrorKind = "permanent";
+          return;
+        }
+        const alreadySubmitted = room.nightActions.some(
+          (a) => a.nightNumber === room.dayNumber && a.actorId === bot.id && a.actionType === liveActive.actionType
+        );
+        if (alreadySubmitted) {
+          sched.status = "completed";
+          return;
+        }
+        const obs = buildBotObservation(this.buildClientState(room, bot, false, now));
+        if (!obs || !obs.activePrompt || obs.activePrompt.submitted || obs.activePrompt.promptId !== active.promptId) {
+          sched.status = "permanent_failed";
+          sched.lastErrorKind = "permanent";
+          return;
+        }
+        const currentRng = typeof bot.botRngState === "number" ? bot.botRngState : bot.botSeed ?? 1;
+        const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? "random", currentRng, now);
+        bot.botRngState = nextRngState;
+        if (decision.kind !== "night_action" || decision.payload.promptId !== active.promptId) {
+          sched.status = "permanent_failed";
+          sched.lastErrorKind = "permanent";
+          return;
+        }
+        const result = this.submitNightAction({ room, player: bot, isDisplayMode: false }, decision.payload, now);
+        if (result.ok) {
+          sched.status = "completed";
+          return;
+        }
+        if (result.status >= 500) {
+          this.handleTransientBotFailure(sched, now, room.nightStepDeadlineAt);
+          return;
+        }
+        sched.status = "permanent_failed";
+        sched.lastErrorKind = "permanent";
+      } catch (err) {
+        console.error(`[Bots] Transient night error for ${bot.name} in ${room.code}:`, err instanceof Error ? err.message : String(err));
+        this.handleTransientBotFailure(sched, now, room.nightStepDeadlineAt);
+      }
+      return;
+    }
+    const initialDeadlineAt = room.phaseDeadlineAt;
+    if (initialDeadlineAt === null || now >= initialDeadlineAt) return;
+    const livingBots = Array.from(room.players.values()).filter((p) => p.isBot && p.isAlive).sort((a, b) => a.seatIndex - b.seatIndex);
+    for (const bot of livingBots) {
+      if (room.phase !== "VOTING" || room.pause.isPaused) return;
+      const liveDeadline = room.phaseDeadlineAt;
+      if (liveDeadline === null || now >= liveDeadline) return;
+      const actionKey = `VOTING:${room.dayNumber}:vote`;
+      const scheduleKey = `${room.id}:${bot.id}`;
+      let sched = this.botSchedules.get(scheduleKey);
+      if (!sched || sched.actionKey !== actionKey) {
+        const currentRng = typeof bot.botRngState === "number" ? bot.botRngState : bot.botSeed ?? 1;
+        const delayDraw = drawBotThinkDelayMs(currentRng, 2e3, 6e3);
+        bot.botRngState = delayDraw.nextRngState;
+        const desiredAt = now + delayDraw.delayMs;
+        const scheduledAt = Math.min(desiredAt, Math.max(now, liveDeadline - 1e3));
+        sched = {
+          actionKey,
+          scheduledAt,
+          status: "pending",
+          transientAttempts: 0,
+          nextRetryAt: scheduledAt
+        };
+        this.botSchedules.set(scheduleKey, sched);
+      }
+      if (sched.status !== "pending" || now < sched.nextRetryAt) continue;
+      try {
+        if (room.phase !== "VOTING" || room.pause.isPaused || !bot.isAlive) continue;
+        if (room.phaseDeadlineAt === null || now >= room.phaseDeadlineAt) continue;
+        if (room.votes.has(bot.id)) {
+          sched.status = "completed";
+          continue;
+        }
+        const obs = buildBotObservation(this.buildClientState(room, bot, false, now));
+        if (!obs || !obs.voteStatus?.votingOpen || obs.voteStatus.hasVoted) {
+          sched.status = "permanent_failed";
+          sched.lastErrorKind = "permanent";
+          continue;
+        }
+        const currentRng = typeof bot.botRngState === "number" ? bot.botRngState : bot.botSeed ?? 1;
+        const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? "random", currentRng, now);
+        bot.botRngState = nextRngState;
+        if (decision.kind !== "vote") {
+          sched.status = "permanent_failed";
+          sched.lastErrorKind = "permanent";
+          continue;
+        }
+        const result = this.submitVote({ room, player: bot, isDisplayMode: false }, decision.targetId, now);
+        if (result.ok) {
+          sched.status = "completed";
+          continue;
+        }
+        if (result.status >= 500) {
+          this.handleTransientBotFailure(sched, now, room.phaseDeadlineAt);
+          continue;
+        }
+        sched.status = "permanent_failed";
+        sched.lastErrorKind = "permanent";
+      } catch (err) {
+        console.error(`[Bots] Transient vote error for ${bot.name} in ${room.code}:`, err instanceof Error ? err.message : String(err));
+        this.handleTransientBotFailure(sched, now, room.phaseDeadlineAt);
+      }
+    }
+  }
+  handleTransientBotFailure(sched, now, deadlineAt) {
+    sched.lastErrorKind = "transient";
+    sched.transientAttempts += 1;
+    if (sched.transientAttempts > 2) {
+      sched.status = "retry_exhausted";
+      return;
+    }
+    const backoffMs = sched.transientAttempts === 1 ? 500 : 1e3;
+    const nextRetryAt = now + backoffMs;
+    if (deadlineAt !== null && nextRetryAt >= deadlineAt) {
+      sched.status = "retry_exhausted";
+      return;
+    }
+    sched.nextRetryAt = nextRetryAt;
   }
   enterNightIntro(room, now) {
     assertTransition(room.phase, "NIGHT_INTRO");
@@ -2857,6 +3768,10 @@ var AfterHoursGameManager = class {
     if (p.revealedFaction) pub.revealedFaction = p.revealedFaction;
     if (p.eliminationReason) pub.eliminationReason = p.eliminationReason;
     if (p.eliminatedDay !== void 0) pub.eliminatedDay = p.eliminatedDay;
+    if (p.isBot) {
+      pub.isBot = true;
+      pub.botProfile = p.botProfile ?? "random";
+    }
     return pub;
   }
   /**
@@ -3028,7 +3943,8 @@ var AfterHoursGameManager = class {
       chat,
       victory: room.phase === "GAME_OVER" ? room.victory : null,
       // Neutral boolean ONLY for the player who owns activePrompt (never exposed for others!)
-      hasNightActionPending: Boolean(activePrompt && !activePrompt.submitted)
+      hasNightActionPending: Boolean(activePrompt && !activePrompt.submitted),
+      isQaBotMatch: Boolean(room.hasBotParticipants)
     };
   }
 };
@@ -3092,13 +4008,32 @@ var SupabasePersistenceStore = class {
   }
   async saveRoomSnapshot(snapshot) {
     const hostPlayer = snapshot.players.find((p) => p.isHost) ?? null;
+    const hasBots = snapshot.players.some((p) => p.isBot);
+    const persistedSettings = { ...snapshot.settings };
+    delete persistedSettings.qa_bots;
+    delete persistedSettings.qa_bot_match;
+    if (hasBots) {
+      const qaBots = {};
+      for (const p of snapshot.players) {
+        if (!p.isBot) continue;
+        qaBots[p.id] = {
+          profile: p.botProfile ?? "random",
+          seed: typeof p.botSeed === "number" ? p.botSeed : 1,
+          rngState: typeof p.botRngState === "number" ? p.botRngState : typeof p.botSeed === "number" ? p.botSeed : 1
+        };
+      }
+      persistedSettings.qa_bots = qaBots;
+    }
+    if (snapshot.isQaBotMatch) {
+      persistedSettings.qa_bot_match = true;
+    }
     const { error: roomErr } = await this.client.from("rooms").upsert(
       {
         id: snapshot.id,
         code: snapshot.code,
         status: snapshot.phase,
         host_player_id: hostPlayer?.id ?? null,
-        settings: snapshot.settings,
+        settings: persistedSettings,
         created_at: toIso(snapshot.createdAt)
       },
       { onConflict: "id" }
@@ -3286,7 +4221,7 @@ var SupabasePersistenceStore = class {
       const { error: chatErr } = await this.client.from("chat_messages").upsert(chatRows, { onConflict: "room_id,message_uid" });
       if (chatErr) throw new Error(`Supabase chat_messages upsert failed: ${chatErr.message}`);
     }
-    if (snapshot.phase === "GAME_OVER" && snapshot.victory) {
+    if (snapshot.phase === "GAME_OVER" && snapshot.victory && !snapshot.isQaBotMatch) {
       const { error: mhErr } = await this.client.from("match_history").upsert(
         {
           session_id: snapshot.sessionId,
@@ -3340,24 +4275,39 @@ var SupabasePersistenceStore = class {
       if (votesRes.error) throw new Error(`Supabase recovery failed reading votes for ${r.code}: ${votesRes.error.message}`);
       if (eventsRes.error) throw new Error(`Supabase recovery failed reading game_events for ${r.code}: ${eventsRes.error.message}`);
       if (privRes.error) throw new Error(`Supabase recovery failed reading private_events for ${r.code}: ${privRes.error.message}`);
-      const players = (playersRes.data ?? []).map((p) => ({
-        id: String(p.id),
-        name: String(p.display_name),
-        avatar: String(p.avatar),
-        tokenHash: String(p.session_token_hash),
-        isHost: Boolean(p.is_host),
-        isReady: Boolean(p.is_ready),
-        isAlive: Boolean(p.is_alive),
-        isConnected: false,
-        // Wait for WebSockets to re-attach after restart
-        seatIndex: Number(p.seat_index),
-        joinedAt: toMs(p.joined_at) ?? Date.now(),
-        lastSeenAt: toMs(p.last_seen_at) ?? Date.now(),
-        revealedRole: p.revealed_role ? String(p.revealed_role) : void 0,
-        revealedFaction: p.revealed_faction ? String(p.revealed_faction) : void 0,
-        eliminationReason: p.elimination_reason ?? void 0,
-        eliminatedDay: typeof p.eliminated_day === "number" ? p.eliminated_day : void 0
-      }));
+      const rawSettings = r.settings && typeof r.settings === "object" ? r.settings : {};
+      const rawQaBots = rawSettings.qa_bots && typeof rawSettings.qa_bots === "object" ? rawSettings.qa_bots : {};
+      const isQaBotMatch = Boolean(rawSettings.qa_bot_match);
+      const cleanSettings = { ...rawSettings };
+      delete cleanSettings.qa_bots;
+      delete cleanSettings.qa_bot_match;
+      const players = (playersRes.data ?? []).map((p) => {
+        const pid = String(p.id);
+        const botMeta = Object.prototype.hasOwnProperty.call(rawQaBots, pid) ? rawQaBots[pid] : void 0;
+        const isBot = Boolean(botMeta);
+        const botSeed = typeof botMeta?.seed === "number" ? botMeta.seed : void 0;
+        const botRngState = typeof botMeta?.rngState === "number" ? botMeta.rngState : botSeed;
+        const botProfile = botMeta?.profile === "defensive" || botMeta?.profile === "aggressive" || botMeta?.profile === "random" ? botMeta.profile : isBot ? "random" : void 0;
+        return {
+          id: pid,
+          name: String(p.display_name),
+          avatar: String(p.avatar),
+          tokenHash: String(p.session_token_hash),
+          isHost: isBot ? false : Boolean(p.is_host),
+          isReady: isBot ? true : Boolean(p.is_ready),
+          isAlive: Boolean(p.is_alive),
+          isConnected: isBot,
+          // Bots have no WebSocket; human players wait for WS re-attach
+          seatIndex: Number(p.seat_index),
+          joinedAt: toMs(p.joined_at) ?? Date.now(),
+          lastSeenAt: toMs(p.last_seen_at) ?? Date.now(),
+          revealedRole: p.revealed_role ? String(p.revealed_role) : void 0,
+          revealedFaction: p.revealed_faction ? String(p.revealed_faction) : void 0,
+          eliminationReason: p.elimination_reason ?? void 0,
+          eliminatedDay: typeof p.eliminated_day === "number" ? p.eliminated_day : void 0,
+          ...isBot ? { isBot: true, botProfile, botSeed, botRngState } : {}
+        };
+      });
       const narratorHistory = (eventsRes.data ?? []).map((ev) => ({
         id: String(ev.event_uid || ev.id),
         type: String(ev.event_type),
@@ -3421,7 +4371,8 @@ var SupabasePersistenceStore = class {
         phaseStartedAt: toMs(sess.phase_started_at) ?? Date.now(),
         phaseDeadlineAt: toMs(sess.phase_deadline_at),
         cameFromMorning: Boolean(sess.came_from_morning),
-        settings: r.settings,
+        settings: cleanSettings,
+        isQaBotMatch,
         players,
         displayTokenHashes: (dispRes.data ?? []).map((d) => String(d.token_hash)),
         roles: (rolesRes.data ?? []).map((role) => ({
@@ -3491,14 +4442,26 @@ var SupabasePersistenceStore = class {
     if (error || !data?.user) return null;
     return { id: data.user.id, email: data.user.email };
   }
+  async deleteLobbyPlayer(roomId, playerId) {
+    const { error } = await this.client.from("room_players").delete().eq("room_id", roomId).eq("id", playerId);
+    if (error) throw new Error(`Supabase lobby player delete failed: ${error.message}`);
+  }
   async loadCompletedMatchByPlayerSession(roomCode, tokenHash) {
     const normalized = roomCode.trim().toUpperCase();
-    const { data: roomRow, error: roomErr } = await this.client.from("rooms").select("id, code, status").eq("code", normalized).maybeSingle();
+    const { data: roomRow, error: roomErr } = await this.client.from("rooms").select("id, code, status, settings").eq("code", normalized).maybeSingle();
     if (roomErr) throw new Error(`Supabase rooms lookup failed: ${roomErr.message}`);
     if (!roomRow) return { status: "not_found" };
+    const rawSettings = roomRow.settings && typeof roomRow.settings === "object" ? roomRow.settings : {};
+    if (rawSettings.qa_bot_match === true) {
+      return { status: "qa_bot_forbidden" };
+    }
     const { data: playerRow, error: playerErr } = await this.client.from("room_players").select("id").eq("room_id", roomRow.id).eq("session_token_hash", tokenHash).maybeSingle();
     if (playerErr) throw new Error(`Supabase room_players lookup failed: ${playerErr.message}`);
     if (!playerRow) return { status: "not_found" };
+    const qaBots = rawSettings.qa_bots && typeof rawSettings.qa_bots === "object" ? rawSettings.qa_bots : {};
+    if (Object.prototype.hasOwnProperty.call(qaBots, String(playerRow.id))) {
+      return { status: "not_found" };
+    }
     const { data: sessionRow, error: sessErr } = await this.client.from("game_sessions").select("id, phase").eq("room_id", roomRow.id).maybeSingle();
     if (sessErr) throw new Error(`Supabase game_sessions lookup failed: ${sessErr.message}`);
     if (!sessionRow) return { status: "not_found" };
@@ -3648,6 +4611,11 @@ var InMemoryPersistenceStore = class {
   async deleteRoom(roomId) {
     this.rooms.delete(roomId);
   }
+  async deleteLobbyPlayer(roomId, playerId) {
+    const snap = this.rooms.get(roomId);
+    if (!snap || snap.phase !== "LOBBY") return;
+    snap.players = snap.players.filter((p) => p.id !== playerId);
+  }
   async verifyAuthToken(_accessToken) {
     return null;
   }
@@ -3655,8 +4623,10 @@ var InMemoryPersistenceStore = class {
     const normalized = roomCode.trim().toUpperCase();
     for (const snap of this.rooms.values()) {
       if (snap.code.toUpperCase() !== normalized) continue;
+      if (snap.isQaBotMatch) return { status: "qa_bot_forbidden" };
       const player = snap.players.find((p) => safeTokenHashEqual(p.tokenHash, tokenHash));
       if (!player) return { status: "not_found" };
+      if (player.isBot) return { status: "not_found" };
       if (snap.phase !== "GAME_OVER" || !snap.victory) {
         return { status: "in_progress" };
       }
@@ -4223,6 +5193,12 @@ async function resolveVerifiedCompletedMatch(roomCode, playerToken) {
     if (liveSession.isDisplayMode || !liveSession.player) {
       return { status: "display_forbidden" };
     }
+    if (liveSession.player.isBot) {
+      return { status: "not_found" };
+    }
+    if (liveSession.room.hasBotParticipants) {
+      return { status: "qa_bot_forbidden" };
+    }
     if (liveSession.room.phase !== "GAME_OVER" || !liveSession.room.victory) {
       return { status: "in_progress" };
     }
@@ -4342,6 +5318,11 @@ app.post("/api/archive/save", rlArchive, async (req, res) => {
     if (verified.status === "display_forbidden") {
       return res.status(403).json({
         error: "Shared display sessions cannot archive player match records."
+      });
+    }
+    if (verified.status === "qa_bot_forbidden") {
+      return res.status(403).json({
+        error: "QA matches with bot players cannot be archived or counted toward player statistics."
       });
     }
     if (verified.status === "in_progress") {
@@ -4531,6 +5512,99 @@ app.post("/api/rooms/transfer-host", (req, res) => {
   const parsed = z.object({ targetPlayerId: z.string().min(1).max(128) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid target player." });
   const result = manager.transferHost(session, parsed.data.targetPlayerId);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
+});
+var botProfileSchema = z.enum(["random", "defensive", "aggressive"]);
+app.post("/api/rooms/bots/add", async (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+    return res.status(403).json({ error: "Only the human room host can manage bot players." });
+  }
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player.id}`,
+    "Too many bot management requests. Please wait a moment."
+  )) {
+    return;
+  }
+  const parsed = z.object({
+    profile: botProfileSchema.default("random"),
+    count: z.number().int().min(1).max(20).optional()
+  }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: "Invalid bot request." });
+  const result = await manager.addBots(session, parsed.data);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.status(201).json({
+    addedBotIds: result.addedBotIds,
+    state: manager.buildClientState(session.room, session.player, session.isDisplayMode)
+  });
+});
+app.post("/api/rooms/bots/fill", async (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+    return res.status(403).json({ error: "Only the human room host can manage bot players." });
+  }
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player.id}`,
+    "Too many bot management requests. Please wait a moment."
+  )) {
+    return;
+  }
+  const parsed = z.object({ profile: botProfileSchema.default("random") }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: "Invalid bot profile." });
+  const result = await manager.fillBotsToMin(session, parsed.data);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.status(200).json({
+    addedBotIds: result.addedBotIds,
+    state: manager.buildClientState(session.room, session.player, session.isDisplayMode)
+  });
+});
+app.post("/api/rooms/bots/update", async (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+    return res.status(403).json({ error: "Only the human room host can manage bot players." });
+  }
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player.id}`,
+    "Too many bot management requests. Please wait a moment."
+  )) {
+    return;
+  }
+  const parsed = z.object({
+    playerId: z.string().min(1).max(128),
+    profile: botProfileSchema
+  }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: "Invalid bot update request." });
+  const result = await manager.updateBotProfile(session, parsed.data.playerId, parsed.data.profile);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
+});
+app.post("/api/rooms/bots/remove", async (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+    return res.status(403).json({ error: "Only the human room host can manage bot players." });
+  }
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameMutation,
+    `mut:${session.player.id}`,
+    "Too many bot management requests. Please wait a moment."
+  )) {
+    return;
+  }
+  const parsed = z.object({ playerId: z.string().min(1).max(128) }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: "Invalid bot removal request." });
+  const result = await manager.removeBot(session, parsed.data.playerId);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type {
   AvatarId,
+  BotProfile,
   ChatChannel,
   ChatMessageDTO,
   ClientGameState,
@@ -16,6 +17,8 @@ import type {
   VictorySummaryDTO,
   VoteStatusDTO,
 } from '../shared/types.ts';
+import { buildBotObservation } from './bots/botObservation.ts';
+import { decideBotAction, drawBotThinkDelayMs } from './bots/botEngine.ts';
 import {
   resolveNight,
   tallyVotes,
@@ -113,6 +116,10 @@ export interface ServerPlayer {
   revealedFaction?: Faction;
   eliminationReason?: 'night_attack' | 'day_vote' | 'bodyguard_sacrifice';
   eliminatedDay?: number;
+  isBot?: boolean;
+  botProfile?: BotProfile;
+  botSeed?: number;
+  botRngState?: number;
 }
 
 interface NightQueueItem {
@@ -157,6 +164,18 @@ export interface ServerRoom {
   idempotencyKeys: Set<string>;
   hostDisconnectedAt: number | null;
   pendingAdvanceAfterSubmitTimer?: number | null;
+  hasBotParticipants?: boolean;
+}
+
+type BotStepStatus = 'pending' | 'completed' | 'permanent_failed' | 'retry_exhausted';
+
+interface BotActionSchedule {
+  actionKey: string;
+  scheduledAt: number;
+  status: BotStepStatus;
+  transientAttempts: number;
+  nextRetryAt: number;
+  lastErrorKind?: 'permanent' | 'transient';
 }
 
 export interface AuthSession {
@@ -181,6 +200,7 @@ export class AfterHoursGameManager {
   private eventCounter = 0;
   private persistence: PersistenceRepository | null;
   private writeChains = new Map<string, Promise<void>>();
+  private botSchedules = new Map<string, BotActionSchedule>();
   private lastPersistError: string | null = null;
   private readonly hostDisconnectGraceMs: number;
 
@@ -267,6 +287,7 @@ export class AfterHoursGameManager {
       idempotencyKeys: Array.from(room.idempotencyKeys).slice(-250),
       hostDisconnectedAt: room.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: room.pendingAdvanceAfterSubmitTimer ?? null,
+      isQaBotMatch: Boolean(room.hasBotParticipants),
     };
   }
 
@@ -330,6 +351,7 @@ export class AfterHoursGameManager {
       idempotencyKeys: new Set(snapshot.idempotencyKeys),
       hostDisconnectedAt: snapshot.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer,
+      hasBotParticipants: Boolean(snapshot.isQaBotMatch),
     };
   }
 
@@ -352,6 +374,76 @@ export class AfterHoursGameManager {
         console.error(`[Persistence] Failed saving room ${room.code}:`, message);
       });
     this.writeChains.set(room.id, next);
+  }
+
+  /**
+   * Persists a room snapshot synchronously inside the room's write chain and rejects
+   * if persistence fails so callers can roll back in-memory state cleanly.
+   */
+  private async persistRoomStrict(room: ServerRoom): Promise<void> {
+    if (!this.persistence) return;
+    const repo = this.persistence;
+    const snapshot = this.serializeRoom(room);
+    const prev = this.writeChains.get(room.id) ?? Promise.resolve();
+    let capturedError: unknown = null;
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          await repo.saveRoomSnapshot(snapshot);
+          this.lastPersistError = null;
+        } catch (err) {
+          capturedError = err;
+          const message = err instanceof Error ? err.message : String(err);
+          this.lastPersistError = message;
+          console.error(`[Persistence] Strict save failed for room ${room.code}:`, message);
+        }
+      });
+    this.writeChains.set(room.id, next);
+    await next;
+    if (capturedError) {
+      throw capturedError;
+    }
+  }
+
+  private async deleteLobbyPlayerStrict(room: ServerRoom, playerId: string): Promise<void> {
+    if (!this.persistence) return;
+    const repo = this.persistence;
+    const prev = this.writeChains.get(room.id) ?? Promise.resolve();
+    let capturedError: unknown = null;
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          await repo.deleteLobbyPlayer(room.id, playerId);
+          this.lastPersistError = null;
+        } catch (err) {
+          capturedError = err;
+          const message = err instanceof Error ? err.message : String(err);
+          this.lastPersistError = message;
+          console.error(`[Persistence] Lobby player delete failed for room ${room.code}:`, message);
+        }
+      });
+    this.writeChains.set(room.id, next);
+    await next;
+    if (capturedError) {
+      throw capturedError;
+    }
+  }
+
+  private broadcastRoom(room: ServerRoom): void {
+    for (const listener of this.listeners) {
+      listener(room);
+    }
+  }
+
+  private clearBotSchedulesForRoom(roomId: string): void {
+    const prefix = `${roomId}:`;
+    for (const key of this.botSchedules.keys()) {
+      if (key.startsWith(prefix)) {
+        this.botSchedules.delete(key);
+      }
+    }
   }
 
   public async flushPendingWrites(): Promise<void> {
@@ -385,9 +477,14 @@ export class AfterHoursGameManager {
       const room = this.hydrateRoom(snap);
       room.recoveryLockVersion += 1;
 
-      // Ensure every player starts disconnected until their WebSocket reconnects
+      // Ensure human players wait for WebSocket reconnect while bots remain marked connected
       for (const p of room.players.values()) {
-        p.isConnected = false;
+        if (p.isBot) {
+          p.isHost = false;
+          p.isConnected = true;
+        } else {
+          p.isConnected = false;
+        }
       }
 
       this.roomsById.set(room.id, room);
@@ -491,6 +588,7 @@ export class AfterHoursGameManager {
 
     for (const room of searchRooms) {
       for (const player of room.players.values()) {
+        if (player.isBot) continue; // Bots have no usable client login/session tokens
         if (safeTokenEqual(player.tokenHash, tokenHash)) {
           return { room, player, isDisplayMode: false };
         }
@@ -753,6 +851,9 @@ export class AfterHoursGameManager {
     }
     const target = session.room.players.get(targetPlayerId);
     if (!target) return { ok: false, status: 404, error: 'Player not found.' };
+    if (target.isBot) {
+      return { ok: false, status: 400, error: 'Host ownership cannot be transferred to a bot player.' };
+    }
     if (target.id === session.player.id) return { ok: true };
 
     for (const p of session.room.players.values()) {
@@ -760,6 +861,228 @@ export class AfterHoursGameManager {
     }
     session.room.hostDisconnectedAt = target.isConnected ? null : Date.now();
     this.emit(session.room);
+    return { ok: true };
+  }
+
+  private getNextBotName(room: ServerRoom): string {
+    const used = new Set(Array.from(room.players.values()).map((p) => p.name.toLowerCase()));
+    let n = 1;
+    while (used.has(`bot ${n}`)) n += 1;
+    return `Bot ${n}`;
+  }
+
+  private createBotPlayer(
+    room: ServerRoom,
+    profile: BotProfile,
+    now: number,
+    seedOverride?: number
+  ): ServerPlayer {
+    const usedSeats = new Set(Array.from(room.players.values()).map((p) => p.seatIndex));
+    let seatIndex = 0;
+    while (usedSeats.has(seatIndex)) seatIndex += 1;
+
+    const avatars: AvatarId[] = ['pocketwatch', 'spectacles', 'compass', 'owl', 'key', 'chess', 'lantern', 'seal'];
+    const seed =
+      typeof seedOverride === 'number' && Number.isFinite(seedOverride)
+        ? seedOverride | 0
+        : crypto.randomInt(1, 0x7fffffff);
+
+    return {
+      id: crypto.randomUUID(),
+      name: this.getNextBotName(room),
+      avatar: avatars[seatIndex % avatars.length],
+      // Unrecoverable random hash — never issued to any client and rejected by authenticateToken
+      tokenHash: hashToken(crypto.randomBytes(48).toString('hex')),
+      isHost: false,
+      isReady: true,
+      isAlive: true,
+      isConnected: true,
+      seatIndex,
+      joinedAt: now,
+      lastSeenAt: now,
+      isBot: true,
+      botProfile: profile,
+      botSeed: seed,
+      botRngState: seed,
+    };
+  }
+
+  public async addBots(
+    session: AuthSession,
+    params: { profile: BotProfile; count?: number; seeds?: number[]; now?: number }
+  ): Promise<{ ok: true; addedBotIds: string[] } | { ok: false; status: number; error: string }> {
+    if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+      return { ok: false, status: 403, error: 'Only the human room host can manage bot players.' };
+    }
+    const room = session.room;
+    if (room.phase !== 'LOBBY') {
+      return { ok: false, status: 400, error: 'Bot players can only be added in the lobby.' };
+    }
+    const count = Math.max(1, Math.min(20, Math.floor(params.count ?? 1)));
+    if (room.players.size + count > room.settings.maxPlayers) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Cannot add ${count} bot(s): room capacity is ${room.settings.maxPlayers}.`,
+      };
+    }
+
+    const now = params.now ?? Date.now();
+    const prevRevision = room.revision;
+    const added: ServerPlayer[] = [];
+    for (let i = 0; i < count; i++) {
+      const bot = this.createBotPlayer(room, params.profile, now + i, params.seeds?.[i]);
+      room.players.set(bot.id, bot);
+      added.push(bot);
+    }
+    room.revision += 1;
+
+    try {
+      await this.persistRoomStrict(room);
+    } catch {
+      for (const bot of added) {
+        room.players.delete(bot.id);
+        this.botSchedules.delete(`${room.id}:${bot.id}`);
+      }
+      room.revision = prevRevision;
+      return { ok: false, status: 500, error: 'Unable to save bot players right now. Please try again.' };
+    }
+
+    this.broadcastRoom(room);
+    return { ok: true, addedBotIds: added.map((b) => b.id) };
+  }
+
+  public async fillBotsToMin(
+    session: AuthSession,
+    params: { profile: BotProfile; now?: number }
+  ): Promise<{ ok: true; addedBotIds: string[] } | { ok: false; status: number; error: string }> {
+    if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+      return { ok: false, status: 403, error: 'Only the human room host can manage bot players.' };
+    }
+    const room = session.room;
+    if (room.phase !== 'LOBBY') {
+      return { ok: false, status: 400, error: 'Bot players can only be added in the lobby.' };
+    }
+    const targetCount = Math.min(room.settings.minPlayers, room.settings.maxPlayers);
+    const needed = targetCount - room.players.size;
+    if (needed <= 0) {
+      return { ok: true, addedBotIds: [] };
+    }
+    return this.addBots(session, { profile: params.profile, count: needed, now: params.now });
+  }
+
+  public async updateBotProfile(
+    session: AuthSession,
+    targetPlayerId: string,
+    profile: BotProfile
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+      return { ok: false, status: 403, error: 'Only the human room host can manage bot players.' };
+    }
+    const room = session.room;
+    if (room.phase !== 'LOBBY') {
+      return { ok: false, status: 400, error: 'Bot profiles can only be changed in the lobby.' };
+    }
+    const target = room.players.get(targetPlayerId);
+    if (!target) return { ok: false, status: 404, error: 'Bot player not found.' };
+    if (!target.isBot) return { ok: false, status: 400, error: 'Selected player is not a bot.' };
+
+    const prevProfile = target.botProfile;
+    const prevRevision = room.revision;
+    target.botProfile = profile;
+    room.revision += 1;
+
+    try {
+      await this.persistRoomStrict(room);
+    } catch {
+      target.botProfile = prevProfile;
+      room.revision = prevRevision;
+      return { ok: false, status: 500, error: 'Unable to update bot profile right now. Please try again.' };
+    }
+
+    this.broadcastRoom(room);
+    return { ok: true };
+  }
+
+  public async removeBot(
+    session: AuthSession,
+    targetPlayerId: string
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+      return { ok: false, status: 403, error: 'Only the human room host can manage bot players.' };
+    }
+    const room = session.room;
+    if (room.phase !== 'LOBBY') {
+      return { ok: false, status: 400, error: 'Bot players can only be removed in the lobby.' };
+    }
+    const target = room.players.get(targetPlayerId);
+    if (!target) return { ok: false, status: 404, error: 'Bot player not found.' };
+    if (!target.isBot) return { ok: false, status: 400, error: 'Only bot players can be removed.' };
+
+    const prevRevision = room.revision;
+    const targetSnapshot: ServerPlayer = { ...target };
+    room.players.delete(targetPlayerId);
+    room.revision += 1;
+
+    // Step 1: Delete the operational seat row in room_players first.
+    // If deletion fails, nothing in the DB changed; restore memory cleanly.
+    // Ordering delete-before-metadata ensures that even if both Step 2 and
+    // compensating recovery fail, recovery ignores orphaned qa_bots metadata
+    // and can NEVER resurrect a deleted bot as a human player.
+    try {
+      await this.deleteLobbyPlayerStrict(room, targetPlayerId);
+    } catch {
+      room.players.set(targetSnapshot.id, targetSnapshot);
+      room.revision = prevRevision;
+      return {
+        ok: false,
+        status: 500,
+        error: 'Unable to remove bot player right now. Please try again.',
+      };
+    }
+
+    // Step 2: Persist updated rooms.settings.qa_bots without the removed bot.
+    try {
+      await this.persistRoomStrict(room);
+    } catch {
+      // Step 2 failed after room_players deletion committed.
+      // Execute compensating recovery to restore BOTH room_players (upserted on id)
+      // AND rooms.settings.qa_bots with exact bot metadata (profile, seed, rngState).
+      room.players.set(targetSnapshot.id, targetSnapshot);
+      room.revision = prevRevision;
+      try {
+        await this.persistRoomStrict(room);
+        return {
+          ok: false,
+          status: 500,
+          error: 'Unable to remove bot player right now. The bot was restored.',
+        };
+      } catch (compErr) {
+        // Compensating recovery ALSO failed: room_players delete already committed in DB.
+        // Align memory/UI with the committed deletion (never leave a phantom bot claiming
+        // to exist in DB), retain lastPersistError, log critically, and return 500.
+        // On server recovery, orphaned qa_bots entries without a room_players row are
+        // ignored and scrubbed during recovery persistence.
+        const msg = compErr instanceof Error ? compErr.message : String(compErr);
+        this.lastPersistError = msg;
+        console.error(
+          `[Persistence] CRITICAL: compensating restore failed for bot ${targetSnapshot.id} in room ${room.code}:`,
+          msg
+        );
+        room.players.delete(targetPlayerId);
+        room.revision = prevRevision + 1;
+        this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
+        this.broadcastRoom(room);
+        return {
+          ok: false,
+          status: 500,
+          error: 'Bot removal could not be fully confirmed. Please refresh the lobby to verify the roster.',
+        };
+      }
+    }
+
+    this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
+    this.broadcastRoom(room);
     return { ok: true };
   }
 
@@ -821,9 +1144,18 @@ export class AfterHoursGameManager {
   }
 
   private checkHostGraceExpiry(room: ServerRoom, now: number): boolean {
-    const hosts = Array.from(room.players.values()).filter((p) => p.isHost);
+    // Defense-in-depth: strip host flag from any bot unconditionally
+    let strippedBotHost = false;
+    for (const p of room.players.values()) {
+      if (p.isBot && p.isHost) {
+        p.isHost = false;
+        strippedBotHost = true;
+      }
+    }
 
-    // Defensive invariant repair: strictly one host whenever players exist
+    const hosts = Array.from(room.players.values()).filter((p) => p.isHost && !p.isBot);
+
+    // Defensive invariant repair: strictly one human host whenever human players exist
     if (hosts.length > 1) {
       const keep =
         hosts
@@ -837,6 +1169,16 @@ export class AfterHoursGameManager {
         p.isHost = p.id === keep.id;
       }
       room.hostDisconnectedAt = keep.isConnected ? null : room.hostDisconnectedAt ?? now;
+      this.emit(room);
+      return true;
+    }
+
+    if (strippedBotHost) {
+      const elected = hosts[0] ?? this.migrateHostDeterministically(room, '');
+      if (elected) {
+        this.emit(room);
+        return true;
+      }
       this.emit(room);
       return true;
     }
@@ -878,7 +1220,7 @@ export class AfterHoursGameManager {
 
   private migrateHostDeterministically(room: ServerRoom, departingHostId: string): ServerPlayer | null {
     const candidates = Array.from(room.players.values())
-      .filter((p) => p.id !== departingHostId && p.isConnected)
+      .filter((p) => !p.isBot && p.id !== departingHostId && p.isConnected)
       .sort((a, b) => {
         if (a.isAlive !== b.isAlive) return a.isAlive ? -1 : 1;
         return a.joinedAt - b.joinedAt;
@@ -925,6 +1267,12 @@ export class AfterHoursGameManager {
         return { ok: false, status: 400, error: check.errors[0] };
       }
     }
+
+    // Permanently latch QA bot match status for this room/session once any match starts with bots
+    if (Array.from(room.players.values()).some((p) => p.isBot)) {
+      room.hasBotParticipants = true;
+    }
+    this.clearBotSchedulesForRoom(room.id);
 
     // Reset match state cleanly
     for (const p of room.players.values()) {
@@ -993,10 +1341,12 @@ export class AfterHoursGameManager {
     room.independentWinners = [];
     room.victory = null;
     room.pendingAdvanceAfterSubmitTimer = null;
+    // NOTE: Do NOT clear room.hasBotParticipants because room.sessionId is reused across restarts.
+    this.clearBotSchedulesForRoom(room.id);
 
     for (const p of room.players.values()) {
       p.isAlive = true;
-      p.isReady = p.isHost;
+      p.isReady = p.isBot ? true : p.isHost;
       p.revealedRole = undefined;
       p.revealedFaction = undefined;
       p.eliminationReason = undefined;
@@ -1336,6 +1686,7 @@ export class AfterHoursGameManager {
     const player = session.player;
     const room = session.room;
     if (!player) return { ok: false, status: 403, error: 'Display mode cannot send chat messages.' };
+    if (player.isBot) return { ok: false, status: 403, error: 'Bot players cannot send chat messages.' };
 
     const body = params.body.trim().slice(0, 400);
     if (!body) return { ok: false, status: 400, error: 'Message cannot be empty.' };
@@ -1533,33 +1884,260 @@ export class AfterHoursGameManager {
             this.emit(room);
           }
         }
+        if (room.phase === 'NIGHT_ACTIONS' && room.pendingAdvanceAfterSubmitTimer === null) {
+          this.processBots(room, now);
+        }
         return;
       }
 
-      if (!room.phaseDeadlineAt || now < room.phaseDeadlineAt) return;
-
-      switch (room.phase) {
-        case 'ROLE_ASSIGNMENT':
-          this.enterNightIntro(room, now);
-          break;
-        case 'NIGHT_INTRO':
-          this.enterNightActions(room, now);
-          break;
-        case 'MORNING_ANNOUNCEMENT':
-          this.checkVictoryAfterMorning(room, now);
-          break;
-        case 'DISCUSSION':
-          this.enterVoting(room, now);
-          break;
-        case 'VOTING':
-          this.enterExecution(room, now);
-          break;
-        case 'EXECUTION':
-          this.checkVictoryAfterExecution(room, now);
-          break;
-        default:
-          break;
+      if (room.phaseDeadlineAt && now >= room.phaseDeadlineAt) {
+        switch (room.phase) {
+          case 'ROLE_ASSIGNMENT':
+            this.enterNightIntro(room, now);
+            break;
+          case 'NIGHT_INTRO':
+            this.enterNightActions(room, now);
+            break;
+          case 'MORNING_ANNOUNCEMENT':
+            this.checkVictoryAfterMorning(room, now);
+            break;
+          case 'DISCUSSION':
+            this.enterVoting(room, now);
+            break;
+          case 'VOTING':
+            this.enterExecution(room, now);
+            break;
+          case 'EXECUTION':
+            this.checkVictoryAfterExecution(room, now);
+            break;
+          default:
+            break;
+        }
       }
+
+      // Run bots strictly AFTER expiration/transition/victory checks complete.
+      this.processBots(room, now);
+  }
+
+  /**
+   * Executes host-controlled QA bot decisions strictly within the existing 500ms tick.
+   * - Never runs when inactive, paused, or during the 1.2s night privacy beat.
+   * - Re-validates phase, active prompt, actor eligibility, and deadline immediately before dispatch.
+   * - Distinguishes permanent validation rejections (never retry) from transient errors
+   *   (bounded max 2 retries with 500ms -> 1000ms backoff).
+   * - Isolates each bot in its own try/catch so one failure never blocks others or humans.
+   */
+  public processBots(room: ServerRoom, now = Date.now()): void {
+    if (!isMatchActive(room.phase)) return;
+    if (room.pause.isPaused) return;
+    if (room.phase !== 'NIGHT_ACTIONS' && room.phase !== 'VOTING') return;
+
+    const roomPrefix = `${room.id}:`;
+    for (const key of this.botSchedules.keys()) {
+      if (!key.startsWith(roomPrefix)) continue;
+      const pid = key.slice(roomPrefix.length);
+      if (!room.players.has(pid)) {
+        this.botSchedules.delete(key);
+      }
+    }
+
+    if (room.phase === 'NIGHT_ACTIONS') {
+      if (room.pendingAdvanceAfterSubmitTimer !== null) return;
+      const active = room.nightQueue[room.nightQueueIndex];
+      if (!active) return;
+      const bot = room.players.get(active.actorId);
+      if (!bot || !bot.isBot || !bot.isAlive) return;
+
+      const deadlineAt = room.nightStepDeadlineAt;
+      if (deadlineAt !== null && now >= deadlineAt) return;
+
+      const actionKey = `NIGHT_ACTIONS:${room.dayNumber}:${active.promptId}`;
+      const scheduleKey = `${room.id}:${bot.id}`;
+      let sched = this.botSchedules.get(scheduleKey);
+      if (!sched || sched.actionKey !== actionKey) {
+        const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
+        const delayDraw = drawBotThinkDelayMs(currentRng, 1000, 3000);
+        bot.botRngState = delayDraw.nextRngState;
+        const desiredAt = now + delayDraw.delayMs;
+        const scheduledAt =
+          deadlineAt !== null ? Math.min(desiredAt, Math.max(now, deadlineAt - 1000)) : desiredAt;
+        sched = {
+          actionKey,
+          scheduledAt,
+          status: 'pending',
+          transientAttempts: 0,
+          nextRetryAt: scheduledAt,
+        };
+        this.botSchedules.set(scheduleKey, sched);
+      }
+
+      if (sched.status !== 'pending' || now < sched.nextRetryAt) return;
+
+      try {
+        // Immediate pre-dispatch validation
+        if (
+          room.phase !== 'NIGHT_ACTIONS' ||
+          room.pause.isPaused ||
+          room.pendingAdvanceAfterSubmitTimer !== null ||
+          !bot.isAlive
+        ) {
+          return;
+        }
+        const liveActive = room.nightQueue[room.nightQueueIndex];
+        if (!liveActive || liveActive.actorId !== bot.id || liveActive.promptId !== active.promptId) {
+          sched.status = 'permanent_failed';
+          sched.lastErrorKind = 'permanent';
+          return;
+        }
+        if (room.nightStepDeadlineAt !== null && now >= room.nightStepDeadlineAt) {
+          sched.status = 'permanent_failed';
+          sched.lastErrorKind = 'permanent';
+          return;
+        }
+        const alreadySubmitted = room.nightActions.some(
+          (a) =>
+            a.nightNumber === room.dayNumber &&
+            a.actorId === bot.id &&
+            a.actionType === liveActive.actionType
+        );
+        if (alreadySubmitted) {
+          sched.status = 'completed';
+          return;
+        }
+
+        const obs = buildBotObservation(this.buildClientState(room, bot, false, now));
+        if (!obs || !obs.activePrompt || obs.activePrompt.submitted || obs.activePrompt.promptId !== active.promptId) {
+          sched.status = 'permanent_failed';
+          sched.lastErrorKind = 'permanent';
+          return;
+        }
+
+        const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
+        const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? 'random', currentRng, now);
+        bot.botRngState = nextRngState;
+
+        if (decision.kind !== 'night_action' || decision.payload.promptId !== active.promptId) {
+          sched.status = 'permanent_failed';
+          sched.lastErrorKind = 'permanent';
+          return;
+        }
+
+        const result = this.submitNightAction({ room, player: bot, isDisplayMode: false }, decision.payload, now);
+        if (result.ok) {
+          sched.status = 'completed';
+          return;
+        }
+        if (result.status >= 500) {
+          this.handleTransientBotFailure(sched, now, room.nightStepDeadlineAt);
+          return;
+        }
+        // Permanent validation/auth/stale/deadline rejection — NEVER retry
+        sched.status = 'permanent_failed';
+        sched.lastErrorKind = 'permanent';
+      } catch (err) {
+        console.error(`[Bots] Transient night error for ${bot.name} in ${room.code}:`, err instanceof Error ? err.message : String(err));
+        this.handleTransientBotFailure(sched, now, room.nightStepDeadlineAt);
+      }
+      return;
+    }
+
+    // VOTING phase
+    const initialDeadlineAt = room.phaseDeadlineAt;
+    if (initialDeadlineAt === null || now >= initialDeadlineAt) return;
+
+    const livingBots = Array.from(room.players.values())
+      .filter((p) => p.isBot && p.isAlive)
+      .sort((a, b) => a.seatIndex - b.seatIndex);
+
+    for (const bot of livingBots) {
+      if (room.phase !== 'VOTING' || room.pause.isPaused) return;
+      const liveDeadline = room.phaseDeadlineAt;
+      if (liveDeadline === null || now >= liveDeadline) return;
+
+      const actionKey = `VOTING:${room.dayNumber}:vote`;
+      const scheduleKey = `${room.id}:${bot.id}`;
+      let sched = this.botSchedules.get(scheduleKey);
+      if (!sched || sched.actionKey !== actionKey) {
+        const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
+        const delayDraw = drawBotThinkDelayMs(currentRng, 2000, 6000);
+        bot.botRngState = delayDraw.nextRngState;
+        const desiredAt = now + delayDraw.delayMs;
+        const scheduledAt = Math.min(desiredAt, Math.max(now, liveDeadline - 1000));
+        sched = {
+          actionKey,
+          scheduledAt,
+          status: 'pending',
+          transientAttempts: 0,
+          nextRetryAt: scheduledAt,
+        };
+        this.botSchedules.set(scheduleKey, sched);
+      }
+
+      if (sched.status !== 'pending' || now < sched.nextRetryAt) continue;
+
+      try {
+        // Immediate pre-dispatch validation (including updated compressed deadline from earlier votes)
+        if (room.phase !== 'VOTING' || room.pause.isPaused || !bot.isAlive) continue;
+        if (room.phaseDeadlineAt === null || now >= room.phaseDeadlineAt) continue;
+        if (room.votes.has(bot.id)) {
+          sched.status = 'completed';
+          continue;
+        }
+
+        const obs = buildBotObservation(this.buildClientState(room, bot, false, now));
+        if (!obs || !obs.voteStatus?.votingOpen || obs.voteStatus.hasVoted) {
+          sched.status = 'permanent_failed';
+          sched.lastErrorKind = 'permanent';
+          continue;
+        }
+
+        const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
+        const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? 'random', currentRng, now);
+        bot.botRngState = nextRngState;
+
+        if (decision.kind !== 'vote') {
+          sched.status = 'permanent_failed';
+          sched.lastErrorKind = 'permanent';
+          continue;
+        }
+
+        const result = this.submitVote({ room, player: bot, isDisplayMode: false }, decision.targetId, now);
+        if (result.ok) {
+          sched.status = 'completed';
+          continue;
+        }
+        if (result.status >= 500) {
+          this.handleTransientBotFailure(sched, now, room.phaseDeadlineAt);
+          continue;
+        }
+        sched.status = 'permanent_failed';
+        sched.lastErrorKind = 'permanent';
+      } catch (err) {
+        console.error(`[Bots] Transient vote error for ${bot.name} in ${room.code}:`, err instanceof Error ? err.message : String(err));
+        this.handleTransientBotFailure(sched, now, room.phaseDeadlineAt);
+      }
+    }
+  }
+
+  private handleTransientBotFailure(
+    sched: BotActionSchedule,
+    now: number,
+    deadlineAt: number | null
+  ): void {
+    sched.lastErrorKind = 'transient';
+    sched.transientAttempts += 1;
+    // Bounded policy: max 2 retries (3 total attempts) with 500ms -> 1000ms backoff
+    if (sched.transientAttempts > 2) {
+      sched.status = 'retry_exhausted';
+      return;
+    }
+    const backoffMs = sched.transientAttempts === 1 ? 500 : 1000;
+    const nextRetryAt = now + backoffMs;
+    if (deadlineAt !== null && nextRetryAt >= deadlineAt) {
+      sched.status = 'retry_exhausted';
+      return;
+    }
+    sched.nextRetryAt = nextRetryAt;
   }
 
   private enterNightIntro(room: ServerRoom, now: number): void {
@@ -1922,6 +2500,10 @@ export class AfterHoursGameManager {
     if (p.revealedFaction) pub.revealedFaction = p.revealedFaction;
     if (p.eliminationReason) pub.eliminationReason = p.eliminationReason;
     if (p.eliminatedDay !== undefined) pub.eliminatedDay = p.eliminatedDay;
+    if (p.isBot) {
+      pub.isBot = true;
+      pub.botProfile = p.botProfile ?? 'random';
+    }
     return pub;
   }
 
@@ -2141,6 +2723,7 @@ export class AfterHoursGameManager {
       victory: room.phase === 'GAME_OVER' ? room.victory : null,
       // Neutral boolean ONLY for the player who owns activePrompt (never exposed for others!)
       hasNightActionPending: Boolean(activePrompt && !activePrompt.submitted),
+      isQaBotMatch: Boolean(room.hasBotParticipants),
     };
   }
 }

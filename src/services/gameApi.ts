@@ -356,6 +356,42 @@ export const gameApi = {
     });
   },
 
+  async addBots(
+    profile: 'random' | 'defensive' | 'aggressive',
+    count = 1
+  ): Promise<{ state: ClientGameState; addedBotIds: string[] }> {
+    return apiFetch('/api/rooms/bots/add', {
+      method: 'POST',
+      body: JSON.stringify({ profile, count }),
+    });
+  },
+
+  async fillBotsToMin(
+    profile: 'random' | 'defensive' | 'aggressive'
+  ): Promise<{ state: ClientGameState; addedBotIds: string[] }> {
+    return apiFetch('/api/rooms/bots/fill', {
+      method: 'POST',
+      body: JSON.stringify({ profile }),
+    });
+  },
+
+  async updateBotProfile(
+    playerId: string,
+    profile: 'random' | 'defensive' | 'aggressive'
+  ): Promise<{ state: ClientGameState }> {
+    return apiFetch('/api/rooms/bots/update', {
+      method: 'POST',
+      body: JSON.stringify({ playerId, profile }),
+    });
+  },
+
+  async removeBot(playerId: string): Promise<{ state: ClientGameState }> {
+    return apiFetch('/api/rooms/bots/remove', {
+      method: 'POST',
+      body: JSON.stringify({ playerId }),
+    });
+  },
+
   async startGame(): Promise<{ state: ClientGameState }> {
     return apiFetch('/api/game/start', { method: 'POST' });
   },

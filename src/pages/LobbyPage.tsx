@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Copy, Check, LogOut, Play, Settings, MessageSquare, Users, RefreshCw } from 'lucide-react';
-import type { ChatChannel, ClientGameState, RoomSettings } from '../../shared/types.ts';
+import { Copy, Check, LogOut, Play, Settings, MessageSquare, Users, RefreshCw, Bot, UserPlus } from 'lucide-react';
+import type { BotProfile, ChatChannel, ClientGameState, RoomSettings } from '../../shared/types.ts';
 import type { ConnectionStatus } from '../services/realtime.ts';
 import { PlayerListPanel } from '../components/player/PlayerListPanel.tsx';
 import { HostSettingsPanel } from '../components/lobby/HostSettingsDrawer.tsx';
@@ -16,6 +16,10 @@ export function LobbyPage({
   onStartGame,
   onSendChat,
   onLeave,
+  onAddBot,
+  onFillBotsToMin,
+  onUpdateBotProfile,
+  onRemoveBot,
 }: {
   state: ClientGameState;
   connectionStatus: ConnectionStatus;
@@ -26,10 +30,15 @@ export function LobbyPage({
   onStartGame: () => Promise<void>;
   onSendChat: (channel: ChatChannel, body: string) => Promise<void>;
   onLeave: () => Promise<void>;
+  onAddBot?: (profile: BotProfile) => Promise<void>;
+  onFillBotsToMin?: (profile: BotProfile) => Promise<void>;
+  onUpdateBotProfile?: (playerId: string, profile: BotProfile) => Promise<void>;
+  onRemoveBot?: (playerId: string) => Promise<void>;
 }) {
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [tab, setTab] = useState<'players' | 'settings' | 'chat'>('players');
+  const [botProfile, setBotProfile] = useState<BotProfile>('random');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -205,13 +214,77 @@ export function LobbyPage({
         <div className="grid grid-cols-1 md:grid-cols-12 gap-5 lg:gap-7 items-start">
           <div className={`md:col-span-7 space-y-6 min-w-0 ${tab === 'players' ? 'block' : 'hidden md:block'}`}>
             <div className="space-y-3">
-              <h2 className="font-display text-2xl text-[#F0EDE6]">Seated Guests</h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-2xl text-[#F0EDE6]">Seated Guests</h2>
+                {state.isQaBotMatch && (
+                  <span className="text-xs text-[#9B968B]">
+                    QA room · excluded from archives &amp; stats
+                  </span>
+                )}
+              </div>
+
+              {isHost && !state.isDisplayMode && onAddBot && onFillBotsToMin && (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#18181D] border border-white/8">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-[#DFD0AE]">
+                      <Bot className="w-3.5 h-3.5 text-[#C9A45C]" aria-hidden="true" />
+                      <span>QA Bot Players</span>
+                    </div>
+                    <p className="text-[11px] text-[#9B968B]">
+                      Bot matches are QA-only and cannot be archived or counted toward player stats.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <select
+                      aria-label="Default bot profile"
+                      disabled={busy}
+                      value={botProfile}
+                      onChange={(e) => setBotProfile(e.target.value as BotProfile)}
+                      className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#121216] border border-white/10 text-xs text-[#F0EDE6] focus:border-[#C9A45C]/50 focus:outline-none disabled:opacity-50"
+                    >
+                      <option value="random">Random</option>
+                      <option value="defensive">Defensive</option>
+                      <option value="aggressive">Aggressive</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={busy || state.players.length >= state.settings.maxPlayers}
+                      onClick={() => handleAction(() => onAddBot(botProfile))}
+                      className="min-h-[38px] px-3 py-1.5 rounded-lg border border-white/12 text-xs text-[#F0EDE6] hover:border-[#C9A45C]/45 flex items-center gap-1.5 disabled:opacity-40 transition-colors whitespace-nowrap"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Add Bot</span>
+                    </button>
+                    {state.players.length < state.settings.minPlayers && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleAction(() => onFillBotsToMin(botProfile))}
+                        className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#C9A45C]/15 border border-[#C9A45C]/35 text-xs text-[#DFD0AE] hover:bg-[#C9A45C]/25 disabled:opacity-40 transition-colors whitespace-nowrap"
+                      >
+                        Fill to {Math.min(state.settings.minPlayers, state.settings.maxPlayers)}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <PlayerListPanel
                 players={state.players}
                 self={state.self}
                 isLobby={true}
                 canTransferHost={isHost}
                 onTransferHost={(id) => handleAction(() => onTransferHost(id))}
+                canManageBots={isHost && !state.isDisplayMode}
+                onUpdateBotProfile={
+                  onUpdateBotProfile
+                    ? (id, profile) => handleAction(() => onUpdateBotProfile(id, profile))
+                    : undefined
+                }
+                onRemoveBot={
+                  onRemoveBot ? (id) => handleAction(() => onRemoveBot(id)) : undefined
+                }
+                busy={busy}
               />
             </div>
 

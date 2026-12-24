@@ -326,7 +326,11 @@ export function GamePage({
               </button>
             )}
 
-            {isSignedIn && (
+            {isSignedIn && state.isQaBotMatch ? (
+              <span className="text-xs text-[#9B968B]">
+                QA bot match · excluded from archives and stats
+              </span>
+            ) : isSignedIn ? (
               <button
                 type="button"
                 disabled={archivedSaved || isBusy('archive')}
@@ -339,7 +343,7 @@ export function GamePage({
                 {archivedSaved ? <Check className="w-4 h-4 text-[#C9A45C]" /> : <Bookmark className="w-4 h-4" />}
                 <span>{archivedSaved ? 'Saved to Archive' : 'Save to Archive'}</span>
               </button>
-            )}
+            ) : null}
 
             <button
               type="button"
