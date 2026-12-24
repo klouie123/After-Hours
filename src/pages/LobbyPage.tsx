@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Copy, Check, LogOut, Play, Settings, MessageSquare, Users, RefreshCw, Bot, UserPlus } from 'lucide-react';
 import type { BotProfile, ChatChannel, ClientGameState, RoomSettings } from '../../shared/types.ts';
 import type { ConnectionStatus } from '../services/realtime.ts';
+import { audioEngine } from '../services/audio.ts';
 import { PlayerListPanel } from '../components/player/PlayerListPanel.tsx';
 import { HostSettingsPanel } from '../components/lobby/HostSettingsDrawer.tsx';
 import { ChatPanel } from '../components/chat/ChatPanel.tsx';
@@ -42,8 +43,28 @@ export function LobbyPage({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    audioEngine.setMuted(!state.settings.audioEnabled);
+  }, [state.settings.audioEnabled]);
+
+  useEffect(() => {
+    const unlockOnce = () => {
+      audioEngine.unlock();
+    };
+    window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+    return () => window.removeEventListener('pointerdown', unlockOnce);
+  }, []);
+
+  useEffect(() => {
+    // Play lobby_welcome at most once per unique event ID using the existing audio engine.
+    audioEngine.playNarratorEvent(state.narrator);
+  }, [state.narrator.id]);
+
   const isHost = Boolean(state.self?.isHost);
-  const canStart = isHost && state.players.length >= state.settings.minPlayers;
+  const canStart =
+    isHost &&
+    state.players.length >= state.settings.minPlayers &&
+    state.players.length <= state.settings.maxPlayers;
 
   const shareUrl = `${window.location.origin}/?room=${state.roomCode}`;
 
@@ -127,7 +148,10 @@ export function LobbyPage({
               Room {state.roomCode}
             </h1>
             <p className="text-xs md:text-sm text-[#9B968B]">
-              Minimum {state.settings.minPlayers} players required to begin. Every guest plays privately on their own device.
+              Start anytime between{' '}
+              <span className="text-[#CFCAC0] tabular-nums">{state.settings.minPlayers}</span> and{' '}
+              <span className="text-[#CFCAC0] tabular-nums">{state.settings.maxPlayers}</span>{' '}
+              players — roles auto-balance from the actual seated count when the match begins.
             </p>
           </div>
 
@@ -291,6 +315,7 @@ export function LobbyPage({
             <div className="hidden md:block">
               <HostSettingsPanel
                 settings={state.settings}
+                playerCount={state.players.length}
                 isHost={isHost}
                 onUpdate={(patch) => handleAction(() => onUpdateSettings(patch))}
                 saving={busy}
@@ -301,6 +326,7 @@ export function LobbyPage({
           <div className={`md:hidden ${tab === 'settings' ? 'block' : 'hidden'}`}>
             <HostSettingsPanel
               settings={state.settings}
+              playerCount={state.players.length}
               isHost={isHost}
               onUpdate={(patch) => handleAction(() => onUpdateSettings(patch))}
               saving={busy}

@@ -422,9 +422,18 @@ export function registerStageUpdateTests(test: TestFn): void {
     );
     assert.equal(engine.hasPlayedEvent('nar-new-1'), true);
 
-    // Manifest honesty check: zero unrecorded assets marked ready
+    // Manifest honesty check: every entry/locale marked ready MUST exist as a real non-empty file on disk
     for (const [key, entry] of Object.entries(AUDIO_ASSET_MANIFEST)) {
-      assert.equal(entry.status, 'pending_recording', `Unrecorded audio entry ${key} must not claim ready`);
+      for (const lang of ['en', 'fil'] as const) {
+        const claimedReady = entry.readyLanguages ? Boolean(entry.readyLanguages[lang]) : entry.status === 'ready';
+        const diskPath = `public${entry.paths[lang]}`;
+        const exists = fs.existsSync(diskPath) && fs.statSync(diskPath).size > 2048;
+        assert.equal(
+          claimedReady,
+          exists,
+          `Manifest honesty mismatch for ${key} (${lang}): ready=${claimedReady}, fileExists=${exists}`
+        );
+      }
     }
     assert.ok(PHASE_ATMOSPHERE.ROLE_BRIEFING);
     assert.ok(PHASE_ATMOSPHERE.NIGHT_ACTIONS);

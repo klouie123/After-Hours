@@ -1,7 +1,10 @@
 import { useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
-import { AVATAR_OPTIONS, type AvatarId, type PresetKey } from '../../shared/types.ts';
-import { ROLE_PRESETS } from '../../game/roles/roleRegistry.ts';
+import { AVATAR_OPTIONS, type AvatarId } from '../../shared/types.ts';
+import {
+  SUPPORTED_MAX_PLAYERS,
+  SUPPORTED_MIN_PLAYERS,
+} from '../../game/roles/roleRegistry.ts';
 import { AvatarGlyph } from '../components/shared/AvatarGlyph.tsx';
 import { SceneBackdrop } from '../components/shared/SceneBackdrop.tsx';
 
@@ -10,15 +13,38 @@ export function CreateRoomPage({
   onCreate,
 }: {
   onBack: () => void;
-  onCreate: (params: { hostName: string; hostAvatar: AvatarId; preset: PresetKey }) => Promise<void>;
+  onCreate: (params: {
+    hostName: string;
+    hostAvatar: AvatarId;
+    minPlayers: number;
+    maxPlayers: number;
+  }) => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [avatar, setAvatar] = useState<AvatarId>('lantern');
-  const [preset, setPreset] = useState<PresetKey>(6);
+  const [minPlayers, setMinPlayers] = useState<number>(SUPPORTED_MIN_PLAYERS);
+  const [maxPlayers, setMaxPlayers] = useState<number>(SUPPORTED_MAX_PLAYERS);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const presets: PresetKey[] = [6, 8, 10, 12, 15, 20];
+  const playerOptions = Array.from(
+    { length: SUPPORTED_MAX_PLAYERS - SUPPORTED_MIN_PLAYERS + 1 },
+    (_, i) => SUPPORTED_MIN_PLAYERS + i
+  );
+
+  const handleMinChange = (value: number) => {
+    setMinPlayers(value);
+    if (maxPlayers < value) {
+      setMaxPlayers(value);
+    }
+  };
+
+  const handleMaxChange = (value: number) => {
+    setMaxPlayers(value);
+    if (minPlayers > value) {
+      setMinPlayers(value);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -26,10 +52,25 @@ export function CreateRoomPage({
       setError('Enter your display name to host the room.');
       return;
     }
+    if (
+      minPlayers < SUPPORTED_MIN_PLAYERS ||
+      maxPlayers > SUPPORTED_MAX_PLAYERS ||
+      minPlayers > maxPlayers
+    ) {
+      setError(
+        `Choose a valid player range between ${SUPPORTED_MIN_PLAYERS} and ${SUPPORTED_MAX_PLAYERS}.`
+      );
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
-      await onCreate({ hostName: name.trim(), hostAvatar: avatar, preset });
+      await onCreate({
+        hostName: name.trim(),
+        hostAvatar: avatar,
+        minPlayers,
+        maxPlayers,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create room.');
     } finally {
@@ -100,30 +141,50 @@ export function CreateRoomPage({
             </div>
           </div>
 
-          <div className="space-y-2">
-            <p className="text-xs font-medium text-[#DFD0AE]">Starting Role Preset</p>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-              {presets.map((p) => {
-                const active = preset === p;
-                return (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => setPreset(p)}
-                    className={`min-h-[54px] px-3.5 py-2.5 rounded-xl border text-left transition-colors ${
-                      active
-                        ? 'bg-[#C9A45C]/15 border-[#C9A45C] text-[#F0EDE6]'
-                        : 'bg-[#18181D] border-white/10 text-[#9B968B] hover:border-white/25'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold tabular-nums">{p} Players</div>
-                    <div className="text-[11px] text-[#9B968B] truncate">
-                      {ROLE_PRESETS[p].description}
-                    </div>
-                  </button>
-                );
-              })}
+          <div className="space-y-3">
+            <p className="text-xs font-medium text-[#DFD0AE]">Room Player Range</p>
+            <div className="grid grid-cols-2 gap-3">
+              <label htmlFor="min-players" className="space-y-1.5 block">
+                <span className="text-[11px] text-[#9B968B] block">Minimum Players</span>
+                <select
+                  id="min-players"
+                  value={minPlayers}
+                  onChange={(e) => handleMinChange(Number(e.target.value))}
+                  className="w-full min-h-[48px] rounded-xl bg-[#18181D] border border-white/10 px-3.5 text-base sm:text-sm text-[#F0EDE6] tabular-nums focus:outline-none focus:border-[#C9A45C]"
+                >
+                  {playerOptions.map((n) => (
+                    <option key={n} value={n}>
+                      {n} Players
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label htmlFor="max-players" className="space-y-1.5 block">
+                <span className="text-[11px] text-[#9B968B] block">Maximum Players</span>
+                <select
+                  id="max-players"
+                  value={maxPlayers}
+                  onChange={(e) => handleMaxChange(Number(e.target.value))}
+                  className="w-full min-h-[48px] rounded-xl bg-[#18181D] border border-white/10 px-3.5 text-base sm:text-sm text-[#F0EDE6] tabular-nums focus:outline-none focus:border-[#C9A45C]"
+                >
+                  {playerOptions
+                    .filter((n) => n >= minPlayers)
+                    .map((n) => (
+                      <option key={n} value={n}>
+                        {n} Players
+                      </option>
+                    ))}
+                </select>
+              </label>
             </div>
+            <p className="text-xs text-[#9B968B] leading-relaxed">
+              You can start anytime once at least{' '}
+              <span className="text-[#CFCAC0] tabular-nums">{minPlayers}</span> guests are seated
+              (up to <span className="text-[#CFCAC0] tabular-nums">{maxPlayers}</span>). Roles
+              auto-balance for the actual joined count when the match starts, including the host
+              and any bots.
+            </p>
           </div>
 
           {error && <p className="text-xs text-[#E06C7C]">{error}</p>}

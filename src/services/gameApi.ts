@@ -258,6 +258,8 @@ export const gameApi = {
   async createRoom(params: {
     hostName: string;
     hostAvatar: AvatarId;
+    minPlayers?: number;
+    maxPlayers?: number;
     preset?: 6 | 8 | 10 | 12 | 15 | 20;
   }): Promise<{ sessionToken: string; roomCode: string; state: ClientGameState }> {
     const res = await apiFetch<{ sessionToken: string; roomCode: string; state: ClientGameState }>(

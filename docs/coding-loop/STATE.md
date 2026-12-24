@@ -11,27 +11,29 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Phase 1** | Establish coding-loop workflow, compatibility assessment, reusable docs, and read-only verification | **COMPLETE (approved)** | Approved prior to Phase 2 |
 | **Phase 2** | Host-Controlled Bot Players (strict allowlist observation, advancing RNG, scheduler/retry guards, QA persistence isolation, host-only API/UI, tests, `removeBot()` compensating recovery correction, audit) | **COMPLETE (local verification & audit passed)** | Present in baseline `eb51baa` |
 | **Stages 1–6** | Mobile sync & sealed role card, `ROLE_BRIEFING` phase & Imposter chat gate, simultaneous shared night timer & key crew loss teaser, untimed immutable voting & 60s abandonment grace & bot fix, hybrid EN/FIL narrator & audio architecture, regression verification | **COMPLETE (local verification passed)** | Ready for human review; NOT pushed/deployed |
+| **Auto-Balancing & Audio** | Replaced fixed player presets with validated Min/Max player bounds (6–20), deterministic `getBalancedRoleCounts(6..20)` server-authoritative assignment from actual roster, 3-bus Web Audio mixer with master limiter & phone-speaker harmonic drone & narrator ducking, autoplay-block retry, complete EN/FIL recording script checklist | **COMPLETE (local verification passed)** | Ready for human review; NOT pushed/deployed |
+| **Partial Narrator Release (8/46)** | Hardened strict locale isolation, runtime failure caching, manifest-driven progress & locale-aware Test Voice UI, zero-based `getNightIntroVariantIndex()` (Night 1 → `night_intro_0`), `seedNarratorHistorySafely()` across both `startWakeRetryLoop()` and `attemptReconnect()`, automatic `lobby_welcome` playback in `LobbyPage.tsx`, `audio/` excluded from `vercel.json` SPA rewrite, and comprehensive regression tests (8 ready / 38 pending MP3 assets) | **COMPLETE (local verification passed)** | Ready for final deployment review; NOT pushed/deployed |
 
 ---
 
 ## Environment Facts
 - **Runtime:** Google AI Studio Build (React 19 + Vite + Express + `ws` + TypeScript).
-- **Local Git baseline:** `main` HEAD = `eb51baad1649d601fecfef242ac3c8171a4d045f` (local changes uncommitted; nothing pushed/deployed). Pre-existing container-generated `bun.lock` left untouched.
+- **Local Git state:** `.git/` directory is **absent** in this container snapshot; cannot verify branch/HEAD SHA or create commits/pushes from here. Pre-existing `bun.lock` left untouched.
 - **Formal skill loading:** Not supported for custom user skills in Google AI Studio Build. Use `AGENTS.md` + `docs/coding-loop/*.md`.
 - **Hosting architecture:** Split Vercel (`dist/`) + Render/Railway single instance (`node server.js`) + Supabase PostgreSQL (`supabase/migrations/001`–`003`, zero new migrations).
 
 ---
 
-## Last Verified Snapshot (Final Pre-Push Audit)
-Verified locally after final pre-push audit fixes (`recoverFromPersistence()` and `leaveRoom()` initializing `disconnectedAt` to prevent untimed `VOTING` deadlocks, and `ROLE_BRIEFING` enforcing pause freeze on `setReady()`):
+## Last Verified Snapshot (Partial Narrator Release — Final Blocker Fixes)
+Verified locally after fixing Night 1 variant mapping, cold-start wake retry seeding, lobby welcome playback, and Vercel `/audio/` routing exclusion:
 - `npx tsc --noEmit`: **0 errors**.
-- `npm test` (`tsx tests/runAllTests.ts`): **48/48 suites passed** (30 updated/existing + 10 bot suites + 8 `tests/stageUpdates.test.ts` suites).
-- `npm run build` (`vite build` + `esbuild server.ts` → `server.js`): **passed** (`dist/` built in 929ms, `server.js` 229.5kb built in 21ms).
-- `server.js` parity check: verified `ROLE_BRIEFING`, `DEFAULT_PLAYER_DISCONNECT_GRACE_MS`, `SIGNIFICANT_CREW_ROLES`, `votingAbandoned`, `The window for this action has expired.`, `compensating restore failed for bot`, `isImposterChatOpenInPhase`, `checkPlayerAbandonmentExpiry`, and audit fixes.
-- Client secret scan: **0** occurrences of `SUPABASE_SECRET_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `VITE_SUPABASE_SECRET`, or `VITE_SUPABASE_SERVICE_ROLE` in `src/`.
-- Real browser / mobile Safari WebView / multi-client live gameplay: **NOT VERIFIED** (no Chromium/Playwright binary available in container).
+- `npm test` (`tsx tests/runAllTests.ts`): **59/59 suites passed** (55 prior suites + 4 new final blocker regression suites).
+- `npm run build` (`vite build` + `esbuild server.ts` → `server.js`): **passed** (`dist/` built in 894ms, `server.js` 234.0kb built in 18ms).
+- `dist/audio/{en,fil}/`: **8 of 8 MP3 files present**, all SHA-256 checksums match `public/audio/{en,fil}/` byte-for-byte.
+- Client secret & TTS scan (`src/` and `dist/`): **0** occurrences of `GEMINI_API_KEY`, `SUPABASE_SECRET_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, or `speechSynthesis`.
+- Real browser / mobile Safari WebView / live speaker listening check: **NOT VERIFIED** (no physical device / Chromium binary available in container).
 - Live production (Vercel + Render + Supabase): **NOT VERIFIED / NOT DEPLOYED**.
-- Audio recordings (`public/audio/{en,fil}/`): **0 bundled files**; all 23 manifest entries remain honestly marked `status: 'pending_recording'`.
+- Audio recordings (`public/audio/{en,fil}/`): **8 of 46 bundled MP3 files ready** (EN: 4/23, FIL: 4/23); **38 pending** (`pending_recording` / `readyLanguages[lang] = false`).
 
 ---
 
@@ -52,7 +54,7 @@ Verified locally after final pre-push audit fixes (`recoverFromPersistence()` an
 ---
 
 ## Known Non-Blocking Risks & Open Items
-1. **Unrecorded narrator audio assets:** Record/commission and encode EN + FIL clips listed in `docs/audio/AUDIO_MANIFEST.md`, place under `public/audio/{en,fil}/`, and flip manifest entries to `status: 'ready'` after listening QA.
+1. **Remaining narrator audio assets (38 pending):** Continue generating remaining EN/FIL clips with `npx tsx scripts/generateNarratorAudio.ts` (never `--force`) when daily TTS quota resets, verify each file, and update `src/services/audioRegistry.ts`.
 2. **Real-browser & multi-client verification pending:** Run manual iOS Safari, Android Chrome, desktop, and 6+ client walkthroughs (including role-card flip bleed, background/foreground reconnect, shared night timer, untimed voting abandonment grace, and EN/FIL captions) before release.
 3. **Carried-forward items:** non-transactional `removeBot()` DB cleanup (mitigated by delete-first + compensating recovery), permanent `qa_bot_match` latch on reused `sessionId`, pre-existing `recordIdempotency()` ordering, unused `'archive'` scope in `src/pages/GamePage.tsx`, and live HTTP `POST /api/archive/save` `403` check requiring a Supabase Auth JWT.
 

@@ -7,7 +7,6 @@ import type {
   ChatChannel,
   ClientGameState,
   PlayerStatsDTO,
-  PresetKey,
   RoomSettings,
 } from '../shared/types.ts';
 import { ErrorBoundary } from './components/shared/ErrorBoundary.tsx';
@@ -31,6 +30,7 @@ import {
   type ConnectionStatus,
   type RealtimeSubscription,
 } from './services/realtime.ts';
+import { seedNarratorHistorySafely } from './services/audio.ts';
 import {
   isSupabaseAuthConfigured,
   signInWithSupabaseEmail,
@@ -134,6 +134,8 @@ function AfterHoursApp() {
       })
         .then((res) => {
           if (controller.signal.aborted) return;
+          // Prevent replaying historical announcements (including the latest pre-reconnect event) on cold-start wake recovery.
+          seedNarratorHistorySafely(res.state);
           applyAuthoritativeState(res.state);
           subRef.current?.ensureConnected();
         })
@@ -179,6 +181,8 @@ function AfterHoursApp() {
 
       try {
         const res = await gameApi.reconnect(targetCode);
+        // Prevent replaying historical announcements (including the latest pre-reconnect event) on reconnect/refresh.
+        seedNarratorHistorySafely(res.state);
         applyAuthoritativeState(res.state);
         subRef.current?.ensureConnected();
         return true;
@@ -398,7 +402,8 @@ function AfterHoursApp() {
   const handleCreateRoom = async (params: {
     hostName: string;
     hostAvatar: AvatarId;
-    preset: PresetKey;
+    minPlayers: number;
+    maxPlayers: number;
   }) => {
     const res = await gameApi.createRoom(params);
     applyAuthoritativeState(res.state);

@@ -882,15 +882,211 @@ var ROLE_PRESETS = {
     }
   }
 };
-function createDefaultSettings(preset = 6) {
-  const chosen = ROLE_PRESETS[preset];
-  const enabledRoles = Object.keys(chosen.roleCounts);
+var SUPPORTED_MIN_PLAYERS = 6;
+var SUPPORTED_MAX_PLAYERS = 20;
+var BALANCED_ROLE_COMPOSITIONS = {
+  6: {
+    assassin: 1,
+    detective: 1,
+    doctor: 1,
+    joker: 1,
+    crew_member: 2
+  },
+  7: {
+    assassin: 1,
+    detective: 1,
+    doctor: 1,
+    joker: 1,
+    crew_member: 3
+  },
+  8: {
+    assassin: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    joker: 1,
+    crew_member: 3
+  },
+  9: {
+    assassin: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    bodyguard: 1,
+    joker: 1,
+    crew_member: 3
+  },
+  10: {
+    assassin: 1,
+    manipulator: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    joker: 1,
+    crew_member: 4
+  },
+  11: {
+    assassin: 1,
+    manipulator: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    joker: 1,
+    crew_member: 4
+  },
+  12: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    bodyguard: 1,
+    mayor: 1,
+    survivor: 1,
+    crew_member: 4
+  },
+  13: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    mayor: 1,
+    survivor: 1,
+    crew_member: 4
+  },
+  14: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    joker: 1,
+    crew_member: 5
+  },
+  15: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 4
+  },
+  16: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 4
+  },
+  17: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 5
+  },
+  18: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 5
+  },
+  19: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 6
+  },
+  20: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 7
+  }
+};
+function getBalancedRoleCounts(playerCount) {
+  const clamped = Math.max(
+    SUPPORTED_MIN_PLAYERS,
+    Math.min(SUPPORTED_MAX_PLAYERS, Math.floor(playerCount))
+  );
+  return { ...BALANCED_ROLE_COMPOSITIONS[clamped] };
+}
+function createDefaultSettings(preset = 6, bounds) {
+  const minPlayers = Math.max(
+    SUPPORTED_MIN_PLAYERS,
+    Math.min(SUPPORTED_MAX_PLAYERS, Math.round(bounds?.minPlayers ?? SUPPORTED_MIN_PLAYERS))
+  );
+  const maxPlayers = Math.max(
+    minPlayers,
+    Math.min(SUPPORTED_MAX_PLAYERS, Math.round(bounds?.maxPlayers ?? SUPPORTED_MAX_PLAYERS))
+  );
+  const balanced = getBalancedRoleCounts(minPlayers);
+  const enabledRoles = Object.keys(balanced);
   return {
-    minPlayers: 6,
-    maxPlayers: 20,
+    minPlayers,
+    maxPlayers,
     preset,
     enabledRoles,
-    roleCounts: { ...chosen.roleCounts },
+    roleCounts: balanced,
     discussionDurationSec: 120,
     votingDurationSec: 60,
     nightActionDurationSec: 30,
@@ -911,8 +1107,8 @@ function createDefaultSettings(preset = 6) {
 }
 function validateRoleSetup(playerCount, roleCounts) {
   const errors = [];
-  if (playerCount < 6 || playerCount > 20) {
-    errors.push("Player count must be between 6 and 20.");
+  if (playerCount < SUPPORTED_MIN_PLAYERS || playerCount > SUPPORTED_MAX_PLAYERS) {
+    errors.push(`Player count must be between ${SUPPORTED_MIN_PLAYERS} and ${SUPPORTED_MAX_PLAYERS}.`);
   }
   let total = 0;
   let imposters = 0;
@@ -930,6 +1126,9 @@ function validateRoleSetup(playerCount, roleCounts) {
     if (!def) {
       errors.push(`Unknown role: ${roleId}.`);
       continue;
+    }
+    if (roleId !== "crew_member" && count > 1) {
+      errors.push(`Unique role ${def.name} cannot appear more than once.`);
     }
     total += count;
     if (def.faction === "imposter") imposters += count;
@@ -963,50 +1162,11 @@ function validateRoleSetup(playerCount, roleCounts) {
   return { valid: errors.length === 0, errors };
 }
 function buildBalancedRolePool(playerCount, preferredCounts) {
-  const exact = Object.values(preferredCounts).reduce((sum, n) => sum + (n ?? 0), 0);
-  if (exact === playerCount && validateRoleSetup(playerCount, preferredCounts).valid) {
-    const pool2 = [];
-    for (const [roleId, count] of Object.entries(preferredCounts)) {
-      for (let i = 0; i < (count ?? 0); i++) {
-        pool2.push(roleId);
-      }
-    }
-    return pool2;
-  }
-  const keys = [6, 8, 10, 12, 15, 20];
-  let chosen = 6;
-  for (const k of keys) {
-    if (playerCount >= k) chosen = k;
-  }
-  const base = { ...ROLE_PRESETS[chosen].roleCounts };
-  let total = Object.values(base).reduce((sum, n) => sum + (n ?? 0), 0);
-  if (total < playerCount) {
-    base.crew_member = (base.crew_member ?? 0) + (playerCount - total);
-    total = playerCount;
-  } else if (total > playerCount) {
-    const trimOrder = [
-      "crew_member",
-      "survivor",
-      "executioner",
-      "psychic",
-      "tracker",
-      "mayor",
-      "bodyguard",
-      "sheriff",
-      "accomplice",
-      "silencer",
-      "manipulator",
-      "joker"
-    ];
-    for (const role of trimOrder) {
-      while (total > playerCount && (base[role] ?? 0) > 0) {
-        base[role] = (base[role] ?? 0) - 1;
-        total -= 1;
-      }
-    }
-  }
+  const counts = preferredCounts ?? {};
+  const exact = Object.values(counts).reduce((sum, n) => sum + (n ?? 0), 0);
+  const chosen = exact === playerCount && validateRoleSetup(playerCount, counts).valid ? counts : getBalancedRoleCounts(playerCount);
   const pool = [];
-  for (const [roleId, count] of Object.entries(base)) {
+  for (const [roleId, count] of Object.entries(chosen)) {
     for (let i = 0; i < (count ?? 0); i++) {
       pool.push(roleId);
     }
@@ -1759,8 +1919,12 @@ function buildRoleBriefingNarration(id) {
     audioKey: "role_briefing"
   });
 }
+function getNightIntroVariantIndex(dayNumber) {
+  const safeDay = Number.isFinite(dayNumber) && dayNumber >= 1 ? Math.floor(dayNumber) : 1;
+  return (safeDay - 1) % NIGHT_INTRO_LINES.length;
+}
 function buildNightIntroNarration(id, dayNumber) {
-  const variant = Math.abs(dayNumber) % NIGHT_INTRO_LINES.length;
+  const variant = getNightIntroVariantIndex(dayNumber);
   return createPublicNarratorEvent({
     id,
     type: "phase_change",
@@ -2374,7 +2538,10 @@ var AfterHoursGameManager = class {
       joinedAt: now,
       lastSeenAt: now
     };
-    const settings = createDefaultSettings(params.preset ?? 6);
+    const settings = createDefaultSettings(params.preset ?? 6, {
+      minPlayers: params.minPlayers,
+      maxPlayers: params.maxPlayers
+    });
     const room = {
       id: roomId,
       sessionId,
@@ -2521,22 +2688,46 @@ var AfterHoursGameManager = class {
     const next = { ...room.settings };
     if (patch.preset && ROLE_PRESETS[patch.preset]) {
       next.preset = patch.preset;
-      next.roleCounts = { ...ROLE_PRESETS[patch.preset].roleCounts };
-      next.enabledRoles = Object.keys(next.roleCounts);
     }
-    if (patch.roleCounts && typeof patch.roleCounts === "object") {
-      const sanitizedCounts = {};
-      for (const [k, v] of Object.entries(patch.roleCounts)) {
-        if (k in ROLE_REGISTRY && typeof v === "number" && Number.isFinite(v)) {
-          sanitizedCounts[k] = Math.max(0, Math.min(20, Math.floor(v)));
-        }
+    if (patch.minPlayers !== void 0) {
+      if (typeof patch.minPlayers !== "number" || !Number.isInteger(patch.minPlayers) || patch.minPlayers < SUPPORTED_MIN_PLAYERS || patch.minPlayers > SUPPORTED_MAX_PLAYERS) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Minimum players must be between ${SUPPORTED_MIN_PLAYERS} and ${SUPPORTED_MAX_PLAYERS}.`
+        };
       }
-      next.roleCounts = sanitizedCounts;
-      next.enabledRoles = Object.entries(sanitizedCounts).filter(([, c]) => (c ?? 0) > 0).map(([k]) => k);
+      next.minPlayers = patch.minPlayers;
     }
+    if (patch.maxPlayers !== void 0) {
+      if (typeof patch.maxPlayers !== "number" || !Number.isInteger(patch.maxPlayers) || patch.maxPlayers < SUPPORTED_MIN_PLAYERS || patch.maxPlayers > SUPPORTED_MAX_PLAYERS) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Maximum players must be between ${SUPPORTED_MIN_PLAYERS} and ${SUPPORTED_MAX_PLAYERS}.`
+        };
+      }
+      next.maxPlayers = patch.maxPlayers;
+    }
+    if (next.minPlayers > next.maxPlayers) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Minimum players cannot exceed maximum players."
+      };
+    }
+    if (next.maxPlayers < room.players.size) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Maximum players cannot be lower than the ${room.players.size} players currently in the lobby.`
+      };
+    }
+    const previewCount = Math.max(next.minPlayers, Math.min(next.maxPlayers, room.players.size));
+    const balancedPreview = getBalancedRoleCounts(previewCount);
+    next.roleCounts = balancedPreview;
+    next.enabledRoles = Object.keys(balancedPreview);
     const clamp = (val, min, max, fallback) => typeof val === "number" && Number.isFinite(val) ? Math.max(min, Math.min(max, Math.round(val))) : fallback;
-    next.minPlayers = clamp(patch.minPlayers, 6, 20, next.minPlayers);
-    next.maxPlayers = clamp(patch.maxPlayers, next.minPlayers, 20, next.maxPlayers);
     next.discussionDurationSec = clamp(patch.discussionDurationSec, 30, 600, next.discussionDurationSec);
     next.votingDurationSec = clamp(patch.votingDurationSec, 20, 300, next.votingDurationSec);
     next.nightActionDurationSec = clamp(patch.nightActionDurationSec, 15, 120, next.nightActionDurationSec);
@@ -2888,6 +3079,13 @@ var AfterHoursGameManager = class {
       return { ok: false, status: 400, error: "A match is already active." };
     }
     const playerCount = room.players.size;
+    if (playerCount < SUPPORTED_MIN_PLAYERS || playerCount > SUPPORTED_MAX_PLAYERS) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Supported match size is ${SUPPORTED_MIN_PLAYERS} to ${SUPPORTED_MAX_PLAYERS} players (currently ${playerCount}).`
+      };
+    }
     if (playerCount < room.settings.minPlayers) {
       return {
         ok: false,
@@ -2895,16 +3093,23 @@ var AfterHoursGameManager = class {
         error: `At least ${room.settings.minPlayers} players are required to begin (currently ${playerCount}).`
       };
     }
-    const exactTotal = Object.values(room.settings.roleCounts).reduce(
-      (sum, n) => sum + (n ?? 0),
-      0
-    );
-    if (exactTotal === playerCount) {
-      const check = validateRoleSetup(playerCount, room.settings.roleCounts);
-      if (!check.valid) {
-        return { ok: false, status: 400, error: check.errors[0] };
-      }
+    if (playerCount > room.settings.maxPlayers) {
+      return {
+        ok: false,
+        status: 400,
+        error: `This room allows at most ${room.settings.maxPlayers} players (currently ${playerCount}).`
+      };
     }
+    const balancedCounts = getBalancedRoleCounts(playerCount);
+    const check = validateRoleSetup(playerCount, balancedCounts);
+    if (!check.valid) {
+      return { ok: false, status: 400, error: check.errors[0] };
+    }
+    room.settings = {
+      ...room.settings,
+      roleCounts: balancedCounts,
+      enabledRoles: Object.keys(balancedCounts)
+    };
     if (Array.from(room.players.values()).some((p) => p.isBot)) {
       room.hasBotParticipants = true;
     }
@@ -2921,7 +3126,7 @@ var AfterHoursGameManager = class {
     const playerIds = Array.from(room.players.keys());
     room.roles = distributeRoles({
       playerIds,
-      preferredCounts: room.settings.roleCounts,
+      preferredCounts: balancedCounts,
       allowInstinctCards: room.settings.allowInstinctCards,
       rng: secureRandomFloat
     });
@@ -5375,6 +5580,8 @@ var AVATARS = [
 var createRoomSchema = z.object({
   hostName: z.string().trim().min(1).max(24),
   hostAvatar: z.enum(AVATARS).default("lantern"),
+  minPlayers: z.number().int().min(6).max(20).optional(),
+  maxPlayers: z.number().int().min(6).max(20).optional(),
   preset: z.union([
     z.literal(6),
     z.literal(8),
@@ -5383,7 +5590,14 @@ var createRoomSchema = z.object({
     z.literal(15),
     z.literal(20)
   ]).optional()
-});
+}).refine(
+  (data) => {
+    const min = data.minPlayers ?? 6;
+    const max = data.maxPlayers ?? 20;
+    return min <= max;
+  },
+  { message: "Minimum players cannot exceed maximum players." }
+);
 var joinRoomSchema = z.object({
   roomCode: z.string().trim().min(4).max(10),
   name: z.string().trim().min(1).max(24),
@@ -5595,11 +5809,16 @@ app.post("/api/rooms/create", rlRoomCreate, (req, res) => {
   }
   const parsed = createRoomSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: "Please provide a valid display name and avatar." });
+    const issue = parsed.error.issues[0]?.message;
+    return res.status(400).json({
+      error: issue && issue.includes("Minimum") ? issue : "Please provide a valid display name, emblem, and player range (6\u201320)."
+    });
   }
   const { room, host, sessionToken } = manager.createRoom({
     hostName: parsed.data.hostName,
     hostAvatar: parsed.data.hostAvatar,
+    minPlayers: parsed.data.minPlayers,
+    maxPlayers: parsed.data.maxPlayers,
     preset: parsed.data.preset
   });
   setSessionCookies(req, res, sessionToken, room.code);

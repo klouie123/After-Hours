@@ -1,19 +1,53 @@
-import type { PresetKey, RoleId, RoomSettings } from '../../../shared/types.ts';
-import { ROLE_PRESETS, ROLE_REGISTRY } from '../../../game/roles/roleRegistry.ts';
+import type { RoleId, RoomSettings } from '../../../shared/types.ts';
+import {
+  getBalancedRoleCounts,
+  ROLE_REGISTRY,
+  summarizeRoleComposition,
+  SUPPORTED_MAX_PLAYERS,
+  SUPPORTED_MIN_PLAYERS,
+} from '../../../game/roles/roleRegistry.ts';
 
 export function HostSettingsPanel({
   settings,
+  playerCount,
   isHost,
   onUpdate,
   saving,
 }: {
   settings: RoomSettings;
+  playerCount: number;
   isHost: boolean;
   onUpdate: (patch: Partial<RoomSettings>) => Promise<void>;
   saving: boolean;
 }) {
-  const presets: PresetKey[] = [6, 8, 10, 12, 15, 20];
-  const configuredTotal = Object.values(settings.roleCounts).reduce((s, n) => s + (n ?? 0), 0);
+  const playerOptions = Array.from(
+    { length: SUPPORTED_MAX_PLAYERS - SUPPORTED_MIN_PLAYERS + 1 },
+    (_, i) => SUPPORTED_MIN_PLAYERS + i
+  );
+  const effectiveCount = Math.max(
+    settings.minPlayers,
+    Math.min(settings.maxPlayers, playerCount)
+  );
+  const previewCounts = getBalancedRoleCounts(effectiveCount);
+  const summary = summarizeRoleComposition(previewCounts);
+  const isAtActualCount =
+    playerCount >= settings.minPlayers && playerCount <= settings.maxPlayers;
+
+  const handleMinChange = (value: number) => {
+    if (value > settings.maxPlayers) {
+      void onUpdate({ minPlayers: value, maxPlayers: value });
+    } else {
+      void onUpdate({ minPlayers: value });
+    }
+  };
+
+  const handleMaxChange = (value: number) => {
+    if (value < settings.minPlayers) {
+      void onUpdate({ minPlayers: value, maxPlayers: value });
+    } else {
+      void onUpdate({ maxPlayers: value });
+    }
+  };
 
   return (
     <div className="bg-[#18181D] border border-white/10 rounded-2xl p-5 space-y-6">
@@ -21,44 +55,69 @@ export function HostSettingsPanel({
         <h3 className="font-display text-2xl text-[#F0EDE6]">Match Configuration</h3>
         <p className="text-xs text-[#9B968B]">
           {isHost
-            ? 'Select a role preset and adjust phase pacing before starting.'
-            : 'Configured by the host. Everyone receives a random secret identity.'}
+            ? 'Set player bounds and adjust phase pacing. Roles auto-balance on match start.'
+            : 'Configured by the host. Roles auto-balance for everyone seated at match start.'}
         </p>
       </div>
 
-      {/* Role presets */}
-      <div className="space-y-2.5">
-        <p className="text-xs font-medium text-[#DFD0AE]">Role Preset</p>
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-          {presets.map((key) => {
-            const preset = ROLE_PRESETS[key];
-            const active = settings.preset === key;
-            return (
-              <button
-                key={key}
-                type="button"
-                disabled={!isHost || saving}
-                onClick={() => onUpdate({ preset: key })}
-                className={`min-h-[46px] px-3 py-2 rounded-xl border text-left transition-colors ${
-                  active
-                    ? 'bg-[#C9A45C]/15 border-[#C9A45C] text-[#F0EDE6]'
-                    : 'bg-[#121216] border-white/10 text-[#9B968B] hover:border-white/25'
-                } disabled:opacity-60`}
-              >
-                <div className="text-xs font-semibold tabular-nums">{key} Players</div>
-                <div className="text-[11px] text-[#9B968B] truncate">{preset.description}</div>
-              </button>
-            );
-          })}
+      {/* Min/Max Player Range */}
+      <div className="space-y-3">
+        <p className="text-xs font-medium text-[#DFD0AE]">Player Range</p>
+        <div className="grid grid-cols-2 gap-3">
+          <label className="space-y-1.5 block">
+            <span className="text-[11px] text-[#9B968B] block">Minimum Players</span>
+            <select
+              disabled={!isHost || saving}
+              value={settings.minPlayers}
+              onChange={(e) => handleMinChange(Number(e.target.value))}
+              className="w-full min-h-[44px] rounded-xl bg-[#121216] border border-white/10 px-3 text-base sm:text-xs text-[#F0EDE6] tabular-nums focus:outline-none focus:border-[#C9A45C] disabled:opacity-60"
+            >
+              {playerOptions.map((n) => (
+                <option key={n} value={n}>
+                  {n} Players
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="space-y-1.5 block">
+            <span className="text-[11px] text-[#9B968B] block">Maximum Players</span>
+            <select
+              disabled={!isHost || saving}
+              value={settings.maxPlayers}
+              onChange={(e) => handleMaxChange(Number(e.target.value))}
+              className="w-full min-h-[44px] rounded-xl bg-[#121216] border border-white/10 px-3 text-base sm:text-xs text-[#F0EDE6] tabular-nums focus:outline-none focus:border-[#C9A45C] disabled:opacity-60"
+            >
+              {playerOptions
+                .filter((n) => n >= Math.max(settings.minPlayers, playerCount))
+                .map((n) => (
+                  <option key={n} value={n}>
+                    {n} Players
+                  </option>
+                ))}
+            </select>
+          </label>
         </div>
 
-        {/* Clean inline role composition summary */}
-        <div className="pt-2 text-xs text-[#9B968B] leading-relaxed">
-          <span className="text-[#CFCAC0] tabular-nums">{configuredTotal} slots: </span>
-          {Object.entries(settings.roleCounts)
-            .filter(([, count]) => (count ?? 0) > 0)
-            .map(([roleId, count]) => `${count}× ${ROLE_REGISTRY[roleId as RoleId]?.name ?? roleId}`)
-            .join(' · ')}
+        {/* Clean inline auto-balanced role composition preview */}
+        <div className="pt-2 space-y-1 text-xs text-[#9B968B] leading-relaxed">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[#CFCAC0]">
+            <span className="tabular-nums">
+              {isAtActualCount
+                ? `Auto-balanced for ${effectiveCount} seated players`
+                : `Preview at ${effectiveCount} players (minimum to start)`}
+            </span>
+            <span className="text-[11px] text-[#DFD0AE] tabular-nums">
+              {summary.crew} Crew · {summary.imposter} Imposter{summary.imposter === 1 ? '' : 's'}
+              {summary.independent > 0 ? ` · ${summary.independent} Independent` : ''}
+            </span>
+          </div>
+          <p>
+            {Object.entries(previewCounts)
+              .filter(([, count]) => (count ?? 0) > 0)
+              .map(([roleId, count]) => `${count}× ${ROLE_REGISTRY[roleId as RoleId]?.name ?? roleId}`)
+              .join(' · ')}
+          </p>
         </div>
       </div>
 

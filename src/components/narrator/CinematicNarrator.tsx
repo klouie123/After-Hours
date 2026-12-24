@@ -4,8 +4,42 @@ import { RotateCcw, FastForward, Volume2, VolumeX, Subtitles, SlidersHorizontal 
 import type { PublicNarratorEvent, TextSpeed } from '../../../shared/types.ts';
 import { SceneBackdrop } from '../shared/SceneBackdrop.tsx';
 import { formatDuration } from '../shared/CountdownTimer.tsx';
-import { audioEngine, type AudioPreferences } from '../../services/audio.ts';
-import { localizeNarratorEvent } from '../../services/narrationLocalization.ts';
+import { audioEngine, type AudioManifestSummary, type AudioPreferences } from '../../services/audio.ts';
+import { localizeNarratorEvent, type NarratorLanguage } from '../../services/narrationLocalization.ts';
+
+export function buildVoiceLibraryStatus(
+  summary: AudioManifestSummary,
+  language: NarratorLanguage,
+  currentClipReady: boolean
+): {
+  headline: string;
+  enLine: string;
+  filLine: string;
+  remainingLine: string;
+  currentNote: string;
+  localeReadyCount: number;
+  languageLabel: string;
+} {
+  const languageLabel = language === 'fil' ? 'Filipino' : 'English';
+  const localeReadyCount = language === 'fil' ? summary.filReadyCount : summary.enReadyCount;
+  const currentNote =
+    summary.readyFilesCount === 0
+      ? 'Voice recordings are still being prepared — captions, ambience, and SFX are active.'
+      : localeReadyCount === 0
+      ? `${languageLabel} voice recordings are still being prepared — captions, ambience, and SFX are active.`
+      : currentClipReady
+      ? `${languageLabel} narrator audio is active for this line.`
+      : `This line is awaiting a ${languageLabel} recording — synchronized captions are active.`;
+  return {
+    headline: `Voice library: ${summary.readyFilesCount} / ${summary.totalFiles} recordings ready`,
+    enLine: `English recordings available: ${summary.enReadyCount} / ${summary.enTotalCount}`,
+    filLine: `Filipino recordings available: ${summary.filReadyCount} / ${summary.filTotalCount}`,
+    remainingLine: `Remaining recordings: ${summary.pendingFilesCount} pending`,
+    currentNote,
+    localeReadyCount,
+    languageLabel,
+  };
+}
 
 const SPEED_MS: Record<TextSpeed, number> = {
   slow: 42,
@@ -44,8 +78,12 @@ export function CinematicNarrator({
 }) {
   const [audioPrefs, setAudioPrefs] = useState<AudioPreferences>(() => audioEngine.getPreferences());
   const [showAudioMenu, setShowAudioMenu] = useState(false);
+  const [sampleNotice, setSampleNotice] = useState<string | null>(null);
 
   useEffect(() => audioEngine.onPreferencesChange(setAudioPrefs), []);
+  useEffect(() => {
+    setSampleNotice(null);
+  }, [audioPrefs.language, audioPrefs.voiceEnabled, muted]);
 
   const localized = localizeNarratorEvent(event, audioPrefs.language);
   const fullText = localized.lines.join('\n');
@@ -159,104 +197,185 @@ export function CinematicNarrator({
 
       {/* Quiet controls strip */}
       <div className="relative z-10 space-y-3 pt-4 border-t border-white/10">
-        {showAudioMenu && (
-          <div className="p-3.5 rounded-xl bg-[#0A0A0C]/85 border border-white/12 grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
-            <div className="space-y-1.5">
-              <span className="text-[#9B968B] block">Language</span>
-              <div className="flex gap-1">
-                {(['en', 'fil'] as const).map((lang) => (
-                  <button
-                    key={lang}
-                    type="button"
-                    onClick={() => {
+        {showAudioMenu && (() => {
+          const summary = audioEngine.getManifestSummary();
+          const currentClipReady = audioEngine.isVoiceAssetReady(event.audioKey);
+          const sampleKey = audioEngine.getSampleVoiceKey(audioPrefs.language);
+          const libraryStatus = buildVoiceLibraryStatus(summary, audioPrefs.language, currentClipReady);
+          return (
+            <div className="p-3.5 rounded-xl bg-[#0A0A0C]/90 border border-white/12 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div className="space-y-1.5">
+                  <span className="text-[#9B968B] block">Language</span>
+                  <div className="flex gap-1">
+                    {(['en', 'fil'] as const).map((lang) => (
+                      <button
+                        key={lang}
+                        type="button"
+                        onClick={() => {
+                          audioEngine.unlock();
+                          audioEngine.updatePreferences({ language: lang });
+                        }}
+                        className={`px-2.5 py-1 rounded border text-[11px] uppercase ${
+                          audioPrefs.language === lang
+                            ? 'bg-[#C9A45C]/20 border-[#C9A45C]/60 text-[#DFD0AE]'
+                            : 'border-white/10 text-[#9B968B] hover:text-[#F0EDE6]'
+                        }`}
+                      >
+                        {lang === 'en' ? 'EN' : 'FIL'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="space-y-1 block">
+                  <span className="flex items-center justify-between text-[#9B968B] gap-2">
+                    <span>Narrator</span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="font-mono tabular-nums text-[11px] text-[#CFCAC0]">
+                        {Math.round(audioPrefs.voiceVolume * 100)}%
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={audioPrefs.voiceEnabled}
+                        onChange={(e) => {
+                          audioEngine.unlock();
+                          audioEngine.updatePreferences({ voiceEnabled: e.target.checked });
+                        }}
+                      />
+                    </span>
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={Math.round(audioPrefs.voiceVolume * 100)}
+                    onChange={(e) => {
                       audioEngine.unlock();
-                      audioEngine.updatePreferences({ language: lang });
+                      audioEngine.updatePreferences({ voiceVolume: Number(e.target.value) / 100 });
                     }}
-                    className={`px-2.5 py-1 rounded border text-[11px] uppercase ${
-                      audioPrefs.language === lang
-                        ? 'bg-[#C9A45C]/20 border-[#C9A45C]/60 text-[#DFD0AE]'
-                        : 'border-white/10 text-[#9B968B] hover:text-[#F0EDE6]'
-                    }`}
+                    className="w-full accent-[#C9A45C]"
+                  />
+                </label>
+
+                <label className="space-y-1 block">
+                  <span className="flex items-center justify-between text-[#9B968B] gap-2">
+                    <span>Ambience</span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="font-mono tabular-nums text-[11px] text-[#CFCAC0]">
+                        {Math.round(audioPrefs.ambienceVolume * 100)}%
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={audioPrefs.ambienceEnabled}
+                        onChange={(e) => {
+                          audioEngine.unlock();
+                          audioEngine.updatePreferences({ ambienceEnabled: e.target.checked });
+                        }}
+                      />
+                    </span>
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={Math.round(audioPrefs.ambienceVolume * 100)}
+                    onChange={(e) => {
+                      audioEngine.unlock();
+                      audioEngine.updatePreferences({
+                        ambienceVolume: Number(e.target.value) / 100,
+                      });
+                    }}
+                    className="w-full accent-[#C9A45C]"
+                  />
+                </label>
+
+                <label className="space-y-1 block">
+                  <span className="flex items-center justify-between text-[#9B968B] gap-2">
+                    <span>SFX</span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="font-mono tabular-nums text-[11px] text-[#CFCAC0]">
+                        {Math.round(audioPrefs.sfxVolume * 100)}%
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={audioPrefs.sfxEnabled}
+                        onChange={(e) => {
+                          audioEngine.unlock();
+                          audioEngine.updatePreferences({ sfxEnabled: e.target.checked });
+                        }}
+                      />
+                    </span>
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={Math.round(audioPrefs.sfxVolume * 100)}
+                    onChange={(e) => {
+                      audioEngine.unlock();
+                      audioEngine.updatePreferences({ sfxVolume: Number(e.target.value) / 100 });
+                    }}
+                    className="w-full accent-[#C9A45C]"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-2 border-t border-white/8 text-[11px] text-[#9B968B]">
+                <div className="space-y-1 min-w-0">
+                  <p className="text-[#DFD0AE] font-medium">{libraryStatus.headline}</p>
+                  <p className="flex flex-wrap gap-x-3 gap-y-0.5 text-[#CFCAC0]/85 tabular-nums">
+                    <span>{libraryStatus.enLine}</span>
+                    <span>{libraryStatus.filLine}</span>
+                    <span>{libraryStatus.remainingLine}</span>
+                  </p>
+                  <p className="text-[#9B968B]">
+                    {sampleNotice ?? libraryStatus.currentNote}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={!sampleKey}
+                    onClick={() => {
+                      if (!sampleKey) {
+                        setSampleNotice(
+                          `${libraryStatus.languageLabel} voice recordings are still being prepared.`
+                        );
+                        return;
+                      }
+                      if (muted || !audioPrefs.voiceEnabled) {
+                        setSampleNotice('Enable Narrator and unmute audio to preview the voice.');
+                        return;
+                      }
+                      const ok = audioEngine.playSampleVoice();
+                      setSampleNotice(
+                        ok
+                          ? null
+                          : `${libraryStatus.languageLabel} voice recordings are still being prepared or unavailable right now.`
+                      );
+                    }}
+                    className="px-2.5 py-1.5 min-h-[34px] rounded border border-[#C9A45C]/40 text-[#DFD0AE] hover:border-[#C9A45C] disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                    title={
+                      sampleKey
+                        ? `Preview ${libraryStatus.languageLabel} narrator`
+                        : `${libraryStatus.languageLabel} voice recordings are still being prepared`
+                    }
                   >
-                    {lang === 'en' ? 'EN' : 'FIL'}
+                    Test Voice
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    onClick={() => audioEngine.playTestSfx()}
+                    className="px-2.5 py-1.5 min-h-[34px] rounded border border-white/15 text-[#DFD0AE] hover:border-[#C9A45C]/60 whitespace-nowrap"
+                  >
+                    Test SFX
+                  </button>
+                </div>
               </div>
             </div>
-
-            <label className="space-y-1 block">
-              <span className="flex items-center justify-between text-[#9B968B]">
-                <span>Voice</span>
-                <input
-                  type="checkbox"
-                  checked={audioPrefs.voiceEnabled}
-                  onChange={(e) => {
-                    audioEngine.unlock();
-                    audioEngine.updatePreferences({ voiceEnabled: e.target.checked });
-                  }}
-                />
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={Math.round(audioPrefs.voiceVolume * 100)}
-                onChange={(e) =>
-                  audioEngine.updatePreferences({ voiceVolume: Number(e.target.value) / 100 })
-                }
-                className="w-full accent-[#C9A45C]"
-              />
-            </label>
-
-            <label className="space-y-1 block">
-              <span className="flex items-center justify-between text-[#9B968B]">
-                <span>Ambience</span>
-                <input
-                  type="checkbox"
-                  checked={audioPrefs.ambienceEnabled}
-                  onChange={(e) => {
-                    audioEngine.unlock();
-                    audioEngine.updatePreferences({ ambienceEnabled: e.target.checked });
-                  }}
-                />
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={Math.round(audioPrefs.ambienceVolume * 100)}
-                onChange={(e) =>
-                  audioEngine.updatePreferences({ ambienceVolume: Number(e.target.value) / 100 })
-                }
-                className="w-full accent-[#C9A45C]"
-              />
-            </label>
-
-            <label className="space-y-1 block">
-              <span className="flex items-center justify-between text-[#9B968B]">
-                <span>SFX</span>
-                <input
-                  type="checkbox"
-                  checked={audioPrefs.sfxEnabled}
-                  onChange={(e) => {
-                    audioEngine.unlock();
-                    audioEngine.updatePreferences({ sfxEnabled: e.target.checked });
-                  }}
-                />
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={Math.round(audioPrefs.sfxVolume * 100)}
-                onChange={(e) =>
-                  audioEngine.updatePreferences({ sfxVolume: Number(e.target.value) / 100 })
-                }
-                className="w-full accent-[#C9A45C]"
-              />
-            </label>
-          </div>
-        )}
+          );
+        })()}
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-1">

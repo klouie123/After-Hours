@@ -151,8 +151,13 @@ export function buildRoleBriefingNarration(id: string): PublicNarratorEvent {
   });
 }
 
+export function getNightIntroVariantIndex(dayNumber: number): number {
+  const safeDay = Number.isFinite(dayNumber) && dayNumber >= 1 ? Math.floor(dayNumber) : 1;
+  return (safeDay - 1) % NIGHT_INTRO_LINES.length;
+}
+
 export function buildNightIntroNarration(id: string, dayNumber: number): PublicNarratorEvent {
-  const variant = Math.abs(dayNumber) % NIGHT_INTRO_LINES.length;
+  const variant = getNightIntroVariantIndex(dayNumber);
   return createPublicNarratorEvent({
     id,
     type: 'phase_change',

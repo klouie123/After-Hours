@@ -128,6 +128,14 @@ export function GamePage({
   }, [muted]);
 
   useEffect(() => {
+    const unlockOnce = () => {
+      audioEngine.unlock();
+    };
+    window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+    return () => window.removeEventListener('pointerdown', unlockOnce);
+  }, []);
+
+  useEffect(() => {
     audioEngine.applyPhaseAtmosphere(state.phase, state.pause.isPaused);
   }, [state.phase, state.pause.isPaused]);
 

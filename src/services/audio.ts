@@ -1,6 +1,12 @@
 import type { GamePhase, PublicNarratorEvent } from '../../shared/types.ts';
 import type { NarratorLanguage } from './narrationLocalization.ts';
-import { AUDIO_ASSET_MANIFEST, PHASE_ATMOSPHERE } from './audioRegistry.ts';
+import {
+  AUDIO_ASSET_MANIFEST,
+  getAudioManifestCounts,
+  isAudioEntryReady,
+  PHASE_ATMOSPHERE,
+  type AudioManifestCounts,
+} from './audioRegistry.ts';
 
 export interface AudioPreferences {
   language: NarratorLanguage;
@@ -14,15 +20,51 @@ export interface AudioPreferences {
 
 const PREFS_STORAGE_KEY = 'ah_audio_prefs_v1';
 
-const DEFAULT_PREFS: AudioPreferences = {
+export const DEFAULT_AUDIO_PREFS: AudioPreferences = {
   language: 'en',
   voiceEnabled: true,
   ambienceEnabled: true,
   sfxEnabled: true,
-  voiceVolume: 0.9,
-  ambienceVolume: 0.55,
-  sfxVolume: 0.65,
+  voiceVolume: 0.95,
+  ambienceVolume: 0.35,
+  sfxVolume: 0.55,
 };
+
+export const VOICE_DUCKING_MULTIPLIER = 0.35;
+export const PAUSED_AMBIENCE_MULTIPLIER = 0.4;
+
+export type AudioManifestSummary = AudioManifestCounts;
+
+export function computeMixedLevels(params: {
+  phase: GamePhase;
+  isPaused: boolean;
+  isVoiceActive: boolean;
+  muted: boolean;
+  prefs: AudioPreferences;
+}): {
+  voiceGain: number;
+  droneGain: number;
+  windGain: number;
+  sfxBusGain: number;
+} {
+  const { phase, isPaused, isVoiceActive, muted, prefs } = params;
+  if (muted) {
+    return { voiceGain: 0, droneGain: 0, windGain: 0, sfxBusGain: 0 };
+  }
+  const spec = PHASE_ATMOSPHERE[phase] ?? PHASE_ATMOSPHERE.LOBBY;
+  const pausedScale = isPaused ? PAUSED_AMBIENCE_MULTIPLIER : 1;
+  const duckScale = isVoiceActive ? VOICE_DUCKING_MULTIPLIER : 1;
+  return {
+    voiceGain: prefs.voiceEnabled ? prefs.voiceVolume : 0,
+    droneGain: prefs.ambienceEnabled
+      ? spec.droneGain * prefs.ambienceVolume * pausedScale * duckScale
+      : 0,
+    windGain: prefs.ambienceEnabled
+      ? spec.windGain * prefs.ambienceVolume * pausedScale * duckScale
+      : 0,
+    sfxBusGain: prefs.sfxEnabled ? prefs.sfxVolume : 0,
+  };
+}
 
 function clamp01(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
@@ -30,23 +72,31 @@ function clamp01(value: unknown, fallback: number): number {
 }
 
 function loadPrefs(): AudioPreferences {
-  if (typeof window === 'undefined') return { ...DEFAULT_PREFS };
+  if (typeof window === 'undefined') return { ...DEFAULT_AUDIO_PREFS };
   try {
     const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_PREFS };
+    if (!raw) return { ...DEFAULT_AUDIO_PREFS };
     const parsed = JSON.parse(raw) as Partial<AudioPreferences>;
     return {
       language: parsed.language === 'fil' ? 'fil' : 'en',
-      voiceEnabled: typeof parsed.voiceEnabled === 'boolean' ? parsed.voiceEnabled : DEFAULT_PREFS.voiceEnabled,
+      voiceEnabled:
+        typeof parsed.voiceEnabled === 'boolean'
+          ? parsed.voiceEnabled
+          : DEFAULT_AUDIO_PREFS.voiceEnabled,
       ambienceEnabled:
-        typeof parsed.ambienceEnabled === 'boolean' ? parsed.ambienceEnabled : DEFAULT_PREFS.ambienceEnabled,
-      sfxEnabled: typeof parsed.sfxEnabled === 'boolean' ? parsed.sfxEnabled : DEFAULT_PREFS.sfxEnabled,
-      voiceVolume: clamp01(parsed.voiceVolume, DEFAULT_PREFS.voiceVolume),
-      ambienceVolume: clamp01(parsed.ambienceVolume, DEFAULT_PREFS.ambienceVolume),
-      sfxVolume: clamp01(parsed.sfxVolume, DEFAULT_PREFS.sfxVolume),
+        typeof parsed.ambienceEnabled === 'boolean'
+          ? parsed.ambienceEnabled
+          : DEFAULT_AUDIO_PREFS.ambienceEnabled,
+      sfxEnabled:
+        typeof parsed.sfxEnabled === 'boolean'
+          ? parsed.sfxEnabled
+          : DEFAULT_AUDIO_PREFS.sfxEnabled,
+      voiceVolume: clamp01(parsed.voiceVolume, DEFAULT_AUDIO_PREFS.voiceVolume),
+      ambienceVolume: clamp01(parsed.ambienceVolume, DEFAULT_AUDIO_PREFS.ambienceVolume),
+      sfxVolume: clamp01(parsed.sfxVolume, DEFAULT_AUDIO_PREFS.sfxVolume),
     };
   } catch {
-    return { ...DEFAULT_PREFS };
+    return { ...DEFAULT_AUDIO_PREFS };
   }
 }
 
@@ -61,21 +111,29 @@ function savePrefs(prefs: AudioPreferences): void {
 
 /**
  * Hybrid Narrator & Adaptive Audio Manager.
- * - Independent voice, ambience, and SFX controls persisted per player.
- * - Duplicate playback protection via playedEventIds (seeded on join/reconnect).
- * - Uses pre-recorded / reviewed static assets under /audio/{en,fil}/.
+ * - Three-bus mixer (Narrator, Ambience, SFX) routed through a soft master limiter
+ *   so speech stays foregrounded, ambience stays warm on mobile speakers, and SFX never clips.
+ * - Independent volume controls persisted per player.
+ * - Duplicate playback protection via playedEventIds (seeded on join/reconnect),
+ *   without permanently dropping the first event if blocked by mobile autoplay policy.
+ * - Uses pre-recorded static assets under /audio/{en,fil}/.
  * - NO live AI voice generation, NO frontend API keys, NO robotic browser TTS fallback.
  * - Audio failures NEVER block, delay, or influence game-state transitions.
  * - Privacy guarantee: phase ambience & night cues are strictly neutral (never role-specific).
  */
 export class AfterHoursAudioEngine {
   private ctx: AudioContext | null = null;
+  private masterLimiter: DynamicsCompressorNode | null = null;
+  private voiceBus: GainNode | null = null;
+  private sfxBus: GainNode | null = null;
   private ambientGain: GainNode | null = null;
   private ambientSource: AudioBufferSourceNode | null = null;
   private ambientOsc: OscillatorNode | null = null;
+  private ambientHarmonicOsc: OscillatorNode | null = null;
   private ambientWindGain: GainNode | null = null;
   private ambientWindFilter: BiquadFilterNode | null = null;
   private activeVoiceEl: HTMLAudioElement | null = null;
+  private blockedVoiceEvent: PublicNarratorEvent | null = null;
   private prefs: AudioPreferences = loadPrefs();
   private muted = false;
   private currentPhase: GamePhase = 'LOBBY';
@@ -88,6 +146,44 @@ export class AfterHoursAudioEngine {
     return { ...this.prefs };
   }
 
+  public getManifestSummary(): AudioManifestSummary {
+    return getAudioManifestCounts(AUDIO_ASSET_MANIFEST);
+  }
+
+  public getSampleVoiceKey(language: NarratorLanguage = this.prefs.language): string | null {
+    const preferred = AUDIO_ASSET_MANIFEST.lobby_welcome;
+    if (preferred && isAudioEntryReady(preferred, language)) {
+      const preferredPath = preferred.paths[language];
+      if (preferredPath && !this.missingAssetPaths.has(preferredPath)) {
+        return preferred.audioKey;
+      }
+    }
+    for (const entry of Object.values(AUDIO_ASSET_MANIFEST)) {
+      if (!isAudioEntryReady(entry, language)) continue;
+      const assetPath = entry.paths[language];
+      if (assetPath && !this.missingAssetPaths.has(assetPath)) {
+        return entry.audioKey;
+      }
+    }
+    return null;
+  }
+
+  public isVoiceAssetReady(
+    audioKey: string | undefined,
+    language: NarratorLanguage = this.prefs.language
+  ): boolean {
+    if (!audioKey) return false;
+    const entry = AUDIO_ASSET_MANIFEST[audioKey];
+    if (!isAudioEntryReady(entry, language)) return false;
+    const path = entry.paths[language];
+    if (!path) return false;
+    return !this.missingAssetPaths.has(path);
+  }
+
+  public isVoiceDucking(): boolean {
+    return this.activeVoiceEl !== null;
+  }
+
   public onPreferencesChange(listener: (prefs: AudioPreferences) => void): () => void {
     this.prefListeners.add(listener);
     return () => this.prefListeners.delete(listener);
@@ -95,10 +191,14 @@ export class AfterHoursAudioEngine {
 
   public updatePreferences(patch: Partial<AudioPreferences>): AudioPreferences {
     const next: AudioPreferences = {
-      language: patch.language === 'fil' ? 'fil' : patch.language === 'en' ? 'en' : this.prefs.language,
-      voiceEnabled: typeof patch.voiceEnabled === 'boolean' ? patch.voiceEnabled : this.prefs.voiceEnabled,
+      language:
+        patch.language === 'fil' ? 'fil' : patch.language === 'en' ? 'en' : this.prefs.language,
+      voiceEnabled:
+        typeof patch.voiceEnabled === 'boolean' ? patch.voiceEnabled : this.prefs.voiceEnabled,
       ambienceEnabled:
-        typeof patch.ambienceEnabled === 'boolean' ? patch.ambienceEnabled : this.prefs.ambienceEnabled,
+        typeof patch.ambienceEnabled === 'boolean'
+          ? patch.ambienceEnabled
+          : this.prefs.ambienceEnabled,
       sfxEnabled: typeof patch.sfxEnabled === 'boolean' ? patch.sfxEnabled : this.prefs.sfxEnabled,
       voiceVolume: clamp01(patch.voiceVolume, this.prefs.voiceVolume),
       ambienceVolume: clamp01(patch.ambienceVolume, this.prefs.ambienceVolume),
@@ -108,10 +208,10 @@ export class AfterHoursAudioEngine {
     savePrefs(next);
     if (!next.voiceEnabled) {
       this.stopVoice();
-    } else if (this.activeVoiceEl) {
-      this.activeVoiceEl.volume = this.muted ? 0 : next.voiceVolume;
+    } else {
+      this.syncVoiceGain();
     }
-    this.syncAmbienceLevel();
+    this.syncMixerLevels();
     for (const listener of this.prefListeners) {
       listener({ ...next });
     }
@@ -131,6 +231,7 @@ export class AfterHoursAudioEngine {
 
   public resetPlayedEvents(): void {
     this.playedEventIds.clear();
+    this.blockedVoiceEvent = null;
   }
 
   private ensureContext(): AudioContext | null {
@@ -141,7 +242,27 @@ export class AfterHoursAudioEngine {
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return null;
-        this.ctx = new AudioCtx();
+        const ctx = new AudioCtx();
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -12;
+        limiter.knee.value = 18;
+        limiter.ratio.value = 6;
+        limiter.attack.value = 0.005;
+        limiter.release.value = 0.15;
+        limiter.connect(ctx.destination);
+
+        const voiceBus = ctx.createGain();
+        voiceBus.gain.value = this.muted || !this.prefs.voiceEnabled ? 0 : this.prefs.voiceVolume;
+        voiceBus.connect(limiter);
+
+        const sfxBus = ctx.createGain();
+        sfxBus.gain.value = this.muted || !this.prefs.sfxEnabled ? 0 : this.prefs.sfxVolume;
+        sfxBus.connect(limiter);
+
+        this.ctx = ctx;
+        this.masterLimiter = limiter;
+        this.voiceBus = voiceBus;
+        this.sfxBus = sfxBus;
       }
       if (this.ctx.state === 'suspended') {
         void this.ctx.resume().catch(() => {});
@@ -152,47 +273,77 @@ export class AfterHoursAudioEngine {
     }
   }
 
+  private syncVoiceGain(): void {
+    const level = this.muted || !this.prefs.voiceEnabled ? 0 : this.prefs.voiceVolume;
+    if (this.voiceBus && this.ctx) {
+      try {
+        this.voiceBus.gain.setTargetAtTime(level, this.ctx.currentTime, 0.04);
+      } catch {
+        // ignore
+      }
+    }
+    if (this.activeVoiceEl && !this.voiceBus) {
+      this.activeVoiceEl.volume = level;
+    }
+  }
+
   /** Legitimate user-interaction unlock hook for iOS Safari / Android Chrome autoplay policies. */
   public unlock(): void {
     this.ensureContext();
     if (this.prefs.ambienceEnabled && !this.muted) {
       this.startAmbience();
     }
+    // Retry the first narration clip once if mobile autoplay blocked it before the first gesture
+    if (this.blockedVoiceEvent) {
+      const retry = this.blockedVoiceEvent;
+      this.blockedVoiceEvent = null;
+      this.playNarratorEvent(retry, { forceReplay: true });
+    }
   }
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
-    if (this.activeVoiceEl) {
-      this.activeVoiceEl.volume = muted ? 0 : this.prefs.voiceVolume;
-    }
-    this.syncAmbienceLevel();
+    this.syncVoiceGain();
+    this.syncMixerLevels();
   }
 
   public setSfxEnabled(enabled: boolean): void {
     this.updatePreferences({ sfxEnabled: enabled });
   }
 
-  private syncAmbienceLevel(): void {
-    if (!this.ctx || !this.ambientGain || !this.ambientOsc || !this.ambientWindGain || !this.ambientWindFilter) {
-      return;
-    }
-    const spec = PHASE_ATMOSPHERE[this.currentPhase] ?? PHASE_ATMOSPHERE.LOBBY;
-    const pausedScale = this.currentPaused ? 0.35 : 1;
-    const active = !this.muted && this.prefs.ambienceEnabled;
+  private syncMixerLevels(): void {
+    const mixed = computeMixedLevels({
+      phase: this.currentPhase,
+      isPaused: this.currentPaused,
+      isVoiceActive: this.activeVoiceEl !== null,
+      muted: this.muted,
+      prefs: this.prefs,
+    });
+    if (!this.ctx) return;
     const t = this.ctx.currentTime;
     try {
-      this.ambientOsc.frequency.setTargetAtTime(spec.droneFreqHz, t, 0.8);
-      this.ambientWindFilter.frequency.setTargetAtTime(spec.windFreqHz, t, 0.8);
-      this.ambientGain.gain.setTargetAtTime(
-        active ? spec.droneGain * this.prefs.ambienceVolume * pausedScale : 0,
-        t,
-        0.55
-      );
-      this.ambientWindGain.gain.setTargetAtTime(
-        active ? spec.windGain * this.prefs.ambienceVolume * pausedScale : 0,
-        t,
-        0.55
-      );
+      if (this.voiceBus) {
+        this.voiceBus.gain.setTargetAtTime(mixed.voiceGain, t, 0.04);
+      }
+      if (this.sfxBus) {
+        this.sfxBus.gain.setTargetAtTime(mixed.sfxBusGain, t, 0.04);
+      }
+      const spec = PHASE_ATMOSPHERE[this.currentPhase] ?? PHASE_ATMOSPHERE.LOBBY;
+      if (this.ambientOsc) {
+        this.ambientOsc.frequency.setTargetAtTime(spec.droneFreqHz, t, 0.7);
+      }
+      if (this.ambientHarmonicOsc) {
+        this.ambientHarmonicOsc.frequency.setTargetAtTime(spec.droneFreqHz * 2, t, 0.7);
+      }
+      if (this.ambientWindFilter) {
+        this.ambientWindFilter.frequency.setTargetAtTime(spec.windFreqHz, t, 0.7);
+      }
+      if (this.ambientGain) {
+        this.ambientGain.gain.setTargetAtTime(mixed.droneGain, t, 0.45);
+      }
+      if (this.ambientWindGain) {
+        this.ambientWindGain.gain.setTargetAtTime(mixed.windGain, t, 0.45);
+      }
     } catch {
       // Audio failure must never interrupt gameplay
     }
@@ -201,37 +352,56 @@ export class AfterHoursAudioEngine {
   public applyPhaseAtmosphere(phase: GamePhase, isPaused: boolean): void {
     this.currentPhase = phase;
     this.currentPaused = isPaused;
-    this.syncAmbienceLevel();
+    this.syncMixerLevels();
   }
 
   public startAmbience(): void {
     if (this.muted || !this.prefs.ambienceEnabled) return;
     const ctx = this.ensureContext();
-    if (!ctx || this.ambientGain) {
-      this.syncAmbienceLevel();
+    const out = this.masterLimiter ?? ctx?.destination;
+    if (!ctx || !out || this.ambientGain) {
+      this.syncMixerLevels();
       return;
     }
 
     try {
+      const spec = PHASE_ATMOSPHERE[this.currentPhase] ?? PHASE_ATMOSPHERE.LOBBY;
+
       const gain = ctx.createGain();
       gain.gain.value = 0.0;
-      gain.connect(ctx.destination);
+      gain.connect(out);
       this.ambientGain = gain;
 
+      // Fundamental warm low drone
       const osc = ctx.createOscillator();
       osc.type = 'sine';
-      osc.frequency.value = 52;
+      osc.frequency.value = spec.droneFreqHz;
+      const oscLevel = ctx.createGain();
+      oscLevel.gain.value = 0.75;
+
+      // Second harmonic (2x freq) so small smartphone speakers reproduce the manor atmosphere clearly
+      const harmonic = ctx.createOscillator();
+      harmonic.type = 'triangle';
+      harmonic.frequency.value = spec.droneFreqHz * 2;
+      const harmonicLevel = ctx.createGain();
+      harmonicLevel.gain.value = 0.32;
+
       const oscFilter = ctx.createBiquadFilter();
       oscFilter.type = 'lowpass';
-      oscFilter.frequency.value = 110;
-      const oscGain = ctx.createGain();
-      oscGain.gain.value = 0.55;
-      osc.connect(oscFilter);
-      oscFilter.connect(oscGain);
-      oscGain.connect(gain);
-      osc.start();
-      this.ambientOsc = osc;
+      oscFilter.frequency.value = 260;
 
+      osc.connect(oscLevel);
+      harmonic.connect(harmonicLevel);
+      oscLevel.connect(oscFilter);
+      harmonicLevel.connect(oscFilter);
+      oscFilter.connect(gain);
+
+      osc.start();
+      harmonic.start();
+      this.ambientOsc = osc;
+      this.ambientHarmonicOsc = harmonic;
+
+      // Subtle filtered brown-noise room air
       const bufferSize = ctx.sampleRate * 3;
       const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
       const data = buffer.getChannelData(0);
@@ -246,19 +416,19 @@ export class AfterHoursAudioEngine {
       noise.loop = true;
       const filter = ctx.createBiquadFilter();
       filter.type = 'bandpass';
-      filter.frequency.value = 240;
-      filter.Q.value = 0.6;
+      filter.frequency.value = spec.windFreqHz;
+      filter.Q.value = 0.65;
       const windGain = ctx.createGain();
       windGain.gain.value = 0.0;
       noise.connect(filter);
       filter.connect(windGain);
-      windGain.connect(ctx.destination);
+      windGain.connect(out);
       noise.start();
       this.ambientSource = noise;
       this.ambientWindFilter = filter;
       this.ambientWindGain = windGain;
 
-      this.syncAmbienceLevel();
+      this.syncMixerLevels();
     } catch {
       // Graceful fallback to silence
     }
@@ -268,11 +438,13 @@ export class AfterHoursAudioEngine {
     try {
       this.ambientSource?.stop();
       this.ambientOsc?.stop();
+      this.ambientHarmonicOsc?.stop();
     } catch {
       // ignore
     }
     this.ambientSource = null;
     this.ambientOsc = null;
+    this.ambientHarmonicOsc = null;
     this.ambientGain = null;
     this.ambientWindGain = null;
     this.ambientWindFilter = null;
@@ -287,72 +459,120 @@ export class AfterHoursAudioEngine {
       // ignore
     }
     this.activeVoiceEl = null;
+    this.syncMixerLevels();
   }
 
   /**
    * Attempts to play the pre-recorded narrator clip for `event` at most once.
-   * Gracefully no-ops when the recording is absent or browser autoplay is blocked.
-   * Returns true if playback was initiated, false if deduplicated/skipped/unavailable.
+   * Gracefully no-ops when the recording is absent (`pending_recording`).
+   * If blocked by browser autoplay policy, schedules a single retry on next unlock().
    */
   public playNarratorEvent(event: PublicNarratorEvent, options?: { forceReplay?: boolean }): boolean {
     if (!event?.id) return false;
     if (!options?.forceReplay && this.playedEventIds.has(event.id)) {
       return false;
     }
-    this.playedEventIds.add(event.id);
 
-    if (this.muted || !this.prefs.voiceEnabled) return false;
-    if (typeof window === 'undefined' || typeof Audio === 'undefined') return false;
+    if (this.muted || !this.prefs.voiceEnabled) {
+      this.playedEventIds.add(event.id);
+      return false;
+    }
+    if (typeof window === 'undefined' || typeof Audio === 'undefined') {
+      this.playedEventIds.add(event.id);
+      return false;
+    }
     const audioKey = event.audioKey;
-    if (!audioKey) return false;
+    if (!audioKey) {
+      this.playedEventIds.add(event.id);
+      return false;
+    }
     const entry = AUDIO_ASSET_MANIFEST[audioKey];
-    if (!entry) return false;
+    if (!entry) {
+      this.playedEventIds.add(event.id);
+      return false;
+    }
 
-    const path = entry.paths[this.prefs.language] ?? entry.paths.en;
-    if (entry.status !== 'ready' || this.missingAssetPaths.has(path)) {
-      // Asset not yet supplied — stay silent with synchronized captions rather than triggering 404 console spam or robotic TTS.
+    const path = entry.paths[this.prefs.language];
+    if (!path || !isAudioEntryReady(entry, this.prefs.language) || this.missingAssetPaths.has(path)) {
+      // Asset not yet supplied or failed to load — stay silent with synchronized captions rather than cross-language fallback, 404 retry loops, or robotic TTS.
+      this.playedEventIds.add(event.id);
       return false;
     }
 
     try {
       this.stopVoice();
       const el = new Audio(path);
-      el.preload = 'none';
-      el.volume = this.prefs.voiceVolume;
+      el.preload = 'auto';
+      el.crossOrigin = 'anonymous';
+      const ctx = this.ensureContext();
+      if (ctx && this.voiceBus && typeof ctx.createMediaElementSource === 'function') {
+        try {
+          const source = ctx.createMediaElementSource(el);
+          source.connect(this.voiceBus);
+          el.volume = 1;
+        } catch {
+          el.volume = this.prefs.voiceVolume;
+        }
+      } else {
+        el.volume = this.prefs.voiceVolume;
+      }
+
       el.onerror = () => {
         this.missingAssetPaths.add(path);
-        if (this.activeVoiceEl === el) this.activeVoiceEl = null;
+        if (this.activeVoiceEl === el) {
+          this.activeVoiceEl = null;
+          this.syncMixerLevels();
+        }
       };
       el.onended = () => {
-        if (this.activeVoiceEl === el) this.activeVoiceEl = null;
+        if (this.activeVoiceEl === el) {
+          this.activeVoiceEl = null;
+          this.syncMixerLevels();
+        }
       };
+
+      this.playedEventIds.add(event.id);
       this.activeVoiceEl = el;
-      void el.play().catch(() => {
-        // Blocked by autoplay or unavailable — silent fallback to text captions
-        if (this.activeVoiceEl === el) this.activeVoiceEl = null;
+      this.syncMixerLevels();
+      void el.play().catch((err: unknown) => {
+        if (this.activeVoiceEl === el) {
+          this.activeVoiceEl = null;
+          this.syncMixerLevels();
+        }
+        const name = (err as { name?: string } | null)?.name;
+        if (name === 'NotAllowedError') {
+          // Do not permanently suppress the first narrator line before user interaction
+          this.playedEventIds.delete(event.id);
+          this.blockedVoiceEvent = event;
+        } else {
+          // Invalid/unsupported/missing media — cache failure to prevent repeated retry loops
+          this.missingAssetPaths.add(path);
+        }
       });
       return true;
     } catch {
+      this.playedEventIds.add(event.id);
       return false;
     }
   }
 
-  private playTone(freq: number, duration: number, volume = 0.05, type: OscillatorType = 'sine'): void {
+  private playTone(freq: number, duration: number, baseGain = 0.24, type: OscillatorType = 'sine'): void {
     if (this.muted || !this.prefs.sfxEnabled || this.prefs.sfxVolume <= 0) return;
     const ctx = this.ensureContext();
-    if (!ctx) return;
+    const out = this.sfxBus ?? ctx?.destination;
+    if (!ctx || !out) return;
 
     try {
-      const scaled = Math.max(0.0002, volume * this.prefs.sfxVolume);
+      const peak = Math.max(0.001, baseGain * (this.sfxBus ? 1 : this.prefs.sfxVolume));
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = type;
       osc.frequency.setValueAtTime(freq, ctx.currentTime);
       gain.gain.setValueAtTime(0.0001, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(scaled, ctx.currentTime + 0.04);
+      gain.gain.exponentialRampToValueAtTime(peak, ctx.currentTime + 0.025);
       gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + duration);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(out);
       osc.start();
       osc.stop(ctx.currentTime + duration + 0.05);
     } catch {
@@ -362,33 +582,71 @@ export class AfterHoursAudioEngine {
 
   /** Strictly neutral transition chime — safe for shared display and night turns */
   public playNeutralTransition(): void {
-    this.playTone(196, 1.4, 0.04, 'sine');
-    setTimeout(() => this.playTone(293.66, 1.8, 0.025, 'triangle'), 180);
+    this.playTone(196, 1.25, 0.24, 'sine');
+    setTimeout(() => this.playTone(293.66, 1.5, 0.16, 'triangle'), 160);
   }
 
   public playPauseCue(): void {
-    this.playTone(261.63, 0.9, 0.04, 'sine');
-    setTimeout(() => this.playTone(220, 1.2, 0.035, 'sine'), 140);
+    this.playTone(261.63, 0.85, 0.22, 'sine');
+    setTimeout(() => this.playTone(220, 1.1, 0.18, 'sine'), 130);
   }
 
   public playRevealChord(): void {
-    this.playTone(146.83, 1.9, 0.045, 'triangle');
-    this.playTone(220, 1.9, 0.03, 'sine');
-    setTimeout(() => this.playTone(261.63, 1.8, 0.025, 'sine'), 120);
+    this.playTone(146.83, 1.7, 0.26, 'triangle');
+    this.playTone(220, 1.7, 0.18, 'sine');
+    setTimeout(() => this.playTone(261.63, 1.6, 0.16, 'sine'), 120);
   }
 
   public playExecutionImpact(): void {
-    this.playTone(92, 0.85, 0.06, 'triangle');
-    this.playTone(65.41, 1.1, 0.04, 'sine');
+    this.playTone(110, 0.85, 0.34, 'triangle');
+    this.playTone(73.42, 1.1, 0.24, 'sine');
   }
 
   public playTick(): void {
-    this.playTone(880, 0.05, 0.015, 'sine');
+    this.playTone(880, 0.06, 0.11, 'sine');
   }
 
   public playCardFlip(): void {
-    this.playTone(320, 0.14, 0.025, 'triangle');
+    this.playTone(320, 0.16, 0.18, 'triangle');
+  }
+
+  /** One-tap neutral chime so players can verify SFX & phone volume cleanly. */
+  public playTestSfx(): void {
+    this.unlock();
+    this.playTone(329.63, 0.45, 0.26, 'triangle');
+    setTimeout(() => this.playTone(440, 0.55, 0.2, 'sine'), 110);
+  }
+
+  /** One-tap narrator audition using a verified recording strictly in the active language. */
+  public playSampleVoice(): boolean {
+    this.unlock();
+    const sampleKey = this.getSampleVoiceKey(this.prefs.language);
+    if (!sampleKey) return false;
+    return this.playNarratorEvent(
+      {
+        id: `sample-${this.prefs.language}-${Date.now()}`,
+        type: 'system',
+        title: 'After Hours',
+        lines: [],
+        scene: 'manor_night',
+        timestamp: Date.now(),
+        dayNumber: 0,
+        phase: this.currentPhase,
+        audioKey: sampleKey,
+      },
+      { forceReplay: true }
+    );
   }
 }
 
 export const audioEngine = new AfterHoursAudioEngine();
+
+export function seedNarratorHistorySafely(
+  state: { narratorHistory?: Array<{ id: string }>; narrator?: { id: string } | null } | null | undefined,
+  engine: Pick<AfterHoursAudioEngine, 'seedPlayedEvents'> = audioEngine
+): void {
+  if (!state) return;
+  const history = Array.isArray(state.narratorHistory) ? state.narratorHistory : [];
+  const events = state.narrator?.id ? [...history, state.narrator] : history;
+  engine.seedPlayedEvents(events);
+}

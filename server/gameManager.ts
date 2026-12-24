@@ -62,9 +62,12 @@ import {
 } from '../game/narration/narratorTemplates.ts';
 import {
   createDefaultSettings,
+  getBalancedRoleCounts,
   INSTINCT_CARD_REGISTRY,
   ROLE_PRESETS,
   ROLE_REGISTRY,
+  SUPPORTED_MAX_PLAYERS,
+  SUPPORTED_MIN_PLAYERS,
   validateRoleSetup,
 } from '../game/roles/roleRegistry.ts';
 import type {
@@ -646,6 +649,8 @@ export class AfterHoursGameManager {
     hostName: string;
     hostAvatar: AvatarId;
     preset?: 6 | 8 | 10 | 12 | 15 | 20;
+    minPlayers?: number;
+    maxPlayers?: number;
     now?: number;
   }): { room: ServerRoom; host: ServerPlayer; sessionToken: string } {
     const now = params.now ?? Date.now();
@@ -675,7 +680,10 @@ export class AfterHoursGameManager {
       lastSeenAt: now,
     };
 
-    const settings = createDefaultSettings(params.preset ?? 6);
+    const settings = createDefaultSettings(params.preset ?? 6, {
+      minPlayers: params.minPlayers,
+      maxPlayers: params.maxPlayers,
+    });
     const room: ServerRoom = {
       id: roomId,
       sessionId,
@@ -852,29 +860,67 @@ export class AfterHoursGameManager {
     const next: RoomSettings = { ...room.settings };
     if (patch.preset && ROLE_PRESETS[patch.preset]) {
       next.preset = patch.preset;
-      next.roleCounts = { ...ROLE_PRESETS[patch.preset].roleCounts };
-      next.enabledRoles = Object.keys(next.roleCounts) as RoleId[];
     }
-    if (patch.roleCounts && typeof patch.roleCounts === 'object') {
-      const sanitizedCounts: Partial<Record<RoleId, number>> = {};
-      for (const [k, v] of Object.entries(patch.roleCounts)) {
-        if (k in ROLE_REGISTRY && typeof v === 'number' && Number.isFinite(v)) {
-          sanitizedCounts[k as RoleId] = Math.max(0, Math.min(20, Math.floor(v)));
-        }
+
+    if (patch.minPlayers !== undefined) {
+      if (
+        typeof patch.minPlayers !== 'number' ||
+        !Number.isInteger(patch.minPlayers) ||
+        patch.minPlayers < SUPPORTED_MIN_PLAYERS ||
+        patch.minPlayers > SUPPORTED_MAX_PLAYERS
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Minimum players must be between ${SUPPORTED_MIN_PLAYERS} and ${SUPPORTED_MAX_PLAYERS}.`,
+        };
       }
-      next.roleCounts = sanitizedCounts;
-      next.enabledRoles = Object.entries(sanitizedCounts)
-        .filter(([, c]) => (c ?? 0) > 0)
-        .map(([k]) => k as RoleId);
+      next.minPlayers = patch.minPlayers;
     }
+
+    if (patch.maxPlayers !== undefined) {
+      if (
+        typeof patch.maxPlayers !== 'number' ||
+        !Number.isInteger(patch.maxPlayers) ||
+        patch.maxPlayers < SUPPORTED_MIN_PLAYERS ||
+        patch.maxPlayers > SUPPORTED_MAX_PLAYERS
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Maximum players must be between ${SUPPORTED_MIN_PLAYERS} and ${SUPPORTED_MAX_PLAYERS}.`,
+        };
+      }
+      next.maxPlayers = patch.maxPlayers;
+    }
+
+    if (next.minPlayers > next.maxPlayers) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Minimum players cannot exceed maximum players.',
+      };
+    }
+
+    if (next.maxPlayers < room.players.size) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Maximum players cannot be lower than the ${room.players.size} players currently in the lobby.`,
+      };
+    }
+
+    // Keep server-side role composition synchronized with the auto-balancing rules (ignore client-authored secret role counts)
+    const previewCount = Math.max(next.minPlayers, Math.min(next.maxPlayers, room.players.size));
+    const balancedPreview = getBalancedRoleCounts(previewCount);
+    next.roleCounts = balancedPreview;
+    next.enabledRoles = Object.keys(balancedPreview) as RoleId[];
 
     const clamp = (val: number | undefined, min: number, max: number, fallback: number) =>
       typeof val === 'number' && Number.isFinite(val)
         ? Math.max(min, Math.min(max, Math.round(val)))
         : fallback;
 
-    next.minPlayers = clamp(patch.minPlayers, 6, 20, next.minPlayers);
-    next.maxPlayers = clamp(patch.maxPlayers, next.minPlayers, 20, next.maxPlayers);
     next.discussionDurationSec = clamp(patch.discussionDurationSec, 30, 600, next.discussionDurationSec);
     next.votingDurationSec = clamp(patch.votingDurationSec, 20, 300, next.votingDurationSec);
     next.nightActionDurationSec = clamp(patch.nightActionDurationSec, 15, 120, next.nightActionDurationSec);
@@ -1322,6 +1368,13 @@ export class AfterHoursGameManager {
     }
 
     const playerCount = room.players.size;
+    if (playerCount < SUPPORTED_MIN_PLAYERS || playerCount > SUPPORTED_MAX_PLAYERS) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Supported match size is ${SUPPORTED_MIN_PLAYERS} to ${SUPPORTED_MAX_PLAYERS} players (currently ${playerCount}).`,
+      };
+    }
     if (playerCount < room.settings.minPlayers) {
       return {
         ok: false,
@@ -1329,18 +1382,25 @@ export class AfterHoursGameManager {
         error: `At least ${room.settings.minPlayers} players are required to begin (currently ${playerCount}).`,
       };
     }
-
-    // Validate exact role setup if matching preset count; otherwise buildBalancedRolePool handles adaptation cleanly
-    const exactTotal = Object.values(room.settings.roleCounts).reduce(
-      (sum, n) => sum + (n ?? 0),
-      0
-    );
-    if (exactTotal === playerCount) {
-      const check = validateRoleSetup(playerCount, room.settings.roleCounts);
-      if (!check.valid) {
-        return { ok: false, status: 400, error: check.errors[0] };
-      }
+    if (playerCount > room.settings.maxPlayers) {
+      return {
+        ok: false,
+        status: 400,
+        error: `This room allows at most ${room.settings.maxPlayers} players (currently ${playerCount}).`,
+      };
     }
+
+    // Server-authoritative auto-balancing strictly from the actual eligible roster present right now (host + humans + bots)
+    const balancedCounts = getBalancedRoleCounts(playerCount);
+    const check = validateRoleSetup(playerCount, balancedCounts);
+    if (!check.valid) {
+      return { ok: false, status: 400, error: check.errors[0] };
+    }
+    room.settings = {
+      ...room.settings,
+      roleCounts: balancedCounts,
+      enabledRoles: Object.keys(balancedCounts) as RoleId[],
+    };
 
     // Permanently latch QA bot match status for this room/session once any match starts with bots
     if (Array.from(room.players.values()).some((p) => p.isBot)) {
@@ -1362,7 +1422,7 @@ export class AfterHoursGameManager {
     const playerIds = Array.from(room.players.keys());
     room.roles = distributeRoles({
       playerIds,
-      preferredCounts: room.settings.roleCounts,
+      preferredCounts: balancedCounts,
       allowInstinctCards: room.settings.allowInstinctCards,
       rng: secureRandomFloat,
     });

@@ -8,11 +8,69 @@ export interface AudioAssetEntry {
   audioKey: string;
   tier: AudioAssetTier;
   status: AudioAssetStatus;
+  /** Optional per-language readiness when only one locale has been recorded/generated so far. */
+  readyLanguages?: Partial<Record<NarratorLanguage, boolean>>;
   /** Relative path under public/ (e.g., /audio/en/night_intro_0.mp3) */
   paths: Record<NarratorLanguage, string>;
   voiceDirection: string;
   maxRecommendedSec: number;
   notes: string;
+}
+
+export const MIN_VALID_AUDIO_BYTES = 2048;
+
+export interface AudioManifestCounts {
+  total: number;
+  readyCount: number;
+  pendingCount: number;
+  totalFiles: number;
+  readyFilesCount: number;
+  pendingFilesCount: number;
+  enReadyCount: number;
+  enTotalCount: number;
+  filReadyCount: number;
+  filTotalCount: number;
+}
+
+export function isAudioEntryReady(entry: AudioAssetEntry | undefined, language: NarratorLanguage): boolean {
+  if (!entry) return false;
+  const assetPath = entry.paths?.[language];
+  if (!assetPath || typeof assetPath !== 'string') return false;
+  if (entry.readyLanguages) {
+    return Boolean(entry.readyLanguages[language]);
+  }
+  return entry.status === 'ready';
+}
+
+export function getAudioManifestCounts(
+  manifest: Record<string, AudioAssetEntry> = AUDIO_ASSET_MANIFEST
+): AudioManifestCounts {
+  const entries = Object.values(manifest);
+  let readyCount = 0;
+  let enReadyCount = 0;
+  let filReadyCount = 0;
+  for (const entry of entries) {
+    const enReady = isAudioEntryReady(entry, 'en');
+    const filReady = isAudioEntryReady(entry, 'fil');
+    if (enReady) enReadyCount += 1;
+    if (filReady) filReadyCount += 1;
+    if (enReady && filReady) readyCount += 1;
+  }
+  const total = entries.length;
+  const totalFiles = total * 2;
+  const readyFilesCount = enReadyCount + filReadyCount;
+  return {
+    total,
+    readyCount,
+    pendingCount: total - readyCount,
+    totalFiles,
+    readyFilesCount,
+    pendingFilesCount: totalFiles - readyFilesCount,
+    enReadyCount,
+    enTotalCount: total,
+    filReadyCount,
+    filTotalCount: total,
+  };
 }
 
 export interface PhaseAtmosphereSpec {
@@ -29,87 +87,87 @@ export interface PhaseAtmosphereSpec {
  */
 export const PHASE_ATMOSPHERE: Record<GamePhase, PhaseAtmosphereSpec> = {
   LOBBY: {
-    droneGain: 0.008,
-    droneFreqHz: 52,
-    windGain: 0.004,
-    windFreqHz: 200,
-    description: 'Nearly silent welcoming room bed.',
+    droneGain: 0.045,
+    droneFreqHz: 82.41,
+    windGain: 0.03,
+    windFreqHz: 260,
+    description: 'Subtle welcoming manor room bed.',
   },
   ROLE_ASSIGNMENT: {
-    droneGain: 0.02,
-    droneFreqHz: 55,
-    windGain: 0.012,
-    windFreqHz: 220,
+    droneGain: 0.09,
+    droneFreqHz: 77.78,
+    windGain: 0.055,
+    windFreqHz: 280,
     description: 'Quiet, intimate envelope reveal.',
   },
   ROLE_BRIEFING: {
-    droneGain: 0.018,
-    droneFreqHz: 55,
-    windGain: 0.01,
-    windFreqHz: 220,
+    droneGain: 0.075,
+    droneFreqHz: 77.78,
+    windGain: 0.045,
+    windFreqHz: 260,
     description: 'Quiet and intimate while players read secretly.',
   },
   NIGHT_INTRO: {
-    droneGain: 0.055,
-    droneFreqHz: 49,
-    windGain: 0.032,
-    windFreqHz: 240,
+    droneGain: 0.19,
+    droneFreqHz: 73.42,
+    windGain: 0.12,
+    windFreqHz: 320,
     description: 'Deep atmospheric drone settles in.',
   },
   NIGHT_ACTIONS: {
-    droneGain: 0.06,
-    droneFreqHz: 46,
-    windGain: 0.035,
-    windFreqHz: 260,
+    droneGain: 0.21,
+    droneFreqHz: 69.3,
+    windGain: 0.135,
+    windFreqHz: 340,
     description: 'Deep sustained neutral night drone.',
   },
   NIGHT_RESOLUTION: {
-    droneGain: 0.045,
-    droneFreqHz: 48,
-    windGain: 0.025,
-    windFreqHz: 230,
+    droneGain: 0.16,
+    droneFreqHz: 73.42,
+    windGain: 0.095,
+    windFreqHz: 300,
     description: 'Suspense held before dawn.',
   },
   MORNING_ANNOUNCEMENT: {
-    droneGain: 0.015,
-    droneFreqHz: 62,
-    windGain: 0.012,
-    windFreqHz: 320,
-    description: 'Ambience fades down as light returns.',
+    droneGain: 0.07,
+    droneFreqHz: 92.5,
+    windGain: 0.05,
+    windFreqHz: 380,
+    description: 'Ambience softens as light returns.',
   },
   DISCUSSION: {
-    droneGain: 0.006,
-    droneFreqHz: 58,
-    windGain: 0.004,
-    windFreqHz: 240,
-    description: 'Nearly silent so voices lead the table.',
+    droneGain: 0.035,
+    droneFreqHz: 87.31,
+    windGain: 0.025,
+    windFreqHz: 280,
+    description: 'Very soft bed so player voices lead the table.',
   },
   VOTING: {
-    droneGain: 0.04,
-    droneFreqHz: 52,
-    windGain: 0.022,
-    windFreqHz: 280,
+    droneGain: 0.15,
+    droneFreqHz: 77.78,
+    windGain: 0.085,
+    windFreqHz: 330,
     description: 'Subtle tension builds with no countdown rush.',
   },
   EXECUTION: {
-    droneGain: 0.03,
-    droneFreqHz: 44,
-    windGain: 0.015,
-    windFreqHz: 190,
+    droneGain: 0.13,
+    droneFreqHz: 65.41,
+    windGain: 0.07,
+    windFreqHz: 240,
     description: 'Short restrained impact and stillness.',
   },
   VICTORY_CHECK: {
-    droneGain: 0.025,
-    droneFreqHz: 50,
-    windGain: 0.012,
-    windFreqHz: 220,
+    droneGain: 0.1,
+    droneFreqHz: 73.42,
+    windGain: 0.05,
+    windFreqHz: 280,
     description: 'Brief suspended breath.',
   },
   GAME_OVER: {
-    droneGain: 0.028,
-    droneFreqHz: 65,
-    windGain: 0.014,
-    windFreqHz: 300,
+    droneGain: 0.12,
+    droneFreqHz: 98.0,
+    windGain: 0.06,
+    windFreqHz: 360,
     description: 'Distinct ending atmosphere.',
   },
 };
@@ -119,66 +177,77 @@ const makeEntry = (
   tier: AudioAssetTier,
   maxRecommendedSec: number,
   voiceDirection: string,
-  notes: string
-): AudioAssetEntry => ({
-  audioKey,
-  tier,
-  status: 'pending_recording',
-  paths: {
-    en: `/audio/en/${audioKey}.mp3`,
-    fil: `/audio/fil/${audioKey}.mp3`,
-  },
-  voiceDirection,
-  maxRecommendedSec,
-  notes,
-});
+  notes: string,
+  readyLanguages?: Partial<Record<NarratorLanguage, boolean>>
+): AudioAssetEntry => {
+  const anyReady = Boolean(readyLanguages && (readyLanguages.en || readyLanguages.fil));
+  return {
+    audioKey,
+    tier,
+    status: anyReady ? 'ready' : 'pending_recording',
+    ...(readyLanguages ? { readyLanguages } : {}),
+    paths: {
+      en: `/audio/en/${audioKey}.mp3`,
+      fil: `/audio/fil/${audioKey}.mp3`,
+    },
+    voiceDirection,
+    maxRecommendedSec,
+    notes,
+  };
+};
 
 /**
  * Authoritative manifest of narrator voice assets.
- * HONESTY NOTE: Zero recordings are bundled yet — all entries remain 'pending_recording'.
- * The AudioManager gracefully falls back to synchronized text captions when files return 404.
+ * Voice identity: Original mature male baritone (gemini-3.8-flash-tts, voice 'Charon'), -16 LUFS mono MP3.
+ * HONESTY NOTE: 8 of 46 locale clips are generated and bundled under public/audio/{en,fil}/.
+ * Unrecorded entries/locales remain pending_recording and fall back cleanly to synchronized captions.
  */
 export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
   lobby_welcome: makeEntry(
     'lobby_welcome',
     'human_signature',
-    8,
-    'Deep, mature, masculine; calm and welcoming.',
-    'Signature opening line when guests enter.'
+    9,
+    'Deep, mature, masculine baritone; calm and welcoming.',
+    'Signature opening line when guests enter (EN + FIL generated).',
+    { en: true, fil: true }
   ),
   role_assignment: makeEntry(
     'role_assignment',
     'human_signature',
-    7,
+    12,
     'Hushed, deliberate, unsettling intimacy.',
-    'Played as envelopes seal.'
+    'Played as envelopes seal (EN + FIL generated).',
+    { en: true, fil: true }
   ),
   role_briefing: makeEntry(
     'role_briefing',
     'human_signature',
-    8,
+    11,
     'Low, measured, close-mic reassurance.',
-    'Played entering private Role Briefing.'
+    'Played entering private Role Briefing (EN generated; FIL pending).',
+    { en: true, fil: false }
   ),
   night_intro_0: makeEntry(
     'night_intro_0',
     'human_signature',
-    10,
+    18,
     'Calm, controlled dread; unhurried pauses.',
-    'Signature Night 1 opener.'
+    'Signature Night 1 opener (EN + FIL generated).',
+    { en: true, fil: true }
   ),
   night_intro_1: makeEntry(
     'night_intro_1',
     'pregenerated_supporting',
-    9,
-    'Consistent deep voice; measured cadence.',
-    'Alternate night intro variant.'
+    13,
+    'Consistent deep baritone; measured cadence.',
+    'Alternate night intro variant (FIL generated; EN pending).',
+    { en: false, fil: true }
   ),
   night_intro_2: makeEntry(
     'night_intro_2',
     'pregenerated_supporting',
-    9,
-    'Consistent deep voice; cold stillness.',
+    12,
+    'Consistent deep baritone; cold stillness.',
     'Alternate night intro variant.'
   ),
   night_whisper_0: makeEntry(

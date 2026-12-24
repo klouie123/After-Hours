@@ -296,14 +296,31 @@ const AVATARS: AvatarId[] = [
   'owl', 'pocketwatch', 'spectacles', 'seal',
 ];
 
-const createRoomSchema = z.object({
-  hostName: z.string().trim().min(1).max(24),
-  hostAvatar: z.enum(AVATARS as [AvatarId, ...AvatarId[]]).default('lantern'),
-  preset: z.union([
-    z.literal(6), z.literal(8), z.literal(10),
-    z.literal(12), z.literal(15), z.literal(20),
-  ]).optional(),
-});
+const createRoomSchema = z
+  .object({
+    hostName: z.string().trim().min(1).max(24),
+    hostAvatar: z.enum(AVATARS as [AvatarId, ...AvatarId[]]).default('lantern'),
+    minPlayers: z.number().int().min(6).max(20).optional(),
+    maxPlayers: z.number().int().min(6).max(20).optional(),
+    preset: z
+      .union([
+        z.literal(6),
+        z.literal(8),
+        z.literal(10),
+        z.literal(12),
+        z.literal(15),
+        z.literal(20),
+      ])
+      .optional(),
+  })
+  .refine(
+    (data) => {
+      const min = data.minPlayers ?? 6;
+      const max = data.maxPlayers ?? 20;
+      return min <= max;
+    },
+    { message: 'Minimum players cannot exceed maximum players.' }
+  );
 
 const joinRoomSchema = z.object({
   roomCode: z.string().trim().min(4).max(10),
@@ -568,11 +585,18 @@ app.post('/api/rooms/create', rlRoomCreate, (req, res) => {
   }
   const parsed = createRoomSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: 'Please provide a valid display name and avatar.' });
+    const issue = parsed.error.issues[0]?.message;
+    return res.status(400).json({
+      error: issue && issue.includes('Minimum')
+        ? issue
+        : 'Please provide a valid display name, emblem, and player range (6–20).',
+    });
   }
   const { room, host, sessionToken } = manager.createRoom({
     hostName: parsed.data.hostName,
     hostAvatar: parsed.data.hostAvatar,
+    minPlayers: parsed.data.minPlayers,
+    maxPlayers: parsed.data.maxPlayers,
     preset: parsed.data.preset as PresetKey | undefined,
   });
   setSessionCookies(req, res, sessionToken, room.code);

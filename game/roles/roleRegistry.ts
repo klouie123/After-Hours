@@ -476,15 +476,245 @@ export const ROLE_PRESETS: Record<
   },
 };
 
-export function createDefaultSettings(preset: PresetKey = 6): RoomSettings {
-  const chosen = ROLE_PRESETS[preset];
-  const enabledRoles = Object.keys(chosen.roleCounts) as RoleId[];
+export const SUPPORTED_MIN_PLAYERS = 6;
+export const SUPPORTED_MAX_PLAYERS = 20;
+
+export const BALANCED_ROLE_COMPOSITIONS: Record<number, Partial<Record<RoleId, number>>> = {
+  6: {
+    assassin: 1,
+    detective: 1,
+    doctor: 1,
+    joker: 1,
+    crew_member: 2,
+  },
+  7: {
+    assassin: 1,
+    detective: 1,
+    doctor: 1,
+    joker: 1,
+    crew_member: 3,
+  },
+  8: {
+    assassin: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    joker: 1,
+    crew_member: 3,
+  },
+  9: {
+    assassin: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    bodyguard: 1,
+    joker: 1,
+    crew_member: 3,
+  },
+  10: {
+    assassin: 1,
+    manipulator: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    joker: 1,
+    crew_member: 4,
+  },
+  11: {
+    assassin: 1,
+    manipulator: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    joker: 1,
+    crew_member: 4,
+  },
+  12: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    bodyguard: 1,
+    mayor: 1,
+    survivor: 1,
+    crew_member: 4,
+  },
+  13: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    mayor: 1,
+    survivor: 1,
+    crew_member: 4,
+  },
+  14: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    joker: 1,
+    crew_member: 5,
+  },
+  15: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 4,
+  },
+  16: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 4,
+  },
+  17: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 5,
+  },
+  18: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 5,
+  },
+  19: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 6,
+  },
+  20: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 7,
+  },
+};
+
+/**
+ * Deterministic, server-authoritative role distribution for every supported count (6..20).
+ * Always includes exactly 1 Assassin, scales Imposters fairly below Crew,
+ * respects investigative caps, and never duplicates unique roles.
+ */
+export function getBalancedRoleCounts(playerCount: number): Partial<Record<RoleId, number>> {
+  const clamped = Math.max(
+    SUPPORTED_MIN_PLAYERS,
+    Math.min(SUPPORTED_MAX_PLAYERS, Math.floor(playerCount))
+  );
+  return { ...BALANCED_ROLE_COMPOSITIONS[clamped] };
+}
+
+export function summarizeRoleComposition(roleCounts: Partial<Record<RoleId, number>>): {
+  total: number;
+  crew: number;
+  imposter: number;
+  independent: number;
+} {
+  let total = 0;
+  let crew = 0;
+  let imposter = 0;
+  let independent = 0;
+  for (const [roleId, rawCount] of Object.entries(roleCounts)) {
+    const count = rawCount ?? 0;
+    if (count <= 0) continue;
+    const def = ROLE_REGISTRY[roleId as RoleId];
+    if (!def) continue;
+    total += count;
+    if (def.faction === 'crew') crew += count;
+    else if (def.faction === 'imposter') imposter += count;
+    else independent += count;
+  }
+  return { total, crew, imposter, independent };
+}
+
+export function createDefaultSettings(
+  preset: PresetKey = 6,
+  bounds?: { minPlayers?: number; maxPlayers?: number }
+): RoomSettings {
+  const minPlayers = Math.max(
+    SUPPORTED_MIN_PLAYERS,
+    Math.min(SUPPORTED_MAX_PLAYERS, Math.round(bounds?.minPlayers ?? SUPPORTED_MIN_PLAYERS))
+  );
+  const maxPlayers = Math.max(
+    minPlayers,
+    Math.min(SUPPORTED_MAX_PLAYERS, Math.round(bounds?.maxPlayers ?? SUPPORTED_MAX_PLAYERS))
+  );
+  const balanced = getBalancedRoleCounts(minPlayers);
+  const enabledRoles = Object.keys(balanced) as RoleId[];
   return {
-    minPlayers: 6,
-    maxPlayers: 20,
+    minPlayers,
+    maxPlayers,
     preset,
     enabledRoles,
-    roleCounts: { ...chosen.roleCounts },
+    roleCounts: balanced,
     discussionDurationSec: 120,
     votingDurationSec: 60,
     nightActionDurationSec: 30,
@@ -509,8 +739,8 @@ export function validateRoleSetup(
   roleCounts: Partial<Record<RoleId, number>>
 ): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
-  if (playerCount < 6 || playerCount > 20) {
-    errors.push('Player count must be between 6 and 20.');
+  if (playerCount < SUPPORTED_MIN_PLAYERS || playerCount > SUPPORTED_MAX_PLAYERS) {
+    errors.push(`Player count must be between ${SUPPORTED_MIN_PLAYERS} and ${SUPPORTED_MAX_PLAYERS}.`);
   }
 
   let total = 0;
@@ -530,6 +760,9 @@ export function validateRoleSetup(
     if (!def) {
       errors.push(`Unknown role: ${roleId}.`);
       continue;
+    }
+    if (roleId !== 'crew_member' && count > 1) {
+      errors.push(`Unique role ${def.name} cannot appear more than once.`);
     }
     total += count;
     if (def.faction === 'imposter') imposters += count;
@@ -566,62 +799,23 @@ export function validateRoleSetup(
 }
 
 /**
- * Adapts a role configuration cleanly to any actual player count (6..20)
- * when the host starts a match with a slightly different count than the preset.
+ * Builds a validated, balanced role pool for any actual player count (6..20).
+ * Uses preferredCounts only when it matches playerCount and passes validation;
+ * otherwise deterministically derives the balanced composition for playerCount.
  */
 export function buildBalancedRolePool(
   playerCount: number,
-  preferredCounts: Partial<Record<RoleId, number>>
+  preferredCounts?: Partial<Record<RoleId, number>>
 ): RoleId[] {
-  const exact = Object.values(preferredCounts).reduce((sum, n) => sum + (n ?? 0), 0);
-  if (exact === playerCount && validateRoleSetup(playerCount, preferredCounts).valid) {
-    const pool: RoleId[] = [];
-    for (const [roleId, count] of Object.entries(preferredCounts)) {
-      for (let i = 0; i < (count ?? 0); i++) {
-        pool.push(roleId as RoleId);
-      }
-    }
-    return pool;
-  }
-
-  // Find closest preset key
-  const keys: PresetKey[] = [6, 8, 10, 12, 15, 20];
-  let chosen: PresetKey = 6;
-  for (const k of keys) {
-    if (playerCount >= k) chosen = k;
-  }
-
-  const base = { ...ROLE_PRESETS[chosen].roleCounts };
-  let total = Object.values(base).reduce((sum, n) => sum + (n ?? 0), 0);
-
-  if (total < playerCount) {
-    base.crew_member = (base.crew_member ?? 0) + (playerCount - total);
-    total = playerCount;
-  } else if (total > playerCount) {
-    const trimOrder: RoleId[] = [
-      'crew_member',
-      'survivor',
-      'executioner',
-      'psychic',
-      'tracker',
-      'mayor',
-      'bodyguard',
-      'sheriff',
-      'accomplice',
-      'silencer',
-      'manipulator',
-      'joker',
-    ];
-    for (const role of trimOrder) {
-      while (total > playerCount && (base[role] ?? 0) > 0) {
-        base[role] = (base[role] ?? 0) - 1;
-        total -= 1;
-      }
-    }
-  }
+  const counts = preferredCounts ?? {};
+  const exact = Object.values(counts).reduce((sum, n) => sum + (n ?? 0), 0);
+  const chosen =
+    exact === playerCount && validateRoleSetup(playerCount, counts).valid
+      ? counts
+      : getBalancedRoleCounts(playerCount);
 
   const pool: RoleId[] = [];
-  for (const [roleId, count] of Object.entries(base)) {
+  for (const [roleId, count] of Object.entries(chosen)) {
     for (let i = 0; i < (count ?? 0); i++) {
       pool.push(roleId as RoleId);
     }
