@@ -22,6 +22,7 @@ import {
   isStaleNightActionError,
   isTransientNetworkError,
   isVotingClosedError,
+  NightActionDraftKeyTracker,
   reconnectWithWakeRetry,
   setLastRoomHint,
 } from './services/gameApi.ts';
@@ -73,6 +74,12 @@ function AfterHoursApp() {
   const gameStateRef = useRef<ClientGameState | null>(null);
   gameStateRef.current = gameState;
   const wakeRetryAbortRef = useRef<AbortController | null>(null);
+  const nightActionKeyTrackerRef = useRef<NightActionDraftKeyTracker>(new NightActionDraftKeyTracker());
+  const activePromptId = gameState?.activePrompt?.promptId ?? null;
+
+  useEffect(() => {
+    nightActionKeyTrackerRef.current.reset();
+  }, [activePromptId]);
 
   const cancelWakeRetry = useCallback(() => {
     if (wakeRetryAbortRef.current) {
@@ -604,14 +611,29 @@ function AfterHoursApp() {
             applyAuthoritativeState(res.state);
           }}
           onSubmitAction={async (promptId, targetId, message, skip) => {
+            const idempotencyKey = nightActionKeyTrackerRef.current.getKeyForSubmission({
+              promptId,
+              targetId,
+              message,
+              skip,
+            });
             try {
-              const res = await gameApi.submitAction({ promptId, targetId, message, skip });
+              const res = await gameApi.submitAction({
+                promptId,
+                targetId,
+                message,
+                skip,
+                idempotencyKey,
+              });
+              nightActionKeyTrackerRef.current.markSettled(true);
               applyAuthoritativeState(res.state);
             } catch (err) {
               if (isStaleNightActionError(err)) {
+                nightActionKeyTrackerRef.current.reset();
                 await refreshAuthoritativeState();
                 throw new Error('This night action has expired or is no longer available.');
               }
+              nightActionKeyTrackerRef.current.markSettled(false);
               throw err;
             }
           }}

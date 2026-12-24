@@ -70,9 +70,9 @@ export function applyPause(params: {
     };
   }
 
-  const remainingMs = phaseDeadlineAt !== null ? Math.max(1000, phaseDeadlineAt - now) : null;
+  const remainingMs = phaseDeadlineAt !== null ? Math.max(0, phaseDeadlineAt - now) : null;
   const nightRemainingMs =
-    nightStepDeadlineAt !== null ? Math.max(1000, nightStepDeadlineAt - now) : null;
+    nightStepDeadlineAt !== null ? Math.max(0, nightStepDeadlineAt - now) : null;
 
   return {
     ok: true,
@@ -139,10 +139,10 @@ export function applyResume(params: {
   }
 
   const restoredPhaseDeadlineAt =
-    current.pausedRemainingMs !== null ? now + Math.max(1000, current.pausedRemainingMs) : null;
+    current.pausedRemainingMs !== null ? now + Math.max(0, current.pausedRemainingMs) : null;
   const restoredNightStepDeadlineAt =
     current.pausedNightRemainingMs !== null
-      ? now + Math.max(1000, current.pausedNightRemainingMs)
+      ? now + Math.max(0, current.pausedNightRemainingMs)
       : null;
 
   return {

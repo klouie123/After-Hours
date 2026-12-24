@@ -172,6 +172,7 @@ export interface PrivateRolePayload {
     name: string;
     roleId: RoleId;
     roleName: string;
+    faction?: Faction;
     isAlive: boolean;
   }>;
   usesRemaining?: number;
@@ -196,7 +197,9 @@ export interface PrivateActionPrompt {
   allowsSkip: boolean;
   allowMessage?: boolean; // For anonymous_tip
   submitted: boolean;
+  skipped?: boolean;
   submittedTargetId?: string | null;
+  submittedMessage?: string;
 }
 
 export interface PublicNarratorEvent {

@@ -217,7 +217,23 @@ export class SupabasePersistenceStore implements PersistenceRepository {
       ]);
     }
 
-    // 6. Upsert submitted night actions (preserving role_id & instinct_card_id for resolution after restart)
+    // 6. Sync submitted night actions (remove any prior pending rows cleared by a voluntary skip, then upsert)
+    if (snapshot.phase === 'NIGHT_ACTIONS') {
+      for (const q of snapshot.nightQueue) {
+        if (!q.skipped) continue;
+        const { error: skipDelErr } = await this.client
+          .from('player_actions')
+          .delete()
+          .eq('session_id', snapshot.sessionId)
+          .eq('night_number', snapshot.dayNumber)
+          .eq('actor_id', q.actorId)
+          .eq('action_type', q.actionType);
+        if (skipDelErr) {
+          throw new Error(`Supabase player_actions skip cleanup failed: ${skipDelErr.message}`);
+        }
+      }
+    }
+
     if (snapshot.nightActions.length > 0) {
       const actionRows = snapshot.nightActions.map((a) => ({
         id: stableUuid(a.id),

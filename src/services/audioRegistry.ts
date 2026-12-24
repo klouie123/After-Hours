@@ -198,8 +198,7 @@ const makeEntry = (
 
 /**
  * Authoritative manifest of narrator voice assets.
- * Voice identity: Original mature male baritone (gemini-3.8-flash-tts, voice 'Charon'), -16 LUFS mono MP3.
- * HONESTY NOTE: 8 of 46 locale clips are generated and bundled under public/audio/{en,fil}/.
+ * HONESTY NOTE: 32 of 46 locale clips (16 EN + 16 FIL) are bundled under public/audio/{en,fil}/.
  * Unrecorded entries/locales remain pending_recording and fall back cleanly to synchronized captions.
  */
 export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
@@ -208,7 +207,7 @@ export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
     'human_signature',
     9,
     'Deep, mature, masculine baritone; calm and welcoming.',
-    'Signature opening line when guests enter (EN + FIL generated).',
+    'Signature opening line when guests enter (EN + FIL ready).',
     { en: true, fil: true }
   ),
   role_assignment: makeEntry(
@@ -216,7 +215,7 @@ export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
     'human_signature',
     12,
     'Hushed, deliberate, unsettling intimacy.',
-    'Played as envelopes seal (EN + FIL generated).',
+    'Played as envelopes seal (EN + FIL ready).',
     { en: true, fil: true }
   ),
   role_briefing: makeEntry(
@@ -224,15 +223,15 @@ export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
     'human_signature',
     11,
     'Low, measured, close-mic reassurance.',
-    'Played entering private Role Briefing (EN generated; FIL pending).',
-    { en: true, fil: false }
+    'Played entering private Role Briefing (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   night_intro_0: makeEntry(
     'night_intro_0',
     'human_signature',
     18,
     'Calm, controlled dread; unhurried pauses.',
-    'Signature Night 1 opener (EN + FIL generated).',
+    'Signature Night 1 opener (EN + FIL ready).',
     { en: true, fil: true }
   ),
   night_intro_1: makeEntry(
@@ -240,36 +239,40 @@ export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
     'pregenerated_supporting',
     13,
     'Consistent deep baritone; measured cadence.',
-    'Alternate night intro variant (FIL generated; EN pending).',
-    { en: false, fil: true }
+    'Alternate night intro variant (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   night_intro_2: makeEntry(
     'night_intro_2',
     'pregenerated_supporting',
     12,
     'Consistent deep baritone; cold stillness.',
-    'Alternate night intro variant.'
+    'Alternate night intro variant (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   night_whisper_0: makeEntry(
     'night_whisper_0',
     'pregenerated_supporting',
     7,
     'Soft, neutral; never leaks roles.',
-    'Neutral night ambient whisper.'
+    'Neutral night ambient whisper (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   night_whisper_1: makeEntry(
     'night_whisper_1',
     'pregenerated_supporting',
     7,
     'Soft, neutral; patient pacing.',
-    'Neutral night ambient whisper.'
+    'Neutral night ambient whisper (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   night_whisper_2: makeEntry(
     'night_whisper_2',
     'pregenerated_supporting',
     7,
     'Soft, neutral; subtle tension.',
-    'Neutral night ambient whisper.'
+    'Neutral night ambient whisper (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   night_whisper_3: makeEntry(
     'night_whisper_3',
@@ -290,21 +293,24 @@ export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
     'human_signature',
     9,
     'Controlled relief with lingering unease.',
-    'Zero deaths overnight.'
+    'Zero deaths overnight (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   morning_deaths: makeEntry(
     'morning_deaths',
     'human_signature',
     8,
     'Somber, flat, composed.',
-    'Standard night casualty announcement.'
+    'Standard night casualty announcement (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   morning_key_crew_loss: makeEntry(
     'morning_key_crew_loss',
     'human_signature',
     11,
     'Heavy, understated gravity — never reveals exact role.',
-    'Direct Assassin kill of a significant Crew role.'
+    'Direct Assassin kill of a significant Crew role (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   discussion_start: makeEntry(
     'discussion_start',
@@ -318,7 +324,8 @@ export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
     'human_signature',
     9,
     'Focused, taut, unmistakable finality.',
-    'Opens untimed immutable ballot.'
+    'Opens untimed immutable ballot (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   execution_tie: makeEntry(
     'execution_tie',
@@ -339,7 +346,8 @@ export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
     'human_signature',
     7,
     'Final, calm, sober.',
-    'Player removed by council vote.'
+    'Player removed by council vote (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   pause_cue: makeEntry(
     'pause_cue',
@@ -353,14 +361,16 @@ export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
     'human_signature',
     9,
     'Measured closure, faint warmth.',
-    'Crew victory ending.'
+    'Crew victory ending (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   game_over_imposter: makeEntry(
     'game_over_imposter',
     'human_signature',
     9,
     'Cold, dark satisfaction, restrained.',
-    'Imposter victory ending.'
+    'Imposter victory ending (EN + FIL ready).',
+    { en: true, fil: true }
   ),
   game_over_none: makeEntry(
     'game_over_none',

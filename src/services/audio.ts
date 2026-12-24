@@ -243,21 +243,21 @@ export class AfterHoursAudioEngine {
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return null;
         const ctx = new AudioCtx();
-        const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -12;
-        limiter.knee.value = 18;
-        limiter.ratio.value = 6;
-        limiter.attack.value = 0.005;
-        limiter.release.value = 0.15;
-        limiter.connect(ctx.destination);
+         const limiter = ctx.createDynamicsCompressor();
+         limiter.threshold.value = 0;
+         limiter.knee.value = 0;
+         limiter.ratio.value = 1;
+         limiter.attack.value = 0.001;
+         limiter.release.value = 0.05;
+         limiter.connect(ctx.destination);
 
-        const voiceBus = ctx.createGain();
-        voiceBus.gain.value = this.muted || !this.prefs.voiceEnabled ? 0 : this.prefs.voiceVolume;
-        voiceBus.connect(limiter);
+         const voiceBus = ctx.createGain();
+         voiceBus.gain.value = this.muted || !this.prefs.voiceEnabled ? 0 : Math.min(2.5, this.prefs.voiceVolume * 2.0);
+         voiceBus.connect(limiter);
 
-        const sfxBus = ctx.createGain();
-        sfxBus.gain.value = this.muted || !this.prefs.sfxEnabled ? 0 : this.prefs.sfxVolume;
-        sfxBus.connect(limiter);
+         const sfxBus = ctx.createGain();
+         sfxBus.gain.value = this.muted || !this.prefs.sfxEnabled ? 0 : Math.min(2.5, this.prefs.sfxVolume * 2.0);
+         sfxBus.connect(limiter);
 
         this.ctx = ctx;
         this.masterLimiter = limiter;
@@ -556,14 +556,14 @@ export class AfterHoursAudioEngine {
     }
   }
 
-  private playTone(freq: number, duration: number, baseGain = 0.24, type: OscillatorType = 'sine'): void {
+  private playTone(freq: number, duration: number, baseGain = 0.8, type: OscillatorType = 'sine'): void {
     if (this.muted || !this.prefs.sfxEnabled || this.prefs.sfxVolume <= 0) return;
     const ctx = this.ensureContext();
     const out = this.sfxBus ?? ctx?.destination;
     if (!ctx || !out) return;
 
     try {
-      const peak = Math.max(0.001, baseGain * (this.sfxBus ? 1 : this.prefs.sfxVolume));
+      const peak = Math.max(0.001, baseGain * (this.sfxBus ? 1 : this.prefs.sfxVolume) * 2.0);
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = type;

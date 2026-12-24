@@ -211,13 +211,13 @@ export function registerAutoBalanceAudioTests(test: TestFn): void {
     assert.ok(DEFAULT_AUDIO_PREFS.voiceVolume > DEFAULT_AUDIO_PREFS.sfxVolume);
     assert.ok(DEFAULT_AUDIO_PREFS.sfxVolume > DEFAULT_AUDIO_PREFS.ambienceVolume);
 
-    // 2. Manifest honesty check: every ready locale MUST match a real non-empty MP3 on disk (8 ready, 38 pending)
+    // 2. Manifest honesty check: every ready locale MUST match a real non-empty MP3 on disk (32 ready, 14 pending)
     const engine = new AfterHoursAudioEngine();
     const summary = engine.getManifestSummary();
     assert.equal(summary.total, 23);
     assert.equal(summary.totalFiles, 46);
-    assert.equal(summary.readyFilesCount, 8);
-    assert.equal(summary.readyCount, 3);
+    assert.equal(summary.readyFilesCount, 32);
+    assert.equal(summary.readyCount, 16);
     for (const [key, entry] of Object.entries(AUDIO_ASSET_MANIFEST)) {
       for (const lang of ['en', 'fil'] as const) {
         const claimedReady = entry.readyLanguages
@@ -301,25 +301,36 @@ export function registerAutoBalanceAudioTests(test: TestFn): void {
     assert.equal(engine.isVoiceDucking(), false);
   });
 
-  test('Partial narrator release (8/46): exact manifest table, valid MP3 disk files, and missing-file guard', () => {
+  test('Partial narrator release (32/46): exact manifest table, valid MP3 disk files, and missing-file guard', () => {
     const counts = getAudioManifestCounts(AUDIO_ASSET_MANIFEST);
     assert.equal(counts.total, 23);
     assert.equal(counts.totalFiles, 46);
-    assert.equal(counts.readyFilesCount, 8);
-    assert.equal(counts.pendingFilesCount, 38);
-    assert.equal(counts.enReadyCount, 4);
+    assert.equal(counts.readyFilesCount, 32);
+    assert.equal(counts.pendingFilesCount, 14);
+    assert.equal(counts.enReadyCount, 16);
     assert.equal(counts.enTotalCount, 23);
-    assert.equal(counts.filReadyCount, 4);
+    assert.equal(counts.filReadyCount, 16);
     assert.equal(counts.filTotalCount, 23);
-    assert.equal(counts.readyCount, 3);
-    assert.equal(counts.pendingCount, 20);
+    assert.equal(counts.readyCount, 16);
+    assert.equal(counts.pendingCount, 7);
 
     const expectedReady: Record<string, { en: boolean; fil: boolean }> = {
       lobby_welcome: { en: true, fil: true },
       role_assignment: { en: true, fil: true },
+      role_briefing: { en: true, fil: true },
       night_intro_0: { en: true, fil: true },
-      role_briefing: { en: true, fil: false },
-      night_intro_1: { en: false, fil: true },
+      night_intro_1: { en: true, fil: true },
+      night_intro_2: { en: true, fil: true },
+      night_whisper_0: { en: true, fil: true },
+      night_whisper_1: { en: true, fil: true },
+      night_whisper_2: { en: true, fil: true },
+      morning_peaceful: { en: true, fil: true },
+      morning_deaths: { en: true, fil: true },
+      morning_key_crew_loss: { en: true, fil: true },
+      voting_start: { en: true, fil: true },
+      execution_eliminated: { en: true, fil: true },
+      game_over_crew: { en: true, fil: true },
+      game_over_imposter: { en: true, fil: true },
     };
 
     for (const [key, entry] of Object.entries(AUDIO_ASSET_MANIFEST)) {
@@ -423,32 +434,38 @@ export function registerAutoBalanceAudioTests(test: TestFn): void {
       assert.equal(engine.playNarratorEvent(makeEv('en-brief', 'role_briefing')), false);
       assert.equal(created.length, 1);
 
-      // 2. Switching to Filipino: pending FIL role_briefing must NOT fall back to English
+      // 2. Switching to Filipino plays exact FIL path (never reuses EN)
       engine.updatePreferences({ language: 'fil' });
-      assert.equal(engine.playNarratorEvent(makeEv('fil-brief', 'role_briefing')), false);
-      assert.equal(created.length, 1, 'Pending FIL clip must never create Audio or play EN');
+      assert.equal(engine.playNarratorEvent(makeEv('fil-brief', 'role_briefing')), true);
+      assert.equal(created.at(-1)?.src, '/audio/fil/role_briefing.mp3');
+      assert.equal(created.length, 2);
 
-      // 3. Ready Filipino-only asset plays exact FIL path
+      // 3. Ready Filipino night_intro_1 plays exact FIL path
       assert.equal(engine.playNarratorEvent(makeEv('fil-ni1', 'night_intro_1')), true);
       assert.equal(created.at(-1)?.src, '/audio/fil/night_intro_1.mp3');
+      assert.equal(created.length, 3);
 
-      // 4. Switching back to English: pending EN night_intro_1 must NOT fall back to Filipino
+      // 4. Switching back to English plays exact EN night_intro_1 path
       engine.updatePreferences({ language: 'en' });
-      assert.equal(engine.playNarratorEvent(makeEv('en-ni1', 'night_intro_1')), false);
-      assert.equal(created.length, 2, 'Pending EN clip must never cross-fallback to FIL');
+      assert.equal(engine.playNarratorEvent(makeEv('en-ni1', 'night_intro_1')), true);
+      assert.equal(created.at(-1)?.src, '/audio/en/night_intro_1.mp3');
+      assert.equal(created.length, 4);
 
-      // 5. Pending key with neither locale returns false cleanly without substituting another clip
-      assert.equal(engine.playNarratorEvent(makeEv('en-pend', 'morning_peaceful')), false);
-      assert.equal(created.length, 2);
+      // 5. Pending key (both locales unrecorded) returns false cleanly without substituting another clip
+      assert.equal(engine.playNarratorEvent(makeEv('en-pend', 'discussion_start')), false);
+      engine.updatePreferences({ language: 'fil' });
+      assert.equal(engine.playNarratorEvent(makeEv('fil-pend', 'night_whisper_3')), false);
+      engine.updatePreferences({ language: 'en' });
+      assert.equal(created.length, 4);
 
       // 6. Missing file (onerror) caches failure and stops retrying even with forceReplay
       assert.equal(engine.playNarratorEvent(makeEv('en-ra-1', 'role_assignment')), true);
-      assert.equal(created.length, 3);
+      assert.equal(created.length, 5);
       created.at(-1)!.onerror?.();
       assert.equal(engine.isVoiceDucking(), false);
       assert.equal(engine.isVoiceAssetReady('role_assignment', 'en'), false);
       assert.equal(engine.playNarratorEvent(makeEv('en-ra-2', 'role_assignment'), { forceReplay: true }), false);
-      assert.equal(created.length, 3, 'Failed asset must not retry in a loop');
+      assert.equal(created.length, 5, 'Failed asset must not retry in a loop');
 
       // 7. Invalid media (play rejects with NotSupportedError) caches failure and clears ducking
       playBehavior = async () => {
@@ -462,7 +479,7 @@ export function registerAutoBalanceAudioTests(test: TestFn): void {
       assert.equal(engine.isVoiceDucking(), false);
       assert.equal(engine.isVoiceAssetReady('night_intro_0', 'en'), false);
       assert.equal(engine.playNarratorEvent(makeEv('en-ni0-2', 'night_intro_0'), { forceReplay: true }), false);
-      assert.equal(created.length, 4, 'Invalid media must not retry in a loop');
+      assert.equal(created.length, 6, 'Invalid media must not retry in a loop');
 
       // 8. Browser autoplay restriction (NotAllowedError) retries once on unlock without marking missing
       playBehavior = async () => {
@@ -525,14 +542,14 @@ export function registerAutoBalanceAudioTests(test: TestFn): void {
   test('Partial narrator UI & mobile contracts: accurate progress counts, locale-aware Test Voice, and no speechSynthesis/secrets', () => {
     const summary = getAudioManifestCounts(AUDIO_ASSET_MANIFEST);
     const statusEnReady = buildVoiceLibraryStatus(summary, 'en', true);
-    assert.equal(statusEnReady.headline, 'Voice library: 8 / 46 recordings ready');
-    assert.equal(statusEnReady.enLine, 'English recordings available: 4 / 23');
-    assert.equal(statusEnReady.filLine, 'Filipino recordings available: 4 / 23');
-    assert.equal(statusEnReady.remainingLine, 'Remaining recordings: 38 pending');
+    assert.equal(statusEnReady.headline, 'Voice library: 32 / 46 recordings ready');
+    assert.equal(statusEnReady.enLine, 'English recordings available: 16 / 23');
+    assert.equal(statusEnReady.filLine, 'Filipino recordings available: 16 / 23');
+    assert.equal(statusEnReady.remainingLine, 'Remaining recordings: 14 pending');
     assert.match(statusEnReady.currentNote, /English narrator audio is active/);
 
     const statusFilPendingClip = buildVoiceLibraryStatus(summary, 'fil', false);
-    assert.equal(statusFilPendingClip.headline, 'Voice library: 8 / 46 recordings ready');
+    assert.equal(statusFilPendingClip.headline, 'Voice library: 32 / 46 recordings ready');
     assert.match(statusFilPendingClip.currentNote, /awaiting a Filipino recording/);
 
     // Locale with zero recordings gets a clear explanation
@@ -563,11 +580,11 @@ export function registerAutoBalanceAudioTests(test: TestFn): void {
   test('Night intro zero-based mapping: Night 1 uses night_intro_0, repeats cleanly, handles invalid days, and matches captions', () => {
     const cases: Array<{ day: number; expectedVariant: number; expectedKey: string; enReady: boolean; filReady: boolean }> = [
       { day: 1, expectedVariant: 0, expectedKey: 'night_intro_0', enReady: true, filReady: true },
-      { day: 2, expectedVariant: 1, expectedKey: 'night_intro_1', enReady: false, filReady: true },
-      { day: 3, expectedVariant: 2, expectedKey: 'night_intro_2', enReady: false, filReady: false },
+      { day: 2, expectedVariant: 1, expectedKey: 'night_intro_1', enReady: true, filReady: true },
+      { day: 3, expectedVariant: 2, expectedKey: 'night_intro_2', enReady: true, filReady: true },
       { day: 4, expectedVariant: 0, expectedKey: 'night_intro_0', enReady: true, filReady: true },
-      { day: 5, expectedVariant: 1, expectedKey: 'night_intro_1', enReady: false, filReady: true },
-      { day: 6, expectedVariant: 2, expectedKey: 'night_intro_2', enReady: false, filReady: false },
+      { day: 5, expectedVariant: 1, expectedKey: 'night_intro_1', enReady: true, filReady: true },
+      { day: 6, expectedVariant: 2, expectedKey: 'night_intro_2', enReady: true, filReady: true },
     ];
 
     for (const c of cases) {

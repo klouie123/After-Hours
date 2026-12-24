@@ -114,6 +114,58 @@ export function isVotingClosedError(err: unknown): boolean {
   );
 }
 
+export function createIdempotencyKey(prefix = 'night'): string {
+  const randomUuid = globalThis.crypto?.randomUUID?.();
+  if (randomUuid) {
+    return `${prefix}-${randomUuid}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function buildNightActionSignature(params: {
+  promptId: string;
+  targetId: string | null;
+  message?: string;
+  skip?: boolean;
+}): string {
+  const mode = params.skip === true ? 'skip' : params.skip === false ? 'confirm' : 'auto';
+  return `${params.promptId}|${mode}|${params.targetId ?? ''}|${params.message ?? ''}`;
+}
+
+/**
+ * Maintains a stable idempotencyKey per logical night-action draft so manual or network
+ * retries of the exact same choice reuse the same key, while any change to target,
+ * message, Skip vs. Confirm, or promptId creates a new key.
+ */
+export class NightActionDraftKeyTracker {
+  private pending: { signature: string; idempotencyKey: string } | null = null;
+
+  public getKeyForSubmission(params: {
+    promptId: string;
+    targetId: string | null;
+    message?: string;
+    skip?: boolean;
+  }): string {
+    const signature = buildNightActionSignature(params);
+    if (this.pending && this.pending.signature === signature) {
+      return this.pending.idempotencyKey;
+    }
+    const idempotencyKey = createIdempotencyKey('night');
+    this.pending = { signature, idempotencyKey };
+    return idempotencyKey;
+  }
+
+  public markSettled(success: boolean): void {
+    if (success) {
+      this.pending = null;
+    }
+  }
+
+  public reset(): void {
+    this.pending = null;
+  }
+}
+
 export interface WakeRetryProgress {
   attempt: number;
   elapsedMs: number;
@@ -205,7 +257,7 @@ async function apiFetch<T>(
 ): Promise<T> {
   const timeoutMs = init?.timeoutMs ?? 15_000;
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -224,7 +276,11 @@ async function apiFetch<T>(
       headers,
     });
   } catch (err) {
-    const isAbort = err instanceof DOMException && err.name === 'AbortError';
+    const isAbort =
+      (typeof DOMException !== 'undefined' &&
+        err instanceof DOMException &&
+        err.name === 'AbortError') ||
+      (err instanceof Error && err.name === 'AbortError');
     const wrapped = new Error(
       isAbort
         ? 'The game server took too long to respond. It may be waking up—your session is still safe.'
@@ -234,7 +290,7 @@ async function apiFetch<T>(
     wrapped.isTimeout = isAbort;
     throw wrapped;
   } finally {
-    window.clearTimeout(timeoutId);
+    globalThis.clearTimeout(timeoutId);
   }
 
   const data = await res.json().catch(() => ({}));
@@ -406,14 +462,48 @@ export const gameApi = {
     return apiFetch('/api/game/end', { method: 'POST' });
   },
 
-  async submitAction(params: {
-    promptId: string;
-    targetId: string | null;
-    message?: string;
-    skip?: boolean;
-    idempotencyKey?: string;
-  }): Promise<{ state: ClientGameState }> {
-    return apiFetch('/api/game/action', { method: 'POST', body: JSON.stringify(params) });
+  async submitAction(
+    params: {
+      promptId: string;
+      targetId: string | null;
+      message?: string;
+      skip?: boolean;
+      idempotencyKey?: string;
+    },
+    options?: { maxRetries?: number; retryDelayMs?: number }
+  ): Promise<{ state: ClientGameState }> {
+    const idempotencyKey =
+      typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim().length > 0
+        ? params.idempotencyKey.trim()
+        : createIdempotencyKey('night');
+    const payload = {
+      ...params,
+      idempotencyKey,
+    };
+    const maxRetries = Math.max(0, options?.maxRetries ?? 2);
+    const baseDelayMs = Math.max(0, options?.retryDelayMs ?? 250);
+
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await apiFetch('/api/game/action', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        lastError = err;
+        const canRetry =
+          attempt < maxRetries && isTransientNetworkError(err) && !isStaleNightActionError(err);
+        if (!canRetry) {
+          throw err;
+        }
+        const delayMs = baseDelayMs * (attempt + 1);
+        if (delayMs > 0) {
+          await new Promise((resolve) => globalThis.setTimeout(resolve, delayMs));
+        }
+      }
+    }
+    throw lastError;
   },
 
   async submitVote(targetId: string | null): Promise<{ state: ClientGameState }> {

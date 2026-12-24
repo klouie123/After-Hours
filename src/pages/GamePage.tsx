@@ -437,6 +437,7 @@ export function GamePage({
                 prompt={activePrompt}
                 serverTime={state.serverTime}
                 isPaused={state.pause.isPaused}
+                sharedRemainingMs={remainingMs}
                 submitting={isBusy('nightAction')}
                 onSubmit={(targetId, message, skip) =>
                   runAction('nightAction', () =>
@@ -457,6 +458,17 @@ export function GamePage({
               isPaused={state.pause.isPaused}
               submitting={isBusy('vote')}
               onVote={(targetId) => runAction('vote', () => onVote(targetId))}
+              imposterAllies={
+                !state.isDisplayMode &&
+                state.self?.isAlive &&
+                state.privateRole?.faction === 'imposter' &&
+                Array.isArray(state.privateRole.fellowImposters)
+                  ? state.privateRole.fellowImposters.map((ally) => ({
+                      id: ally.id,
+                      roleName: ally.roleName,
+                    }))
+                  : undefined
+              }
             />
           )}
 
@@ -618,6 +630,28 @@ export function GamePage({
         onTransferHost={async (id) => {
           await runAction('transferHost', () => onTransferHost(id));
         }}
+        selfRoleName={
+          !state.isDisplayMode &&
+          state.self?.isAlive &&
+          state.privateRole?.faction === 'imposter'
+            ? state.privateRole.roleName
+            : undefined
+        }
+        selfFaction={
+          !state.isDisplayMode &&
+          state.self?.isAlive &&
+          state.privateRole?.faction === 'imposter'
+            ? state.privateRole.faction
+            : undefined
+        }
+        fellowImposters={
+          !state.isDisplayMode &&
+          state.self?.isAlive &&
+          state.privateRole?.faction === 'imposter' &&
+          Array.isArray(state.privateRole.fellowImposters)
+            ? state.privateRole.fellowImposters
+            : undefined
+        }
       />
     </div>
   );

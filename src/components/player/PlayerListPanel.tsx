@@ -1,5 +1,5 @@
-import { Crown, Check, Bot, Trash2 } from 'lucide-react';
-import type { BotProfile, PublicPlayer } from '../../../shared/types.ts';
+import { Crown, Check, Bot, Trash2, Flame } from 'lucide-react';
+import type { BotProfile, Faction, PrivateRolePayload, PublicPlayer } from '../../../shared/types.ts';
 import { ROLE_REGISTRY } from '../../../game/roles/roleRegistry.ts';
 import { AvatarGlyph } from '../shared/AvatarGlyph.tsx';
 
@@ -19,6 +19,9 @@ export function PlayerListPanel({
   onUpdateBotProfile,
   onRemoveBot,
   busy,
+  selfRoleName,
+  selfFaction,
+  fellowImposters,
 }: {
   players: PublicPlayer[];
   self: PublicPlayer | null;
@@ -29,18 +32,87 @@ export function PlayerListPanel({
   onUpdateBotProfile?: (playerId: string, profile: BotProfile) => Promise<void>;
   onRemoveBot?: (playerId: string) => Promise<void>;
   busy?: boolean;
+  selfRoleName?: string;
+  selfFaction?: Faction;
+  fellowImposters?: PrivateRolePayload['fellowImposters'];
 }) {
+  const showImposterRoster = Boolean(
+    !isLobby &&
+      self?.isAlive &&
+      selfFaction === 'imposter' &&
+      Array.isArray(fellowImposters)
+  );
+  const allyById = new Map(
+    showImposterRoster && fellowImposters
+      ? fellowImposters.map((ally) => [ally.id, ally])
+      : []
+  );
+
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-3">
+      {showImposterRoster && self && (
+        <div className="rounded-xl border border-[#8B2635]/40 bg-[#8B2635]/10 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-[#E06C7C]">
+              <Flame className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Private Imposter Roster</span>
+            </div>
+            <span className="text-[11px] text-[#9B968B]">
+              Visible only to living Imposters
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs px-3 py-2 rounded-lg bg-[#121216]/85 border border-[#8B2635]/30">
+              <span className="font-medium text-[#F0EDE6] truncate">
+                {self.name} (You)
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0 text-[#E06C7C]">
+                <span>Imposter · {selfRoleName ?? 'Imposter'}</span>
+                <span aria-hidden="true" className="text-[#6F6B63]">·</span>
+                <span className="text-[#C9A45C]">Alive</span>
+              </div>
+            </div>
+            {(fellowImposters ?? []).map((ally) => (
+              <div
+                key={ally.id}
+                className="flex flex-wrap items-center justify-between gap-2 text-xs px-3 py-2 rounded-lg bg-[#121216]/85 border border-[#8B2635]/25"
+              >
+                <span
+                  className={`font-medium truncate ${
+                    ally.isAlive ? 'text-[#F0EDE6]' : 'line-through text-[#9B968B]'
+                  }`}
+                >
+                  {ally.name}
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="text-[#E06C7C]">Imposter · {ally.roleName}</span>
+                  <span aria-hidden="true" className="text-[#6F6B63]">·</span>
+                  <span className={ally.isAlive ? 'text-[#C9A45C]' : 'text-[#9B968B]'}>
+                    {ally.isAlive ? 'Alive' : 'Eliminated'}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-2.5">
       {players.map((p) => {
         const isMe = self?.id === p.id;
         const isBot = Boolean(p.isBot);
+        const ally = allyById.get(p.id);
+        const isSelfImposter = showImposterRoster && isMe;
         return (
           <div
             key={p.id}
             className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border transition-colors ${
               !p.isAlive
-                ? 'bg-[#121216]/70 border-white/5 opacity-70'
+                ? `bg-[#121216]/70 ${
+                    ally ? 'border-[#8B2635]/30 opacity-80' : 'border-white/5 opacity-70'
+                  }`
+                : isSelfImposter || ally
+                ? 'bg-[#18181D] border-[#8B2635]/40'
                 : isMe
                 ? 'bg-[#18181D] border-[#C9A45C]/30'
                 : 'bg-[#18181D] border-white/8'
@@ -84,6 +156,24 @@ export function PlayerListPanel({
                     <span>
                       {p.isAlive ? 'Alive' : `Eliminated${p.revealedRole ? ` · ${ROLE_REGISTRY[p.revealedRole]?.name}` : ''}`}
                     </span>
+                  )}
+                  {isSelfImposter && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1 text-[#E06C7C]">
+                        <Flame className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        <span>Imposter · {selfRoleName ?? 'Imposter'}</span>
+                      </span>
+                    </>
+                  )}
+                  {ally && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1 text-[#E06C7C]">
+                        <Flame className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        <span>Imposter Ally · {ally.roleName}</span>
+                      </span>
+                    </>
                   )}
                   {!isBot && (
                     <>
@@ -141,6 +231,7 @@ export function PlayerListPanel({
           </div>
         );
       })}
+      </div>
     </div>
   );
 }

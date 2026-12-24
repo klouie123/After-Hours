@@ -45,6 +45,7 @@ export interface PersistedNightQueueItem {
   actionType: 'role_ability' | 'instinct_card';
   priority: number;
   promptId: string;
+  skipped?: boolean;
 }
 
 export interface PersistedRoomSnapshot {

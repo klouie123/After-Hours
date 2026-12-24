@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Lock, Scale } from 'lucide-react';
+import { Check, Flame, Lock, Scale } from 'lucide-react';
 import type { PublicPlayer, VoteStatusDTO } from '../../../shared/types.ts';
 import { AvatarGlyph } from '../shared/AvatarGlyph.tsx';
 
@@ -10,6 +10,7 @@ export function VotingPanel({
   isPaused,
   onVote,
   submitting,
+  imposterAllies,
 }: {
   players: PublicPlayer[];
   self: PublicPlayer | null;
@@ -18,6 +19,7 @@ export function VotingPanel({
   isPaused: boolean;
   onVote: (targetId: string | null) => Promise<boolean | void>;
   submitting: boolean;
+  imposterAllies?: Array<{ id: string; roleName: string }>;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(voteStatus.myVoteTargetId);
   const aliveOthers = players.filter((p) => p.isAlive && p.id !== self?.id);
@@ -27,6 +29,13 @@ export function VotingPanel({
     self?.isAlive && voteStatus.votingOpen && !isPaused && !locked && !playerAbandoned
   );
   const abandonedCount = voteStatus.abandonedVotersCount ?? 0;
+  const allyRoleById = new Map(
+    self?.isAlive && Array.isArray(imposterAllies)
+      ? imposterAllies.map((ally) => [ally.id, ally.roleName])
+      : []
+  );
+  const selectedAllyRole = selectedId ? allyRoleById.get(selectedId) : undefined;
+  const selectedPlayer = selectedId ? aliveOthers.find((p) => p.id === selectedId) : undefined;
 
   return (
     <section className="bg-[#18181D] border border-white/10 rounded-2xl p-5 md:p-6 space-y-5">
@@ -128,6 +137,7 @@ export function VotingPanel({
           <div className="grid grid-cols-1 min-[380px]:grid-cols-2 sm:grid-cols-3 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
             {aliveOthers.map((player) => {
               const isSelected = selectedId === player.id;
+              const allyRoleName = allyRoleById.get(player.id);
               return (
                 <button
                   key={player.id}
@@ -140,6 +150,8 @@ export function VotingPanel({
                   className={`min-h-[52px] px-3 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                     isSelected
                       ? 'bg-[#8B2635]/20 border-[#B83B4D] text-[#F0EDE6]'
+                      : allyRoleName
+                      ? 'bg-[#121216] border-[#8B2635]/45 text-[#CFCAC0] hover:border-[#B83B4D]/70'
                       : 'bg-[#121216] border-white/10 text-[#CFCAC0] hover:border-white/25'
                   }`}
                 >
@@ -147,13 +159,27 @@ export function VotingPanel({
                     <span className="w-8 h-8 rounded-full bg-white/5 flex items-center justify-center shrink-0 text-[#DFD0AE]">
                       <AvatarGlyph avatar={player.avatar} className="w-4 h-4" />
                     </span>
-                    <span className="text-xs font-medium truncate">{player.name}</span>
+                    <div className="min-w-0">
+                      <span className="block text-xs font-medium truncate">{player.name}</span>
+                      {allyRoleName && (
+                        <span className="flex items-center gap-1 text-[11px] text-[#E06C7C] truncate">
+                          <Flame className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate">Imposter Ally · {allyRoleName}</span>
+                        </span>
+                      )}
+                    </div>
                   </div>
                   {isSelected && <Check className="w-3.5 h-3.5 text-[#C9A45C] shrink-0" />}
                 </button>
               );
             })}
           </div>
+
+          {selectedAllyRole && selectedPlayer && (
+            <p className="text-xs text-[#E06C7C]">
+              {selectedPlayer.name} is an Imposter ally ({selectedAllyRole}). You may still seal this vote if intentional.
+            </p>
+          )}
 
           <div className="flex flex-wrap items-center gap-3">
             <button

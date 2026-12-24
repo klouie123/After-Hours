@@ -1192,14 +1192,20 @@ function resolveNight(params) {
   };
   const validRoleActions = /* @__PURE__ */ new Map();
   const validInstinctActions = /* @__PURE__ */ new Map();
+  const passedRoleActors = /* @__PURE__ */ new Set();
+  const passedInstinctActors = /* @__PURE__ */ new Set();
   const visitedByPlayer = /* @__PURE__ */ new Map();
   for (const action of actions) {
     const actor = playerMap.get(action.actorId);
     const roleRec = roles.get(action.actorId);
     if (!actor || !actor.isAlive || !roleRec) continue;
     if (action.actionType === "role_ability") {
-      if (validRoleActions.has(action.actorId)) continue;
-      if (action.targetId === null) continue;
+      if (passedRoleActors.has(action.actorId)) continue;
+      if (action.skipped || action.targetId === null) {
+        validRoleActions.delete(action.actorId);
+        passedRoleActors.add(action.actorId);
+        continue;
+      }
       const def = ROLE_REGISTRY[roleRec.roleId];
       const target = playerMap.get(action.targetId);
       if (!target) continue;
@@ -1208,6 +1214,10 @@ function resolveNight(params) {
       } else {
         if (!target.isAlive) continue;
         if (def.targetRequirement === "alive_other" && target.id === actor.id) continue;
+        if (roleRec.roleId === "assassin") {
+          const targetRec = roles.get(target.id);
+          if (targetRec && ROLE_REGISTRY[targetRec.roleId].faction === "imposter") continue;
+        }
       }
       if (def.noConsecutiveRepeat && roleRec.lastProtectedTargetId === action.targetId) {
         continue;
@@ -1217,7 +1227,12 @@ function resolveNight(params) {
       }
       validRoleActions.set(action.actorId, action);
     } else if (action.actionType === "instinct_card") {
-      if (validInstinctActions.has(action.actorId)) continue;
+      if (passedInstinctActors.has(action.actorId)) continue;
+      if (action.skipped) {
+        validInstinctActions.delete(action.actorId);
+        passedInstinctActors.add(action.actorId);
+        continue;
+      }
       if (!roleRec.instinctCardId || roleRec.instinctCardUsed) continue;
       if (action.instinctCardId !== roleRec.instinctCardId) continue;
       if (action.instinctCardId === "observation" || action.instinctCardId === "anonymous_tip") {
@@ -1259,6 +1274,18 @@ function resolveNight(params) {
   for (const action of validRoleActions.values()) {
     const rec = roles.get(action.actorId);
     if (rec?.roleId === "assassin" && action.targetId) {
+      const targetRec = roles.get(action.targetId);
+      if (targetRec && ROLE_REGISTRY[targetRec.roleId].faction === "imposter") {
+        continue;
+      }
+      if (nightNumber === 1) {
+        addPrivateEvent(action.actorId, {
+          type: "blocked",
+          title: "First Night Truce",
+          message: "Orders forbid eliminating anyone on the first night."
+        });
+        continue;
+      }
       if (silencedPlayerIds.has(action.actorId)) {
         addPrivateEvent(action.actorId, {
           type: "blocked",
@@ -1556,8 +1583,8 @@ function applyPause(params) {
       error: "The match is already paused."
     };
   }
-  const remainingMs = phaseDeadlineAt !== null ? Math.max(1e3, phaseDeadlineAt - now) : null;
-  const nightRemainingMs = nightStepDeadlineAt !== null ? Math.max(1e3, nightStepDeadlineAt - now) : null;
+  const remainingMs = phaseDeadlineAt !== null ? Math.max(0, phaseDeadlineAt - now) : null;
+  const nightRemainingMs = nightStepDeadlineAt !== null ? Math.max(0, nightStepDeadlineAt - now) : null;
   return {
     ok: true,
     next: {
@@ -1599,8 +1626,8 @@ function applyResume(params) {
       error: "Only the host or the player who paused can resume the match."
     };
   }
-  const restoredPhaseDeadlineAt = current.pausedRemainingMs !== null ? now + Math.max(1e3, current.pausedRemainingMs) : null;
-  const restoredNightStepDeadlineAt = current.pausedNightRemainingMs !== null ? now + Math.max(1e3, current.pausedNightRemainingMs) : null;
+  const restoredPhaseDeadlineAt = current.pausedRemainingMs !== null ? now + Math.max(0, current.pausedRemainingMs) : null;
+  const restoredNightStepDeadlineAt = current.pausedNightRemainingMs !== null ? now + Math.max(0, current.pausedNightRemainingMs) : null;
   return {
     ok: true,
     restoredPhaseDeadlineAt,
@@ -2139,6 +2166,7 @@ var AfterHoursGameManager = class {
     this.eventCounter = 0;
     this.writeChains = /* @__PURE__ */ new Map();
     this.botSchedules = /* @__PURE__ */ new Map();
+    this.inFlightNightActionKeys = /* @__PURE__ */ new Set();
     this.lastPersistError = null;
     this.persistence = persistence2 ?? null;
     const envGrace = Number(process.env.HOST_DISCONNECT_GRACE_MS);
@@ -2165,6 +2193,15 @@ var AfterHoursGameManager = class {
       room.nightSkippedPromptIds = /* @__PURE__ */ new Set();
     }
     return room.nightSkippedPromptIds;
+  }
+  getSkippedNightActionKeys(nightQueue, skippedPrompts) {
+    const keys = /* @__PURE__ */ new Set();
+    for (const item of nightQueue) {
+      if (item.skipped || skippedPrompts?.has(item.promptId)) {
+        keys.add(`${item.actorId}:${item.actionType}`);
+      }
+    }
+    return keys;
   }
   getPersistenceMode() {
     return this.persistence ? this.persistence.mode : "none";
@@ -2252,6 +2289,18 @@ var AfterHoursGameManager = class {
     for (const v of snapshot.votes) {
       votes.set(v.voterId, { ...v });
     }
+    const nightQueue = snapshot.nightQueue.map((q) => ({ ...q }));
+    const nightSkippedPromptIds = new Set(
+      nightQueue.filter((q) => q.skipped).map((q) => q.promptId)
+    );
+    const skippedActionKeys = this.getSkippedNightActionKeys(nightQueue, nightSkippedPromptIds);
+    const shouldNormalizeNightActions = snapshot.phase === "NIGHT_ACTIONS" || snapshot.phase === "NIGHT_RESOLUTION";
+    const nightActions = snapshot.nightActions.filter((a) => {
+      if (!shouldNormalizeNightActions || a.nightNumber !== snapshot.dayNumber) {
+        return true;
+      }
+      return !a.skipped && !skippedActionKeys.has(`${a.actorId}:${a.actionType}`);
+    }).map((a) => ({ ...a }));
     return {
       id: snapshot.id,
       sessionId: snapshot.sessionId,
@@ -2272,10 +2321,10 @@ var AfterHoursGameManager = class {
       narrator: snapshot.narrator,
       narratorHistory: [...snapshot.narratorHistory],
       privateEvents,
-      nightQueue: snapshot.nightQueue.map((q) => ({ ...q })),
+      nightQueue,
       nightQueueIndex: snapshot.nightQueueIndex,
       nightStepDeadlineAt: snapshot.nightStepDeadlineAt,
-      nightActions: snapshot.nightActions.map((a) => ({ ...a })),
+      nightActions,
       nightPulseCounter: snapshot.nightPulseCounter,
       nightSilenceIds: new Set(snapshot.nightSilenceIds),
       lastNightSummaryClue: snapshot.lastNightSummaryClue,
@@ -2292,7 +2341,8 @@ var AfterHoursGameManager = class {
       idempotencyKeys: new Set(snapshot.idempotencyKeys),
       hostDisconnectedAt: snapshot.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer,
-      hasBotParticipants: Boolean(snapshot.isQaBotMatch)
+      hasBotParticipants: Boolean(snapshot.isQaBotMatch),
+      nightSkippedPromptIds
     };
   }
   /**
@@ -3302,9 +3352,6 @@ var AfterHoursGameManager = class {
     if (room.phase !== "NIGHT_ACTIONS") {
       return { ok: false, status: 400, error: "Night actions are not currently open." };
     }
-    if (!this.recordIdempotency(room, payload.idempotencyKey)) {
-      return { ok: true };
-    }
     const active = room.nightQueue.find(
       (item) => item.actorId === player.id && item.promptId === payload.promptId
     );
@@ -3314,101 +3361,145 @@ var AfterHoursGameManager = class {
     if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
       return { ok: false, status: 408, error: "The window for this action has expired." };
     }
-    const skippedPrompts = this.getNightSkippedPromptIds(room);
-    const duplicate = room.nightActions.some(
-      (a) => a.nightNumber === room.dayNumber && a.actorId === player.id && a.actionType === active.actionType
-    );
-    if (duplicate || skippedPrompts.has(active.promptId)) {
-      return { ok: false, status: 409, error: "You have already submitted this action." };
-    }
-    const rec = room.roles.get(player.id);
-    if (!rec) return { ok: false, status: 400, error: "Role assignment missing." };
-    if (payload.skip === true) {
-      if (payload.targetId !== null) {
-        return { ok: false, status: 400, error: "Cannot specify a target when skipping an action." };
-      }
-      skippedPrompts.add(active.promptId);
-      this.emit(room);
+    const idempotencyKey = typeof payload.idempotencyKey === "string" && payload.idempotencyKey.trim().length > 0 ? payload.idempotencyKey.trim() : void 0;
+    const inFlightLockKey = idempotencyKey ? `${room.id}:${player.id}:${idempotencyKey}` : null;
+    if (idempotencyKey && room.idempotencyKeys.has(idempotencyKey)) {
       return { ok: true };
     }
-    if (active.actionType === "instinct_card") {
-      if (!rec.instinctCardId) {
-        return { ok: false, status: 400, error: "No instinct card is assigned." };
-      }
-      if (rec.instinctCardUsed) {
-        return { ok: false, status: 409, error: "This instinct card has already been used." };
-      }
-      const card = INSTINCT_CARD_REGISTRY[rec.instinctCardId];
-      if (payload.targetId === null) {
-        if (card.requiresTarget) {
-          return { ok: false, status: 400, error: "Select another living player." };
-        }
-        if (payload.skip !== false) {
-          return { ok: false, status: 400, error: "Specify whether to confirm or skip this action." };
-        }
-      } else if (!card.requiresTarget) {
-        return { ok: false, status: 400, error: "This action does not accept a target." };
-      }
-    } else if (active.actionType === "role_ability" && payload.targetId === null) {
-      if (payload.skip === false) {
-        return { ok: false, status: 400, error: "Select a valid target." };
-      }
-      skippedPrompts.add(active.promptId);
-      this.emit(room);
+    if (inFlightLockKey && this.inFlightNightActionKeys.has(inFlightLockKey)) {
       return { ok: true };
     }
-    if (payload.targetId !== null) {
-      const target = room.players.get(payload.targetId);
-      if (!target) return { ok: false, status: 400, error: "Selected target does not exist." };
-      if (active.actionType === "role_ability") {
-        const def = ROLE_REGISTRY[rec.roleId];
-        if (def.targetRequirement === "dead_any") {
-          if (target.isAlive) return { ok: false, status: 400, error: "Select an eliminated player." };
-        } else {
-          if (!target.isAlive) return { ok: false, status: 400, error: "Select a living player." };
-          if (def.targetRequirement === "alive_other" && target.id === player.id) {
-            return { ok: false, status: 400, error: "You cannot select yourself." };
-          }
+    if (inFlightLockKey) {
+      this.inFlightNightActionKeys.add(inFlightLockKey);
+    }
+    try {
+      const skippedPrompts = this.getNightSkippedPromptIds(room);
+      if (active.skipped || skippedPrompts.has(active.promptId)) {
+        return { ok: false, status: 409, error: "You have already passed on your action for tonight." };
+      }
+      const rec = room.roles.get(player.id);
+      if (!rec) return { ok: false, status: 400, error: "Role assignment missing." };
+      if (payload.skip === true) {
+        if (payload.targetId !== null) {
+          return { ok: false, status: 400, error: "Cannot specify a target when skipping an action." };
         }
-        if (def.noConsecutiveRepeat && rec.lastProtectedTargetId === payload.targetId) {
-          return {
-            ok: false,
-            status: 400,
-            error: "You cannot protect the same player on consecutive nights."
-          };
+        skippedPrompts.add(active.promptId);
+        active.skipped = true;
+        room.nightActions = room.nightActions.filter(
+          (a) => !(a.nightNumber === room.dayNumber && a.actorId === player.id && a.actionType === active.actionType)
+        );
+        this.recordIdempotency(room, idempotencyKey);
+        this.emit(room);
+        return { ok: true };
+      }
+      if (active.actionType === "instinct_card") {
+        if (!rec.instinctCardId) {
+          return { ok: false, status: 400, error: "No instinct card is assigned." };
         }
-      } else if (active.actionType === "instinct_card" && rec.instinctCardId) {
+        if (rec.instinctCardUsed) {
+          return { ok: false, status: 409, error: "This instinct card has already been used." };
+        }
         const card = INSTINCT_CARD_REGISTRY[rec.instinctCardId];
-        if (card.requiresTarget) {
-          if (!target.isAlive || target.id === player.id) {
+        if (payload.targetId === null) {
+          if (card.requiresTarget) {
             return { ok: false, status: 400, error: "Select another living player." };
           }
+          if (payload.skip !== false) {
+            return { ok: false, status: 400, error: "Specify whether to confirm or skip this action." };
+          }
+        } else if (!card.requiresTarget) {
+          return { ok: false, status: 400, error: "This action does not accept a target." };
+        }
+      } else if (active.actionType === "role_ability" && payload.targetId === null) {
+        if (payload.skip === false) {
+          return { ok: false, status: 400, error: "Select a valid target." };
+        }
+        skippedPrompts.add(active.promptId);
+        active.skipped = true;
+        room.nightActions = room.nightActions.filter(
+          (a) => !(a.nightNumber === room.dayNumber && a.actorId === player.id && a.actionType === active.actionType)
+        );
+        this.recordIdempotency(room, idempotencyKey);
+        this.emit(room);
+        return { ok: true };
+      }
+      if (active.actionType === "role_ability") {
+        const def = ROLE_REGISTRY[rec.roleId];
+        if (def.usesPerMatch !== void 0 && (rec.usesRemaining ?? 0) <= 0) {
+          return { ok: false, status: 409, error: "No remaining uses for this ability." };
+        }
+        if (def.cooldownNights && rec.lastUsedNight !== void 0) {
+          if (room.dayNumber - rec.lastUsedNight <= def.cooldownNights) {
+            return { ok: false, status: 409, error: "This ability is recharging tonight." };
+          }
         }
       }
-    }
-    room.nightActions.push({
-      id: this.nextId("act"),
-      nightNumber: room.dayNumber,
-      actorId: player.id,
-      actionType: active.actionType,
-      roleId: active.actionType === "role_ability" ? rec.roleId : void 0,
-      instinctCardId: active.actionType === "instinct_card" ? rec.instinctCardId : void 0,
-      targetId: payload.targetId,
-      message: payload.message ? String(payload.message).trim().slice(0, 180) : void 0,
-      submittedAt: now
-    });
-    if (active.actionType === "role_ability" && payload.targetId !== null) {
-      const def = ROLE_REGISTRY[rec.roleId];
-      if (def.noConsecutiveRepeat) rec.lastProtectedTargetId = payload.targetId;
-      if (def.usesPerMatch !== void 0 && rec.usesRemaining !== void 0) {
-        rec.usesRemaining = Math.max(0, rec.usesRemaining - 1);
+      if (payload.targetId !== null) {
+        const target = room.players.get(payload.targetId);
+        if (!target) return { ok: false, status: 400, error: "Selected target does not exist." };
+        if (active.actionType === "role_ability") {
+          const def = ROLE_REGISTRY[rec.roleId];
+          if (def.targetRequirement === "dead_any") {
+            if (target.isAlive) return { ok: false, status: 400, error: "Select an eliminated player." };
+          } else {
+            if (!target.isAlive) return { ok: false, status: 400, error: "Select a living player." };
+            if (def.targetRequirement === "alive_other" && target.id === player.id) {
+              return { ok: false, status: 400, error: "You cannot select yourself." };
+            }
+            if (rec.roleId === "assassin") {
+              const targetRec = room.roles.get(target.id);
+              if (targetRec && ROLE_REGISTRY[targetRec.roleId].faction === "imposter") {
+                return {
+                  ok: false,
+                  status: 400,
+                  error: "You cannot target a member of your own faction."
+                };
+              }
+            }
+          }
+          if (def.noConsecutiveRepeat && rec.lastProtectedTargetId === payload.targetId) {
+            return {
+              ok: false,
+              status: 400,
+              error: "You cannot protect the same player on consecutive nights."
+            };
+          }
+        } else if (active.actionType === "instinct_card" && rec.instinctCardId) {
+          const card = INSTINCT_CARD_REGISTRY[rec.instinctCardId];
+          if (card.requiresTarget) {
+            if (!target.isAlive || target.id === player.id) {
+              return { ok: false, status: 400, error: "Select another living player." };
+            }
+          }
+        }
       }
-      if (def.cooldownNights) rec.lastUsedNight = room.dayNumber;
-    } else if (active.actionType === "instinct_card") {
-      rec.instinctCardUsed = true;
+      const nextAction = {
+        id: this.nextId("act"),
+        nightNumber: room.dayNumber,
+        actorId: player.id,
+        actionType: active.actionType,
+        roleId: active.actionType === "role_ability" ? rec.roleId : void 0,
+        instinctCardId: active.actionType === "instinct_card" ? rec.instinctCardId : void 0,
+        targetId: payload.targetId,
+        message: payload.message ? String(payload.message).trim().slice(0, 180) : void 0,
+        submittedAt: now
+      };
+      const existingIdx = room.nightActions.findIndex(
+        (a) => a.nightNumber === room.dayNumber && a.actorId === player.id && a.actionType === active.actionType
+      );
+      if (existingIdx >= 0) {
+        room.nightActions[existingIdx] = nextAction;
+      } else {
+        room.nightActions.push(nextAction);
+      }
+      this.recordIdempotency(room, idempotencyKey);
+      this.emit(room);
+      return { ok: true };
+    } finally {
+      if (inFlightLockKey) {
+        this.inFlightNightActionKeys.delete(inFlightLockKey);
+      }
     }
-    this.emit(room);
-    return { ok: true };
   }
   submitVote(session, targetId, now = Date.now()) {
     const player = session.player;
@@ -3897,14 +3988,17 @@ var AfterHoursGameManager = class {
     room.phase = "NIGHT_RESOLUTION";
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
-    const currentNightInstinctActors = new Set(
-      room.nightActions.filter((a) => a.actionType === "instinct_card" && a.nightNumber === room.dayNumber).map((a) => a.actorId)
+    const skippedPrompts = this.getNightSkippedPromptIds(room);
+    const skippedActionKeys = this.getSkippedNightActionKeys(room.nightQueue, skippedPrompts);
+    room.nightActions = room.nightActions.filter((a) => {
+      if (a.nightNumber !== room.dayNumber) return true;
+      return !a.skipped && !skippedActionKeys.has(`${a.actorId}:${a.actionType}`);
+    });
+    const currentNightActions = room.nightActions.filter(
+      (a) => a.nightNumber === room.dayNumber
     );
     const rolesForResolution = new Map(
-      Array.from(room.roles.entries()).map(([playerId, rec]) => [
-        playerId,
-        currentNightInstinctActors.has(playerId) ? { ...rec, instinctCardUsed: false } : rec
-      ])
+      Array.from(room.roles.entries()).map(([playerId, rec]) => [playerId, { ...rec }])
     );
     const resolution = resolveNight({
       nightNumber: room.dayNumber,
@@ -3914,11 +4008,47 @@ var AfterHoursGameManager = class {
         isAlive: p.isAlive
       })),
       roles: rolesForResolution,
-      actions: room.nightActions,
+      actions: currentNightActions,
       revealRoleOnElimination: room.settings.revealRoleOnElimination,
       lastNightClueFallback: room.lastNightSummaryClue,
       now
     });
+    const committedActors = /* @__PURE__ */ new Set();
+    for (let i = currentNightActions.length - 1; i >= 0; i -= 1) {
+      const action = currentNightActions[i];
+      const key = `${action.actorId}:${action.actionType}`;
+      if (committedActors.has(key)) continue;
+      const queueItem = room.nightQueue.find(
+        (q) => q.actorId === action.actorId && q.actionType === action.actionType
+      );
+      if (action.skipped || queueItem?.skipped || queueItem && skippedPrompts.has(queueItem.promptId)) {
+        committedActors.add(key);
+        continue;
+      }
+      const actor = room.players.get(action.actorId);
+      const rec = room.roles.get(action.actorId);
+      if (!actor?.isAlive || !rec) continue;
+      if (action.actionType === "role_ability" && action.targetId !== null) {
+        const def = ROLE_REGISTRY[rec.roleId];
+        const target = room.players.get(action.targetId);
+        if (!target) continue;
+        if (def.targetRequirement === "dead_any" ? target.isAlive : !target.isAlive) continue;
+        if (def.targetRequirement === "alive_other" && target.id === actor.id) continue;
+        if (rec.roleId === "assassin") {
+          const targetRec = room.roles.get(target.id);
+          if (targetRec && ROLE_REGISTRY[targetRec.roleId].faction === "imposter") continue;
+        }
+        committedActors.add(key);
+        if (def.noConsecutiveRepeat) rec.lastProtectedTargetId = action.targetId;
+        if (def.usesPerMatch !== void 0 && rec.usesRemaining !== void 0) {
+          rec.usesRemaining = Math.max(0, rec.usesRemaining - 1);
+        }
+        if (def.cooldownNights) rec.lastUsedNight = room.dayNumber;
+      } else if (action.actionType === "instinct_card" && !rec.instinctCardUsed) {
+        committedActors.add(key);
+        rec.instinctCardUsed = true;
+      }
+    }
     room.lastNightSummaryClue = resolution.lastNightSummaryClue;
     room.nightSilenceIds = resolution.silencedPlayerIds;
     for (const d of resolution.deaths) {
@@ -4183,18 +4313,20 @@ var AfterHoursGameManager = class {
           privateRole.executionerTargetId = rec.executionerTargetId;
           privateRole.executionerTargetName = room.players.get(rec.executionerTargetId)?.name;
         }
-        if (def.faction === "imposter") {
+        if (def.faction === "imposter" && player.isAlive) {
           privateRole.fellowImposters = Array.from(room.players.values()).filter((other) => {
             if (other.id === player.id) return false;
             const oRec = room.roles.get(other.id);
             return oRec && ROLE_REGISTRY[oRec.roleId].faction === "imposter";
-          }).map((other) => {
+          }).sort((a, b) => a.seatIndex - b.seatIndex).map((other) => {
             const oRec = room.roles.get(other.id);
+            const oDef = ROLE_REGISTRY[oRec.roleId];
             return {
               id: other.id,
               name: other.name,
               roleId: oRec.roleId,
-              roleName: ROLE_REGISTRY[oRec.roleId].name,
+              roleName: oDef.name,
+              faction: oDef.faction,
               isAlive: other.isAlive
             };
           });
@@ -4210,13 +4342,19 @@ var AfterHoursGameManager = class {
           const alreadySubmitted = room.nightActions.find(
             (a) => a.nightNumber === room.dayNumber && a.actorId === player.id && a.actionType === current.actionType
           );
-          const alreadySkipped = Boolean(room.nightSkippedPromptIds?.has(current.promptId));
+          const alreadySkipped = Boolean(
+            current.skipped || room.nightSkippedPromptIds?.has(current.promptId)
+          );
           if (current.actionType === "role_ability") {
             const def = ROLE_REGISTRY[rec.roleId];
             const eligibleTargets = Array.from(room.players.values()).filter((t) => {
               if (def.targetRequirement === "dead_any") return !t.isAlive;
               if (!t.isAlive) return false;
               if (def.targetRequirement === "alive_other" && t.id === player.id) return false;
+              if (rec.roleId === "assassin") {
+                const tRec = room.roles.get(t.id);
+                if (tRec && ROLE_REGISTRY[tRec.roleId].faction === "imposter") return false;
+              }
               if (def.noConsecutiveRepeat && rec.lastProtectedTargetId === t.id) return false;
               return true;
             }).sort((a, b) => a.seatIndex - b.seatIndex).map((t) => ({ id: t.id, name: t.name, avatar: t.avatar }));
@@ -4232,7 +4370,8 @@ var AfterHoursGameManager = class {
               requiresTarget: def.targetRequirement !== "none",
               allowsSkip: true,
               submitted: Boolean(alreadySubmitted || alreadySkipped),
-              submittedTargetId: alreadySubmitted?.targetId ?? null
+              skipped: alreadySkipped,
+              submittedTargetId: alreadySkipped ? null : alreadySubmitted?.targetId ?? null
             };
           } else if (current.actionType === "instinct_card" && rec.instinctCardId) {
             const card = INSTINCT_CARD_REGISTRY[rec.instinctCardId];
@@ -4250,7 +4389,9 @@ var AfterHoursGameManager = class {
               allowsSkip: true,
               allowMessage: card.id === "anonymous_tip",
               submitted: Boolean(alreadySubmitted || alreadySkipped),
-              submittedTargetId: alreadySubmitted?.targetId ?? null
+              skipped: alreadySkipped,
+              submittedTargetId: alreadySkipped ? null : alreadySubmitted?.targetId ?? null,
+              submittedMessage: alreadySkipped ? void 0 : alreadySubmitted?.message
             };
           }
         }
@@ -4504,6 +4645,15 @@ var SupabasePersistenceStore = class {
         this.client.from("player_effects").delete().eq("session_id", snapshot.sessionId),
         this.client.from("votes").delete().eq("session_id", snapshot.sessionId)
       ]);
+    }
+    if (snapshot.phase === "NIGHT_ACTIONS") {
+      for (const q of snapshot.nightQueue) {
+        if (!q.skipped) continue;
+        const { error: skipDelErr } = await this.client.from("player_actions").delete().eq("session_id", snapshot.sessionId).eq("night_number", snapshot.dayNumber).eq("actor_id", q.actorId).eq("action_type", q.actionType);
+        if (skipDelErr) {
+          throw new Error(`Supabase player_actions skip cleanup failed: ${skipDelErr.message}`);
+        }
+      }
     }
     if (snapshot.nightActions.length > 0) {
       const actionRows = snapshot.nightActions.map((a) => ({

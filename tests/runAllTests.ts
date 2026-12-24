@@ -10,6 +10,8 @@ import { registerBotPlayerTests } from './botPlayers.test.ts';
 import { registerStageUpdateTests } from './stageUpdates.test.ts';
 import { registerAutoBalanceAudioTests } from './autoBalanceAudio.test.ts';
 import { registerVotingVictoryTests } from './votingVictory.test.ts';
+import { registerImposterIntelligenceTests } from './imposterIntelligence.test.ts';
+import { registerFlexibleNightActionsTests } from './flexibleNightActions.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -191,35 +193,50 @@ test('Doctor protection, Bodyguard interception, Silencer block, and Manipulator
     ['v', { playerId: 'v', roleId: 'crew_member', instinctCardUsed: false }],
   ]);
 
-  // Case A: Doctor saves Victim
+  // Case A: Doctor saves Victim (Night 2+)
   const resSaved = resolveNight({
-    nightNumber: 1,
+    nightNumber: 2,
     players,
     roles,
     revealRoleOnElimination: true,
     now: 1000,
     actions: [
-      { id: '1', nightNumber: 1, actorId: 'a', actionType: 'role_ability', roleId: 'assassin', targetId: 'v', submittedAt: 1000 },
-      { id: '2', nightNumber: 1, actorId: 'd', actionType: 'role_ability', roleId: 'doctor', targetId: 'v', submittedAt: 1000 },
+      { id: '1', nightNumber: 2, actorId: 'a', actionType: 'role_ability', roleId: 'assassin', targetId: 'v', submittedAt: 1000 },
+      { id: '2', nightNumber: 2, actorId: 'd', actionType: 'role_ability', roleId: 'doctor', targetId: 'v', submittedAt: 1000 },
     ],
   });
   assert.equal(resSaved.deaths.length, 0);
 
-  // Case B: Bodyguard sacrifices for Victim when unprotected
+  // Case B: Bodyguard sacrifices for Victim when unprotected (Night 2+)
   const resGuard = resolveNight({
-    nightNumber: 1,
+    nightNumber: 2,
     players,
     roles,
     revealRoleOnElimination: true,
     now: 1000,
     actions: [
-      { id: '1', nightNumber: 1, actorId: 'a', actionType: 'role_ability', roleId: 'assassin', targetId: 'v', submittedAt: 1000 },
-      { id: '2', nightNumber: 1, actorId: 'bg', actionType: 'role_ability', roleId: 'bodyguard', targetId: 'v', submittedAt: 1000 },
+      { id: '1', nightNumber: 2, actorId: 'a', actionType: 'role_ability', roleId: 'assassin', targetId: 'v', submittedAt: 1000 },
+      { id: '2', nightNumber: 2, actorId: 'bg', actionType: 'role_ability', roleId: 'bodyguard', targetId: 'v', submittedAt: 1000 },
     ],
   });
   assert.equal(resGuard.deaths.length, 1);
   assert.equal(resGuard.deaths[0].playerId, 'bg');
   assert.equal(resGuard.deaths[0].reason, 'bodyguard_sacrifice');
+
+  // Case Night 1 Truce: Assassin cannot kill on Night 1
+  const resNight1Truce = resolveNight({
+    nightNumber: 1,
+    players,
+    roles,
+    revealRoleOnElimination: true,
+    now: 1000,
+    actions: [
+      { id: '1', nightNumber: 1, actorId: 'a', actionType: 'role_ability', roleId: 'assassin', targetId: 'v', submittedAt: 1000 },
+    ],
+  });
+  assert.equal(resNight1Truce.deaths.length, 0);
+  const assassinEvents = resNight1Truce.privateEventsByPlayer.get('a') ?? [];
+  assert.ok(assassinEvents.some((ev) => ev.title === 'First Night Truce'));
 
   // Case C: Manipulator inverts Detective check on Assassin
   const resManip = resolveNight({
@@ -943,15 +960,31 @@ test('Simultaneous pause/resume and player action races enforce optimistic locki
     { promptId: active.promptId, targetId: target.id },
     room.phaseStartedAt + 500
   );
-  const dupSubmit = gm.submitNightAction(
+  const replacementSubmit = gm.submitNightAction(
     { room, player: actor, isDisplayMode: false },
     { promptId: active.promptId, targetId: target.id },
     room.phaseStartedAt + 500
   );
   assert.equal(firstSubmit.ok, true);
-  assert.equal(dupSubmit.ok, false);
-  if (!dupSubmit.ok) assert.equal(dupSubmit.status, 409);
+  assert.equal(replacementSubmit.ok, true);
   assert.equal(room.nightActions.length, 1);
+
+  const skipAfterSubmit = gm.submitNightAction(
+    { room, player: actor, isDisplayMode: false },
+    { promptId: active.promptId, targetId: null, skip: true },
+    room.phaseStartedAt + 600
+  );
+  assert.equal(skipAfterSubmit.ok, true);
+  assert.equal(room.nightActions.length, 0);
+
+  const actionAfterSkip = gm.submitNightAction(
+    { room, player: actor, isDisplayMode: false },
+    { promptId: active.promptId, targetId: target.id },
+    room.phaseStartedAt + 700
+  );
+  assert.equal(actionAfterSkip.ok, false);
+  if (!actionAfterSkip.ok) assert.equal(actionAfterSkip.status, 409);
+  assert.equal(room.nightActions.length, 0);
 });
 
 test('Crash recovery never duplicates night resolution, vote executions, or leaks individual ballots; store checks all errors', async () => {
@@ -2370,20 +2403,21 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
     assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions.length, 1);
 
-    // Valid null submission with explicit skip: false before shared deadline succeeds, consumes card, and keeps timer open
+    // Valid null submission with explicit skip: false before shared deadline records pending card without consuming early
     const okRes = gm.submitNightAction(
       { room, player: actor, isDisplayMode: false },
       { promptId, targetId: null, skip: false },
       room.phaseDeadlineAt! - 1
     );
     assert.equal(okRes.ok, true);
-    assert.equal(rec.instinctCardUsed, true);
+    assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions.length, 2);
     assert.equal(room.nightActions[1].targetId, null);
     assert.equal(room.phase, 'NIGHT_ACTIONS');
 
     gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal(rec.instinctCardUsed, true);
     const actorNotes = room.privateEvents.get(actor.id) ?? [];
     assert.equal(actorNotes.some((e) => e.title === 'Last Witness Clue'), true);
   }
@@ -2417,11 +2451,12 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
       room.phaseDeadlineAt! - 10
     );
     assert.equal(okRes.ok, true);
-    assert.equal(rec.instinctCardUsed, true);
+    assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions[1].targetId, null);
 
     gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
+    assert.equal(rec.instinctCardUsed, true);
     assert.equal(actor.isAlive, true, 'Self Defense must protect actor from Assassin kill');
   }
 
@@ -2501,6 +2536,7 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     advanceThroughBriefing(gm, created.room, baseTime + 10_000); // NIGHT_INTRO
     gm.tick(created.room.phaseDeadlineAt! + 10); // NIGHT_ACTIONS
     const room = created.room;
+    room.dayNumber = 2;
 
     const crewEntry = Array.from(room.roles.entries()).find(([, r]) => r.roleId === 'crew_member')!;
     const actor = room.players.get(crewEntry[0])!;
@@ -2598,7 +2634,7 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
       now
     );
     assert.equal(confirmRes.ok, true);
-    assert.equal(rec.instinctCardUsed, true);
+    assert.equal(rec.instinctCardUsed, false);
     assert.equal(room.nightActions.length, 1);
     assert.equal(room.nightActions[0].targetId, null);
 
@@ -2652,7 +2688,7 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
       gm.submitNightAction({ room, player: actor, isDisplayMode: false }, { promptId, targetId: null, skip: false }, now).ok,
       true
     );
-    assert.equal(rec.instinctCardUsed, true);
+    assert.equal(rec.instinctCardUsed, false);
     assert.equal(
       gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: actor.id, skip: false }, now + 1500).ok,
       true
@@ -2680,7 +2716,7 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
       gm.submitNightAction({ room, player: actor, isDisplayMode: false }, { promptId, targetId: other.id, skip: false }, now + 10).ok,
       true
     );
-    assert.equal(rec.instinctCardUsed, true);
+    assert.equal(rec.instinctCardUsed, false);
     assert.equal(
       gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
       true
@@ -2719,7 +2755,7 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
       ).ok,
       true
     );
-    assert.equal(rec.instinctCardUsed, true);
+    assert.equal(rec.instinctCardUsed, false);
     assert.equal(
       gm.submitNightAction({ room, player: assassin, isDisplayMode: false }, { promptId: 'prm-assassin-next', targetId: null, skip: true }, now + 1500).ok,
       true
@@ -2774,7 +2810,8 @@ test('Instinct card Confirm vs Skip semantics: all 4 cards, strict payload valid
     const gmRecovered = new AfterHoursGameManager(store);
     await gmRecovered.recoverFromPersistence(now + 200);
     const recoveredRoom = gmRecovered.getRoomByCode(room.code)!;
-    assert.equal(recoveredRoom.roles.get(actor.id)!.instinctCardUsed, true);
+    assert.equal(recoveredRoom.roles.get(actor.id)!.instinctCardUsed, false);
+    assert.equal(gmRecovered.buildClientState(recoveredRoom, recoveredRoom.players.get(actor.id)!, false).activePrompt?.submitted, true);
     assert.equal(
       gmRecovered.submitNightAction(
         { room: recoveredRoom, player: recoveredRoom.players.get(assassin.id)!, isDisplayMode: false },
@@ -2960,6 +2997,8 @@ registerBotPlayerTests(test);
 registerStageUpdateTests(test);
 registerAutoBalanceAudioTests(test);
 registerVotingVictoryTests(test);
+registerImposterIntelligenceTests(test);
+registerFlexibleNightActionsTests(test);
 
 (async () => {
   for (const item of queue) {

@@ -9,7 +9,8 @@ export interface SubmittedNightAction {
   actionType: 'role_ability' | 'instinct_card';
   roleId?: RoleId;
   instinctCardId?: InstinctCardId;
-  targetId: string | null; // null = skip
+  targetId: string | null; // null = skip for role_ability or no-target instinct_card confirm
+  skipped?: boolean;
   message?: string; // for anonymous_tip
   submittedAt: number;
 }
@@ -67,9 +68,12 @@ export function resolveNight(params: {
     privateEventsByPlayer.set(playerId, list);
   };
 
-  // Step 1 & 2: Validate submitted actions (alive actors, unique per actor+type, valid target eligibility)
+  // Step 1 & 2: Validate submitted actions (alive actors, latest valid choice wins per actor+type,
+  // invalid replacements never erase an earlier valid action, and voluntary skips are final).
   const validRoleActions = new Map<string, SubmittedNightAction>();
   const validInstinctActions = new Map<string, SubmittedNightAction>();
+  const passedRoleActors = new Set<string>();
+  const passedInstinctActors = new Set<string>();
   const visitedByPlayer = new Map<string, boolean>();
 
   for (const action of actions) {
@@ -78,8 +82,12 @@ export function resolveNight(params: {
     if (!actor || !actor.isAlive || !roleRec) continue;
 
     if (action.actionType === 'role_ability') {
-      if (validRoleActions.has(action.actorId)) continue; // Reject duplicate
-      if (action.targetId === null) continue; // Skipped
+      if (passedRoleActors.has(action.actorId)) continue; // Skip is final
+      if (action.skipped || action.targetId === null) {
+        validRoleActions.delete(action.actorId);
+        passedRoleActors.add(action.actorId);
+        continue;
+      }
 
       const def = ROLE_REGISTRY[roleRec.roleId];
       const target = playerMap.get(action.targetId);
@@ -90,6 +98,10 @@ export function resolveNight(params: {
       } else {
         if (!target.isAlive) continue;
         if (def.targetRequirement === 'alive_other' && target.id === actor.id) continue;
+        if (roleRec.roleId === 'assassin') {
+          const targetRec = roles.get(target.id);
+          if (targetRec && ROLE_REGISTRY[targetRec.roleId].faction === 'imposter') continue;
+        }
       }
       if (def.noConsecutiveRepeat && roleRec.lastProtectedTargetId === action.targetId) {
         continue;
@@ -99,7 +111,12 @@ export function resolveNight(params: {
       }
       validRoleActions.set(action.actorId, action);
     } else if (action.actionType === 'instinct_card') {
-      if (validInstinctActions.has(action.actorId)) continue;
+      if (passedInstinctActors.has(action.actorId)) continue; // Skip is final
+      if (action.skipped) {
+        validInstinctActions.delete(action.actorId);
+        passedInstinctActors.add(action.actorId);
+        continue;
+      }
       if (!roleRec.instinctCardId || roleRec.instinctCardUsed) continue;
       if (action.instinctCardId !== roleRec.instinctCardId) continue;
 
@@ -150,6 +167,18 @@ export function resolveNight(params: {
   for (const action of validRoleActions.values()) {
     const rec = roles.get(action.actorId);
     if (rec?.roleId === 'assassin' && action.targetId) {
+      const targetRec = roles.get(action.targetId);
+      if (targetRec && ROLE_REGISTRY[targetRec.roleId].faction === 'imposter') {
+        continue;
+      }
+      if (nightNumber === 1) {
+        addPrivateEvent(action.actorId, {
+          type: 'blocked',
+          title: 'First Night Truce',
+          message: 'Orders forbid eliminating anyone on the first night.',
+        });
+        continue;
+      }
       if (silencedPlayerIds.has(action.actorId)) {
         addPrivateEvent(action.actorId, {
           type: 'blocked',
