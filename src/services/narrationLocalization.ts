@@ -198,7 +198,15 @@ export function localizeNarratorEvent(
     };
   }
   if (event.templateKey === 'execution_eliminated') {
-    const extraReveal = event.lines.slice(1);
+    const extraReveal = event.lines.slice(1).map((line) => {
+      if (line.startsWith('Revealed identity: ')) {
+        return `Ibinunyag na pagkakakilanlan: ${line.slice('Revealed identity: '.length)}`;
+      }
+      if (line === 'Their true allegiance remains shrouded.') {
+        return 'Nananatiling nakakubli ang kanilang tunay na panig.';
+      }
+      return line;
+    });
     return {
       title: localized.title,
       lines: [localized.lines[0], ...extraReveal],

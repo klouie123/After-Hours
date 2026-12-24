@@ -21,7 +21,7 @@ export const ROLE_REGISTRY: Record<RoleId, RoleDefinition> = {
     winCondition:
       'Reach numerical parity between surviving Imposters and all other living players.',
     specialInstructions:
-      'Coordinate quietly in Imposter chat. If you fall, the highest-ranking surviving Imposter inherits your title.',
+      'Coordinate quietly in Imposter chat. If you are eliminated, the Crew wins immediately even if your allies survive.',
     actsAtNight: true,
     nightPriority: 10,
     leadershipPriority: 100,
@@ -86,7 +86,7 @@ export const ROLE_REGISTRY: Record<RoleId, RoleDefinition> = {
       'You blend effortlessly among the guests. Even the Sheriff finds nothing out of place.',
     abilityName: 'Alibi',
     abilityDescription:
-      'Passive concealment. You appear clean to the Sheriff, and inherit the Assassin role if all leaders fall.',
+      'Passive concealment. You appear clean to the Sheriff. Protect the Assassin—if the Assassin falls, the Crew wins immediately.',
     winCondition:
       'Reach numerical parity between surviving Imposters and all other living players.',
     specialInstructions:

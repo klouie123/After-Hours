@@ -18,13 +18,16 @@ export interface VictoryCheckResult {
 }
 
 /**
- * Evaluates Crew, Imposter, and Independent victory conditions cleanly.
- * Note:
- * - Crew wins when ALL Imposters are eliminated.
- * - Imposters win when surviving Imposters reach parity with all other active players.
- * - Joker wins immediately when voted out during the day (does not necessarily end the match).
- * - Executioner wins when their assigned target is voted out during the day.
- * - Survivor wins if alive when the main match ends.
+ * Evaluates Crew, Imposter, and Independent victory conditions with a strict priority order:
+ * 1. Independent daytime-vote objectives (non-ending):
+ *    - Joker wins immediately when voted out during the day.
+ *    - Executioner wins when their assigned target is voted out during the day.
+ * 2. Mutually exclusive faction match-end conditions:
+ *    - Crew wins immediately if the Assassin is eliminated (even if Imposter helpers remain alive).
+ *    - Crew wins if all Imposters are eliminated (aliveImposters === 0).
+ *    - Imposters win when surviving Imposters reach parity with all other active players.
+ * 3. End-of-match independent check (when isGameOver is true):
+ *    - Survivor wins if alive when the match ends.
  */
 export function evaluateVictory(params: {
   players: VictoryCheckPlayer[];
@@ -73,13 +76,20 @@ export function evaluateVictory(params: {
     }
   }
 
+  let hasAnyAssassin = false;
+  let aliveAssassin = false;
   let aliveImposters = 0;
   let aliveOthers = 0;
 
   for (const p of players) {
-    if (!p.isAlive) continue;
     const rec = roles.get(p.id);
     if (!rec) continue;
+    const isAssassin = rec.roleId === 'assassin';
+    if (isAssassin) {
+      hasAnyAssassin = true;
+      if (p.isAlive) aliveAssassin = true;
+    }
+    if (!p.isAlive) continue;
     const faction = ROLE_REGISTRY[rec.roleId].faction;
     if (faction === 'imposter') {
       aliveImposters += 1;
@@ -92,7 +102,11 @@ export function evaluateVictory(params: {
   let winningFaction: Faction | 'none' = 'none';
   let reason = '';
 
-  if (aliveImposters === 0) {
+  if (hasAnyAssassin && !aliveAssassin) {
+    isGameOver = true;
+    winningFaction = 'crew';
+    reason = 'The Assassin has been eliminated. The Crew claims victory.';
+  } else if (aliveImposters === 0) {
     isGameOver = true;
     winningFaction = 'crew';
     reason = 'Every Imposter has been eliminated. The Crew survives the night.';

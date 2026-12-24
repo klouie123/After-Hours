@@ -9,6 +9,7 @@ import { SupabasePersistenceStore } from '../server/persistence/supabaseStore.ts
 import { registerBotPlayerTests } from './botPlayers.test.ts';
 import { registerStageUpdateTests } from './stageUpdates.test.ts';
 import { registerAutoBalanceAudioTests } from './autoBalanceAudio.test.ts';
+import { registerVotingVictoryTests } from './votingVictory.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -2958,6 +2959,7 @@ test('Voting reliability regression: untimed immutable ballots, manual Abstain, 
 registerBotPlayerTests(test);
 registerStageUpdateTests(test);
 registerAutoBalanceAudioTests(test);
+registerVotingVictoryTests(test);
 
 (async () => {
   for (const item of queue) {

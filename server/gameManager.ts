@@ -34,7 +34,6 @@ import {
 } from '../game/engine/pauseManager.ts';
 import {
   distributeRoles,
-  maybePromoteAssassin,
   type AssignedRoleRecord,
 } from '../game/engine/roleDistributor.ts';
 import {
@@ -936,7 +935,8 @@ export class AfterHoursGameManager {
       next.revealRoleOnElimination = patch.revealRoleOnElimination;
     }
     if (typeof patch.tieEliminatesNobody === 'boolean') {
-      next.tieEliminatesNobody = patch.tieEliminatesNobody;
+      // Approved tie rule: ties never eliminate a random or arbitrary player.
+      next.tieEliminatesNobody = true;
     }
     if (typeof patch.imposterChatEnabled === 'boolean') {
       next.imposterChatEnabled = patch.imposterChatEnabled;
@@ -2437,23 +2437,7 @@ export class AfterHoursGameManager {
       }
     }
 
-    // Handle Assassin leadership succession silently
-    const aliveIds = new Set(
-      Array.from(room.players.values())
-        .filter((p) => p.isAlive)
-        .map((p) => p.id)
-    );
-    const promotedId = maybePromoteAssassin({ roles: room.roles, alivePlayerIds: aliveIds });
-    if (promotedId) {
-      this.addPrivateEvent(room, promotedId, {
-        id: this.nextId('pe'),
-        type: 'promotion',
-        title: 'Succession',
-        message: 'The former Assassin has fallen. You now command the Imposter faction.',
-        nightNumber: room.dayNumber,
-        timestamp: now,
-      });
-    }
+    // Assassin elimination ends the match at VICTORY_CHECK instead of promoting a helper.
 
     // Move directly to MORNING_ANNOUNCEMENT
     assertTransition('NIGHT_RESOLUTION', 'MORNING_ANNOUNCEMENT');
@@ -2541,7 +2525,7 @@ export class AfterHoursGameManager {
     const tally = tallyVotes({
       votes: Array.from(room.votes.values()),
       alivePlayerIds: aliveIds,
-      tieEliminatesNobody: room.settings.tieEliminatesNobody,
+      tieEliminatesNobody: true,
     });
 
     let eliminatedInfo: {
@@ -2553,7 +2537,7 @@ export class AfterHoursGameManager {
     if (tally.eliminatedPlayerId) {
       const victim = room.players.get(tally.eliminatedPlayerId);
       const rec = room.roles.get(tally.eliminatedPlayerId);
-      if (victim && rec) {
+      if (victim && victim.isAlive && rec) {
         victim.isAlive = false;
         victim.eliminationReason = 'day_vote';
         victim.eliminatedDay = room.dayNumber;
@@ -2603,23 +2587,7 @@ export class AfterHoursGameManager {
       });
     }
 
-    // Check Assassin succession after daytime vote
-    const newAliveIds = new Set(
-      Array.from(room.players.values())
-        .filter((p) => p.isAlive)
-        .map((p) => p.id)
-    );
-    const promotedId = maybePromoteAssassin({ roles: room.roles, alivePlayerIds: newAliveIds });
-    if (promotedId) {
-      this.addPrivateEvent(room, promotedId, {
-        id: this.nextId('pe'),
-        type: 'promotion',
-        title: 'Succession',
-        message: 'The former Assassin was eliminated. You now command the Imposter faction.',
-        nightNumber: room.dayNumber,
-        timestamp: now,
-      });
-    }
+    // Assassin elimination transitions to VICTORY_CHECK -> GAME_OVER (Crew victory); no helper promotion.
 
     this.pushNarrator(
       room,

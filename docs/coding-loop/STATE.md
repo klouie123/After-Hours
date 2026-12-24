@@ -13,6 +13,7 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Stages 1–6** | Mobile sync & sealed role card, `ROLE_BRIEFING` phase & Imposter chat gate, simultaneous shared night timer & key crew loss teaser, untimed immutable voting & 60s abandonment grace & bot fix, hybrid EN/FIL narrator & audio architecture, regression verification | **COMPLETE (local verification passed)** | Ready for human review; NOT pushed/deployed |
 | **Auto-Balancing & Audio** | Replaced fixed player presets with validated Min/Max player bounds (6–20), deterministic `getBalancedRoleCounts(6..20)` server-authoritative assignment from actual roster, 3-bus Web Audio mixer with master limiter & phone-speaker harmonic drone & narrator ducking, autoplay-block retry, complete EN/FIL recording script checklist | **COMPLETE (local verification passed)** | Ready for human review; NOT pushed/deployed |
 | **Partial Narrator Release (8/46)** | Hardened strict locale isolation, runtime failure caching, manifest-driven progress & locale-aware Test Voice UI, zero-based `getNightIntroVariantIndex()` (Night 1 → `night_intro_0`), `seedNarratorHistorySafely()` across both `startWakeRetryLoop()` and `attemptReconnect()`, automatic `lobby_welcome` playback in `LobbyPage.tsx`, `audio/` excluded from `vercel.json` SPA rewrite, and comprehensive regression tests (8 ready / 38 pending MP3 assets) | **COMPLETE (local verification passed)** | Ready for final deployment review; NOT pushed/deployed |
+| **Voting Elimination & Impostor Victory** | Enforced plurality/tie-no-elimination/all-abstain voting rules, server-enforced `tieEliminatesNobody: true`, Assassin-elimination immediate Crew victory (`EXECUTION → VICTORY_CHECK → GAME_OVER`) with helper promotion removed, Filipino execution reveal prefix localization, aligned Assassin/Accomplice role card text, and 8 new regression test suites (`tests/votingVictory.test.ts`) | **COMPLETE (local verification passed)** | Ready for review; NOT pushed/deployed |
 
 ---
 
@@ -24,14 +25,13 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 
 ---
 
-## Last Verified Snapshot (Partial Narrator Release — Final Blocker Fixes)
-Verified locally after fixing Night 1 variant mapping, cold-start wake retry seeding, lobby welcome playback, and Vercel `/audio/` routing exclusion:
+## Last Verified Snapshot (Voting Elimination & Impostor Faction Victory System)
+Verified locally after implementing server-authoritative voting elimination, Assassin-elimination Crew victory, helper-survival continuation, Filipino reveal prefix localization, and `tests/votingVictory.test.ts`:
 - `npx tsc --noEmit`: **0 errors**.
-- `npm test` (`tsx tests/runAllTests.ts`): **59/59 suites passed** (55 prior suites + 4 new final blocker regression suites).
-- `npm run build` (`vite build` + `esbuild server.ts` → `server.js`): **passed** (`dist/` built in 894ms, `server.js` 234.0kb built in 18ms).
+- `npm test` (`tsx tests/runAllTests.ts`): **67/67 suites passed** (59 prior suites + 8 new voting/victory regression suites).
+- `npm run build` (`vite build` + `esbuild server.ts` → `server.js`): **passed** (`dist/` built in 889ms, `server.js` 232.6kb built in 19ms).
 - `dist/audio/{en,fil}/`: **8 of 8 MP3 files present**, all SHA-256 checksums match `public/audio/{en,fil}/` byte-for-byte.
-- Client secret & TTS scan (`src/` and `dist/`): **0** occurrences of `GEMINI_API_KEY`, `SUPABASE_SECRET_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, or `speechSynthesis`.
-- Real browser / mobile Safari WebView / live speaker listening check: **NOT VERIFIED** (no physical device / Chromium binary available in container).
+- Real browser / mobile Safari WebView / live multi-device gameplay: **NOT VERIFIED** (no physical devices / Chromium binary available in container).
 - Live production (Vercel + Render + Supabase): **NOT VERIFIED / NOT DEPLOYED**.
 - Audio recordings (`public/audio/{en,fil}/`): **8 of 46 bundled MP3 files ready** (EN: 4/23, FIL: 4/23); **38 pending** (`pending_recording` / `readyLanguages[lang] = false`).
 
@@ -46,6 +46,7 @@ Verified locally after fixing Night 1 variant mapping, cold-start wake retry see
   - `recoverFromPersistence()` grants a 10s shared grace window for overdue non-paused `NIGHT_ACTIONS` rooms.
   - `enterNightResolution` uses shallow-copied `rolesForResolution` without mutating `room.roles`; `keyCrewLoss` triggers strictly on `d.reason === 'night_attack' && isSignificantCrewRole(rec?.roleId)`.
   - Untimed immutable voting (`phaseDeadlineAt = null`, `409 Conflict` on change, manual `Abstain` preserved, `DEFAULT_PLAYER_DISCONNECT_GRACE_MS = 60_000` formal abandonment with no auto-abstain, bots vote cleanly when `phaseDeadlineAt === null`).
+  - Tie rule & Assassin victory: `tieEliminatesNobody` is server-enforced `true` (ties eliminate nobody, narrate tie once, no random elimination/revote). Eliminating the Assassin immediately routes `EXECUTION → VICTORY_CHECK → GAME_OVER` with Crew victory even if Imposter helpers survive (no `maybePromoteAssassin()` calls); Assassin role reveal narration is emitted during `EXECUTION` before the `GAME_OVER` victory narration.
   - Bot safety: strict allowlist `BotObservation`, advancing Mulberry32 `botRngState`, bots excluded from auth/host/chat; permanent `hasBotParticipants` / `qa_bot_match` latch persists across `restartToLobby()`.
 - `src/components/roles/PrivateRoleCard.tsx`: WebKit-safe 3D card (`overflow-hidden`/`overflow-y-auto` moved onto inner children off `.backface-hidden`, `visibility`/`pointerEvents`/`aria-hidden` gating, secret content unmounted when concealed, `inlineMode` on desktop `ROLE_BRIEFING`).
 - `src/services/audio.ts`: silent graceful fallback for pending assets, event-ID deduplication (`seedPlayedEvents`), no live AI voice generation, no robotic browser TTS.

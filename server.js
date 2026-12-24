@@ -484,7 +484,7 @@ var ROLE_REGISTRY = {
     abilityName: "Final Verdict",
     abilityDescription: "Choose one living player to eliminate during the night. Only one faction kill occurs per night.",
     winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
-    specialInstructions: "Coordinate quietly in Imposter chat. If you fall, the highest-ranking surviving Imposter inherits your title.",
+    specialInstructions: "Coordinate quietly in Imposter chat. If you are eliminated, the Crew wins immediately even if your allies survive.",
     actsAtNight: true,
     nightPriority: 10,
     leadershipPriority: 100,
@@ -539,7 +539,7 @@ var ROLE_REGISTRY = {
     summary: "A concealed operative who appears innocent under scrutiny.",
     description: "You blend effortlessly among the guests. Even the Sheriff finds nothing out of place.",
     abilityName: "Alibi",
-    abilityDescription: "Passive concealment. You appear clean to the Sheriff, and inherit the Assassin role if all leaders fall.",
+    abilityDescription: "Passive concealment. You appear clean to the Sheriff. Protect the Assassin\u2014if the Assassin falls, the Crew wins immediately.",
     winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
     specialInstructions: "Steer daytime suspicion away from your allies without exposing your connection.",
     actsAtNight: false,
@@ -1663,28 +1663,6 @@ function distributeRoles(params) {
   }
   return result;
 }
-function maybePromoteAssassin(params) {
-  const { roles, alivePlayerIds } = params;
-  for (const [playerId, rec] of roles.entries()) {
-    if (alivePlayerIds.has(playerId) && rec.roleId === "assassin") {
-      return null;
-    }
-  }
-  const candidates = Array.from(roles.entries()).filter(
-    ([playerId, rec]) => alivePlayerIds.has(playerId) && ROLE_REGISTRY[rec.roleId].faction === "imposter"
-  ).sort((a, b) => {
-    const prioA = ROLE_REGISTRY[a[1].roleId].leadershipPriority ?? 0;
-    const prioB = ROLE_REGISTRY[b[1].roleId].leadershipPriority ?? 0;
-    return prioB - prioA;
-  });
-  if (candidates.length === 0) {
-    return null;
-  }
-  const [promotedId, record] = candidates[0];
-  record.roleId = "assassin";
-  record.promotedToAssassin = true;
-  return promotedId;
-}
 
 // game/engine/victoryChecker.ts
 function evaluateVictory(params) {
@@ -1718,12 +1696,19 @@ function evaluateVictory(params) {
       }
     }
   }
+  let hasAnyAssassin = false;
+  let aliveAssassin = false;
   let aliveImposters = 0;
   let aliveOthers = 0;
   for (const p of players) {
-    if (!p.isAlive) continue;
     const rec = roles.get(p.id);
     if (!rec) continue;
+    const isAssassin = rec.roleId === "assassin";
+    if (isAssassin) {
+      hasAnyAssassin = true;
+      if (p.isAlive) aliveAssassin = true;
+    }
+    if (!p.isAlive) continue;
     const faction = ROLE_REGISTRY[rec.roleId].faction;
     if (faction === "imposter") {
       aliveImposters += 1;
@@ -1734,7 +1719,11 @@ function evaluateVictory(params) {
   let isGameOver = false;
   let winningFaction = "none";
   let reason = "";
-  if (aliveImposters === 0) {
+  if (hasAnyAssassin && !aliveAssassin) {
+    isGameOver = true;
+    winningFaction = "crew";
+    reason = "The Assassin has been eliminated. The Crew claims victory.";
+  } else if (aliveImposters === 0) {
     isGameOver = true;
     winningFaction = "crew";
     reason = "Every Imposter has been eliminated. The Crew survives the night.";
@@ -2742,7 +2731,7 @@ var AfterHoursGameManager = class {
       next.revealRoleOnElimination = patch.revealRoleOnElimination;
     }
     if (typeof patch.tieEliminatesNobody === "boolean") {
-      next.tieEliminatesNobody = patch.tieEliminatesNobody;
+      next.tieEliminatesNobody = true;
     }
     if (typeof patch.imposterChatEnabled === "boolean") {
       next.imposterChatEnabled = patch.imposterChatEnabled;
@@ -3949,20 +3938,6 @@ var AfterHoursGameManager = class {
         this.addPrivateEvent(room, playerId, ev);
       }
     }
-    const aliveIds = new Set(
-      Array.from(room.players.values()).filter((p) => p.isAlive).map((p) => p.id)
-    );
-    const promotedId = maybePromoteAssassin({ roles: room.roles, alivePlayerIds: aliveIds });
-    if (promotedId) {
-      this.addPrivateEvent(room, promotedId, {
-        id: this.nextId("pe"),
-        type: "promotion",
-        title: "Succession",
-        message: "The former Assassin has fallen. You now command the Imposter faction.",
-        nightNumber: room.dayNumber,
-        timestamp: now
-      });
-    }
     assertTransition("NIGHT_RESOLUTION", "MORNING_ANNOUNCEMENT");
     room.phase = "MORNING_ANNOUNCEMENT";
     room.phaseStartedAt = now;
@@ -4033,13 +4008,13 @@ var AfterHoursGameManager = class {
     const tally = tallyVotes({
       votes: Array.from(room.votes.values()),
       alivePlayerIds: aliveIds,
-      tieEliminatesNobody: room.settings.tieEliminatesNobody
+      tieEliminatesNobody: true
     });
     let eliminatedInfo = null;
     if (tally.eliminatedPlayerId) {
       const victim = room.players.get(tally.eliminatedPlayerId);
       const rec = room.roles.get(tally.eliminatedPlayerId);
-      if (victim && rec) {
+      if (victim && victim.isAlive && rec) {
         victim.isAlive = false;
         victim.eliminationReason = "day_vote";
         victim.eliminatedDay = room.dayNumber;
@@ -4076,20 +4051,6 @@ var AfterHoursGameManager = class {
         type: "victory_status",
         title: "Last Laugh Achieved",
         message: "The council voted you out. You have fulfilled your independent objective.",
-        nightNumber: room.dayNumber,
-        timestamp: now
-      });
-    }
-    const newAliveIds = new Set(
-      Array.from(room.players.values()).filter((p) => p.isAlive).map((p) => p.id)
-    );
-    const promotedId = maybePromoteAssassin({ roles: room.roles, alivePlayerIds: newAliveIds });
-    if (promotedId) {
-      this.addPrivateEvent(room, promotedId, {
-        id: this.nextId("pe"),
-        type: "promotion",
-        title: "Succession",
-        message: "The former Assassin was eliminated. You now command the Imposter faction.",
         nightNumber: room.dayNumber,
         timestamp: now
       });
