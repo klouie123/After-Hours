@@ -25,9 +25,9 @@ export const DEFAULT_AUDIO_PREFS: AudioPreferences = {
   voiceEnabled: true,
   ambienceEnabled: true,
   sfxEnabled: true,
-  voiceVolume: 0.95,
+  voiceVolume: 1.0,
   ambienceVolume: 0.35,
-  sfxVolume: 0.55,
+  sfxVolume: 0.8,
 };
 
 export const VOICE_DUCKING_MULTIPLIER = 0.35;
@@ -401,8 +401,8 @@ export class AfterHoursAudioEngine {
       this.ambientOsc = osc;
       this.ambientHarmonicOsc = harmonic;
 
-      // Subtle filtered brown-noise room air
-      const bufferSize = ctx.sampleRate * 3;
+      // Subtle filtered brown-noise room air (10s buffer with zero-crossing smoothing)
+      const bufferSize = ctx.sampleRate * 10;
       const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
       const data = buffer.getChannelData(0);
       let lastOut = 0;
@@ -410,6 +410,12 @@ export class AfterHoursAudioEngine {
         const white = Math.random() * 2 - 1;
         data[i] = (lastOut + 0.02 * white) / 1.02;
         lastOut = data[i];
+      }
+      const fadeSamples = 2048;
+      for (let i = 0; i < fadeSamples; i++) {
+        const fade = 0.5 - 0.5 * Math.cos((i / fadeSamples) * Math.PI);
+        data[i] *= fade;
+        data[bufferSize - 1 - i] *= fade;
       }
       const noise = ctx.createBufferSource();
       noise.buffer = buffer;
@@ -504,18 +510,8 @@ export class AfterHoursAudioEngine {
       const el = new Audio(path);
       el.preload = 'auto';
       el.crossOrigin = 'anonymous';
-      const ctx = this.ensureContext();
-      if (ctx && this.voiceBus && typeof ctx.createMediaElementSource === 'function') {
-        try {
-          const source = ctx.createMediaElementSource(el);
-          source.connect(this.voiceBus);
-          el.volume = 1;
-        } catch {
-          el.volume = this.prefs.voiceVolume;
-        }
-      } else {
-        el.volume = this.prefs.voiceVolume;
-      }
+      el.volume = Math.min(1, Math.max(0.1, this.prefs.voiceVolume));
+      this.ensureContext();
 
       el.onerror = () => {
         this.missingAssetPaths.add(path);
