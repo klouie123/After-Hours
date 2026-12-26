@@ -9,6 +9,15 @@ import {
   type AudioManifestCounts,
 } from './audioRegistry.ts';
 
+function resolveStaticAssetUrl(rootRelativePath: string): string {
+  const clean = rootRelativePath.startsWith('/') ? rootRelativePath : `/${rootRelativePath}`;
+  const metaEnv = (import.meta as unknown as { env?: { BASE_URL?: string } } | undefined)?.env;
+  const base = typeof metaEnv?.BASE_URL === 'string' ? metaEnv.BASE_URL : '/';
+  if (!base || base === '/') return clean;
+  const trimmedBase = base.endsWith('/') ? base.slice(0, -1) : base;
+  return `${trimmedBase}${clean}`;
+}
+
 export type NarratorVoiceSource = 'human' | 'ai';
 
 export interface AudioPreferences {
@@ -136,6 +145,7 @@ export class AfterHoursAudioEngine {
   private ambientSource: AudioBufferSourceNode | null = null;
   private ambientOsc: OscillatorNode | null = null;
   private ambientHarmonicOsc: OscillatorNode | null = null;
+  private ambientOscFilter: BiquadFilterNode | null = null;
   private ambientWindGain: GainNode | null = null;
   private ambientWindFilter: BiquadFilterNode | null = null;
   private activeVoiceEl: HTMLAudioElement | null = null;
@@ -156,19 +166,60 @@ export class AfterHoursAudioEngine {
     return getAudioManifestCounts(AUDIO_ASSET_MANIFEST);
   }
 
-  public getSampleVoiceKey(language: NarratorLanguage = this.prefs.language): string | null {
-    const preferred = AUDIO_ASSET_MANIFEST.lobby_welcome;
-    if (preferred && isAudioEntryReady(preferred, language)) {
-      const preferredPath = preferred.paths[language];
-      if (preferredPath && !this.missingAssetPaths.has(preferredPath)) {
-        return preferred.audioKey;
-      }
+  public getAiManifestSummary(): AudioManifestSummary {
+    const entries = Object.keys(AUDIO_ASSET_MANIFEST);
+    let readyCount = 0;
+    let enReadyCount = 0;
+    let filReadyCount = 0;
+    for (const key of entries) {
+      const enReady = AI_READY_AUDIO_KEYS.en.has(key);
+      const filReady = AI_READY_AUDIO_KEYS.fil.has(key);
+      if (enReady) enReadyCount += 1;
+      if (filReady) filReadyCount += 1;
+      if (enReady && filReady) readyCount += 1;
     }
-    for (const entry of Object.values(AUDIO_ASSET_MANIFEST)) {
-      if (!isAudioEntryReady(entry, language)) continue;
-      const assetPath = entry.paths[language];
+    const total = entries.length;
+    const totalFiles = total * 2;
+    const readyFilesCount = enReadyCount + filReadyCount;
+    return {
+      total,
+      readyCount,
+      pendingCount: total - readyCount,
+      totalFiles,
+      readyFilesCount,
+      pendingFilesCount: totalFiles - readyFilesCount,
+      enReadyCount,
+      enTotalCount: total,
+      filReadyCount,
+      filTotalCount: total,
+    };
+  }
+
+  private resolveVoicePath(
+    audioKey: string,
+    language: NarratorLanguage,
+    voiceSource: NarratorVoiceSource = this.prefs.voiceSource
+  ): string | null {
+    const entry = AUDIO_ASSET_MANIFEST[audioKey];
+    if (!entry) return null;
+    if (voiceSource === 'ai') {
+      if (!AI_READY_AUDIO_KEYS[language].has(audioKey)) return null;
+      return resolveStaticAssetUrl(`/audio-ai/${language}/${audioKey}.mp3`);
+    }
+    if (!isAudioEntryReady(entry, language)) return null;
+    const rawPath = entry.paths[language];
+    return rawPath ? resolveStaticAssetUrl(rawPath) : null;
+  }
+
+  public getSampleVoiceKey(language: NarratorLanguage = this.prefs.language): string | null {
+    const preferredPath = this.resolveVoicePath('lobby_welcome', language);
+    if (preferredPath && !this.missingAssetPaths.has(preferredPath)) {
+      return 'lobby_welcome';
+    }
+    for (const audioKey of Object.keys(AUDIO_ASSET_MANIFEST)) {
+      const assetPath = this.resolveVoicePath(audioKey, language);
       if (assetPath && !this.missingAssetPaths.has(assetPath)) {
-        return entry.audioKey;
+        return audioKey;
       }
     }
     return null;
@@ -179,9 +230,7 @@ export class AfterHoursAudioEngine {
     language: NarratorLanguage = this.prefs.language
   ): boolean {
     if (!audioKey) return false;
-    const entry = AUDIO_ASSET_MANIFEST[audioKey];
-    if (!isAudioEntryReady(entry, language)) return false;
-    const path = entry.paths[language];
+    const path = this.resolveVoicePath(audioKey, language);
     if (!path) return false;
     return !this.missingAssetPaths.has(path);
   }
@@ -251,21 +300,21 @@ export class AfterHoursAudioEngine {
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return null;
         const ctx = new AudioCtx();
-         const limiter = ctx.createDynamicsCompressor();
-         limiter.threshold.value = 0;
-         limiter.knee.value = 0;
-         limiter.ratio.value = 1;
-         limiter.attack.value = 0.001;
-         limiter.release.value = 0.05;
-         limiter.connect(ctx.destination);
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -3;
+        limiter.knee.value = 6;
+        limiter.ratio.value = 4;
+        limiter.attack.value = 0.005;
+        limiter.release.value = 0.1;
+        limiter.connect(ctx.destination);
 
-         const voiceBus = ctx.createGain();
-         voiceBus.gain.value = this.muted || !this.prefs.voiceEnabled ? 0 : Math.min(2.5, this.prefs.voiceVolume * 2.0);
-         voiceBus.connect(limiter);
+        const voiceBus = ctx.createGain();
+        voiceBus.gain.value = this.muted || !this.prefs.voiceEnabled ? 0 : this.prefs.voiceVolume;
+        voiceBus.connect(limiter);
 
-         const sfxBus = ctx.createGain();
-         sfxBus.gain.value = this.muted || !this.prefs.sfxEnabled ? 0 : Math.min(2.5, this.prefs.sfxVolume * 2.0);
-         sfxBus.connect(limiter);
+        const sfxBus = ctx.createGain();
+        sfxBus.gain.value = this.muted || !this.prefs.sfxEnabled ? 0 : this.prefs.sfxVolume;
+        sfxBus.connect(limiter);
 
         this.ctx = ctx;
         this.masterLimiter = limiter;
@@ -282,7 +331,7 @@ export class AfterHoursAudioEngine {
   }
 
   private syncVoiceGain(): void {
-    const level = this.muted || !this.prefs.voiceEnabled ? 0 : this.prefs.voiceVolume;
+    const level = this.muted || !this.prefs.voiceEnabled ? 0 : clamp01(this.prefs.voiceVolume, 1);
     if (this.voiceBus && this.ctx) {
       try {
         this.voiceBus.gain.setTargetAtTime(level, this.ctx.currentTime, 0.04);
@@ -290,8 +339,13 @@ export class AfterHoursAudioEngine {
         // ignore
       }
     }
-    if (this.activeVoiceEl && !this.voiceBus) {
-      this.activeVoiceEl.volume = level;
+    // HTMLAudioElement is not routed through voiceBus, so always sync its volume directly.
+    if (this.activeVoiceEl) {
+      try {
+        this.activeVoiceEl.volume = level;
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -408,22 +462,30 @@ export class AfterHoursAudioEngine {
       harmonic.start();
       this.ambientOsc = osc;
       this.ambientHarmonicOsc = harmonic;
+      this.ambientOscFilter = oscFilter;
 
-      // Subtle filtered brown-noise room air (10s buffer with zero-crossing smoothing)
-      const bufferSize = ctx.sampleRate * 10;
+      // Subtle filtered brown-noise room air (10s seamlessly crossfaded loop — no audible dip)
+      const bufferSize = Math.max(4096, ctx.sampleRate * 10);
+      const crossfadeSamples = Math.min(ctx.sampleRate, Math.floor(bufferSize * 0.1));
+      const totalSamples = bufferSize + crossfadeSamples;
+      const raw = new Float32Array(totalSamples);
+      let lastOut = 0;
+      for (let i = 0; i < totalSamples; i++) {
+        const white = Math.random() * 2 - 1;
+        raw[i] = (lastOut + 0.02 * white) / 1.02;
+        lastOut = raw[i];
+      }
       const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
       const data = buffer.getChannelData(0);
-      let lastOut = 0;
       for (let i = 0; i < bufferSize; i++) {
-        const white = Math.random() * 2 - 1;
-        data[i] = (lastOut + 0.02 * white) / 1.02;
-        lastOut = data[i];
+        data[i] = raw[i];
       }
-      const fadeSamples = 2048;
-      for (let i = 0; i < fadeSamples; i++) {
-        const fade = 0.5 - 0.5 * Math.cos((i / fadeSamples) * Math.PI);
-        data[i] *= fade;
-        data[bufferSize - 1 - i] *= fade;
+      // Equal-power overlap-add crossfade from tail into head for a seamless continuous loop
+      for (let i = 0; i < crossfadeSamples; i++) {
+        const t = i / crossfadeSamples;
+        const fadeIn = Math.sin(t * Math.PI * 0.5);
+        const fadeOut = Math.cos(t * Math.PI * 0.5);
+        data[i] = raw[i] * fadeIn + raw[bufferSize + i] * fadeOut;
       }
       const noise = ctx.createBufferSource();
       noise.buffer = buffer;
@@ -444,35 +506,60 @@ export class AfterHoursAudioEngine {
 
       this.syncMixerLevels();
     } catch {
-      // Graceful fallback to silence
+      // Tear down any partially initialized nodes so ambience can retry cleanly
+      this.stopAmbience();
     }
   }
 
   public stopAmbience(): void {
     try {
       this.ambientSource?.stop();
+    } catch {
+      // ignore
+    }
+    try {
       this.ambientOsc?.stop();
+    } catch {
+      // ignore
+    }
+    try {
       this.ambientHarmonicOsc?.stop();
+    } catch {
+      // ignore
+    }
+    try {
+      this.ambientSource?.disconnect();
+      this.ambientOsc?.disconnect();
+      this.ambientHarmonicOsc?.disconnect();
+      this.ambientOscFilter?.disconnect();
+      this.ambientGain?.disconnect();
+      this.ambientWindFilter?.disconnect();
+      this.ambientWindGain?.disconnect();
     } catch {
       // ignore
     }
     this.ambientSource = null;
     this.ambientOsc = null;
     this.ambientHarmonicOsc = null;
+    this.ambientOscFilter = null;
     this.ambientGain = null;
     this.ambientWindGain = null;
     this.ambientWindFilter = null;
   }
 
   public stopVoice(): void {
-    if (!this.activeVoiceEl) return;
+    const el = this.activeVoiceEl;
+    if (!el) return;
+    this.activeVoiceEl = null;
     try {
-      this.activeVoiceEl.pause();
-      this.activeVoiceEl.src = '';
+      // Detach handlers BEFORE clearing src so stopping never triggers onerror and poisons missingAssetPaths.
+      el.onerror = null;
+      el.onended = null;
+      el.pause();
+      el.src = '';
     } catch {
       // ignore
     }
-    this.activeVoiceEl = null;
     this.syncMixerLevels();
   }
 
@@ -507,21 +594,10 @@ export class AfterHoursAudioEngine {
     }
 
     const lang = this.prefs.language;
-    const aiReadyKeys = AI_READY_AUDIO_KEYS;
-
-    let path: string;
-    if (this.prefs.voiceSource === 'ai') {
-      if (!aiReadyKeys[lang].has(audioKey)) {
-        this.playedEventIds.add(event.id);
-        return false; // AI recording missing — stay silent with captions, never fall back to human audio
-      }
-      path = `/audio-ai/${lang}/${audioKey}.mp3`;
-    } else {
-      path = entry.paths[lang];
-      if (!path || !isAudioEntryReady(entry, lang)) {
-        this.playedEventIds.add(event.id);
-        return false;
-      }
+    const path = this.resolveVoicePath(audioKey, lang, this.prefs.voiceSource);
+    if (!path) {
+      this.playedEventIds.add(event.id);
+      return false; // Missing recording (or AI clip unavailable) — stay silent with captions, never fall back to human audio
     }
 
     if (this.missingAssetPaths.has(path)) {
@@ -533,42 +609,47 @@ export class AfterHoursAudioEngine {
       this.stopVoice();
       const el = new Audio(path);
       el.preload = 'auto';
-      el.crossOrigin = 'anonymous';
-      el.volume = Math.min(1, Math.max(0.1, this.prefs.voiceVolume));
+      el.volume = clamp01(this.prefs.voiceVolume, 1);
       this.ensureContext();
 
       el.onerror = () => {
+        if (this.activeVoiceEl !== el) return;
         this.missingAssetPaths.add(path);
-        if (this.activeVoiceEl === el) {
-          this.activeVoiceEl = null;
-          this.syncMixerLevels();
-        }
+        this.activeVoiceEl = null;
+        this.syncMixerLevels();
       };
       el.onended = () => {
-        if (this.activeVoiceEl === el) {
-          this.activeVoiceEl = null;
-          this.syncMixerLevels();
-        }
+        if (this.activeVoiceEl !== el) return;
+        this.activeVoiceEl = null;
+        this.syncMixerLevels();
       };
 
       this.playedEventIds.add(event.id);
       this.activeVoiceEl = el;
       this.syncMixerLevels();
-      void el.play().catch((err: unknown) => {
-        if (this.activeVoiceEl === el) {
-          this.activeVoiceEl = null;
-          this.syncMixerLevels();
-        }
-        const name = (err as { name?: string } | null)?.name;
-        if (name === 'NotAllowedError') {
-          // Do not permanently suppress the first narrator line before user interaction
-          this.playedEventIds.delete(event.id);
-          this.blockedVoiceEvent = event;
-        } else {
-          // Invalid/unsupported/missing media — cache failure to prevent repeated retry loops
-          this.missingAssetPaths.add(path);
-        }
-      });
+      const playPromise = el.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        void playPromise.catch((err: unknown) => {
+          const isCurrent = this.activeVoiceEl === el;
+          if (isCurrent) {
+            this.activeVoiceEl = null;
+            this.syncMixerLevels();
+          }
+          const name = (err as { name?: string } | null)?.name;
+          if (name === 'AbortError' || !isCurrent) {
+            // Interrupted by stopVoice() or a newer narration clip — do not poison missingAssetPaths.
+            return;
+          }
+          if (name === 'NotAllowedError') {
+            // Do not permanently suppress the first narrator line before user interaction.
+            this.playedEventIds.delete(event.id);
+            this.blockedVoiceEvent = event;
+          } else {
+            // Invalid/unsupported/missing media — cache failure to prevent repeated retry loops.
+            this.missingAssetPaths.add(path);
+          }
+        });
+      }
       return true;
     } catch {
       this.playedEventIds.add(event.id);

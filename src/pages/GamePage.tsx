@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   EyeOff,
@@ -301,6 +301,10 @@ export function GamePage({
     setIsRoleRevealed(false);
     setRoleOverlayOpen(false);
   };
+
+  const closeChatOverlay = useCallback(() => {
+    setChatOverlayOpen(false);
+  }, []);
 
   const selectMobileStory = () => {
     closeRoleOverlay();
@@ -1370,7 +1374,7 @@ export function GamePage({
 
           <ChatBottomSheet
             open={chatOverlayOpen}
-            onClose={() => setChatOverlayOpen(false)}
+            onClose={closeChatOverlay}
             allowedChannels={state.allowedChatChannels}
             chat={state.chat}
             phase={state.phase}

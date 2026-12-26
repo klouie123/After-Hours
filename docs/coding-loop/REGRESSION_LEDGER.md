@@ -147,5 +147,15 @@
 | AI Audio Format & Decoding | `ffmpeg` decoding & `ffprobe` format inspection | **20/20 MP3 files verified** | `VERIFIED` | Mono, 44.1 kHz, ~80 kbps, loudness normalized to -16 LUFS |
 | AI Quota Documentation | Free tier rate-limit detection | **Documented at `night_whisper_4`** | `VERIFIED` | Safe pause; 26 remaining pending files tracked |
 
+---
 
+## Quick Reliability Fix Ledger (`QUICK-FIX-1` — Freshly Verified)
 
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 139 test suites passed** | `VERIFIED` | Includes 6 new suites in `tests/quickReliabilityFix.test.ts` + 6 fullscreen tests + 7 narrator tests |
+| TypeScript Check | `lint_applet` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Co-executed with `compile_applet` |
+| Applet & Production Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.06s`, `server.js` `256.0kb`) | `VERIFIED` | Clean client and server bundles |
+| Human Audio Baseline & Dist Sync | SHA-256 + `diff -rq public/audio dist/audio` | **32/32 MP3 files intact, identical in `dist/audio`** | `VERIFIED` | 16 EN + 16 FIL untouched |
+| AI Audio Archive & Dist Sync | SHA-256 + `diff -rq archive/narrator/ai-charon dist/audio-ai` | **20/20 MP3 files intact, identical in `public/audio-ai` & `dist/audio-ai`** | `VERIFIED` | Restored 8 missing runtime mirror copies verbatim |
+| Live Vercel & Physical Devices | Live `/audio-ai/` HTTP check + Android/iOS QA | **NOT RUN** | `UNKNOWN` | Local-only environment; listed in `QUICK_FIX_REPORT.md` |

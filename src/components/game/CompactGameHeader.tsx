@@ -1,6 +1,8 @@
 import { AlertTriangle, Pause, RefreshCw, SkipForward } from 'lucide-react';
 import type { ConnectionStatus } from '../../services/realtime.ts';
 import { formatDuration } from '../shared/CountdownTimer.tsx';
+import { FullscreenToggleButton } from './FullscreenToggleButton.tsx';
+import type { UseFullscreenState } from '../../hooks/useFullscreen.ts';
 
 export function CompactGameHeader({
   phaseLabel,
@@ -16,6 +18,7 @@ export function CompactGameHeader({
   canAdvance,
   advancing,
   onAdvance,
+  fullscreenStateOverride,
 }: {
   phaseLabel: string;
   dayNumber: number;
@@ -30,6 +33,7 @@ export function CompactGameHeader({
   canAdvance: boolean;
   advancing: boolean;
   onAdvance: () => void;
+  fullscreenStateOverride?: Partial<UseFullscreenState>;
 }) {
   const isLowTime = !isPaused && remainingMs !== null && remainingMs > 0 && remainingMs <= 10_000;
 
@@ -112,6 +116,8 @@ export function CompactGameHeader({
               <span className="hidden sm:inline">Next</span>
             </button>
           )}
+
+          <FullscreenToggleButton stateOverride={fullscreenStateOverride} />
         </div>
       </div>
     </header>

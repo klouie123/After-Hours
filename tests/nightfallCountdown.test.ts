@@ -59,7 +59,7 @@ export function registerNightfallCountdownTests(test: TestFn): void {
     const defaults = createDefaultSettings(6);
     assert.equal(defaults.nightIntroDurationSec, 15);
     assert.equal(defaults.nightActionDurationSec, 30);
-    assert.equal(defaults.morningDurationSec, 12);
+    assert.equal(defaults.morningDurationSec, 20);
     assert.equal(defaults.executionDurationSec, 12);
     assert.equal(defaults.roleRevealDurationSec, 18);
     assert.equal(defaults.discussionDurationSec, 120);

@@ -46,6 +46,7 @@ export function ChatPanel({
   const [uncontrolledDraft, setUncontrolledDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const activeChannel =
@@ -75,7 +76,9 @@ export function ChatPanel({
   const messages = chat[activeChannel] ?? [];
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    container.scrollTop = container.scrollHeight;
   }, [messages.length, activeChannel]);
 
   const canPostInChannel = (() => {
@@ -120,7 +123,7 @@ export function ChatPanel({
         fillHeight
           ? 'h-[calc(100dvh-14rem)] min-h-[340px] max-h-[680px]'
           : compact
-          ? 'h-[300px] sm:h-[340px]'
+          ? 'flex-1 min-h-[200px] max-h-[340px]'
           : 'h-[calc(100dvh-16rem)] min-h-[320px] max-h-[540px] md:h-[480px]'
       }`}
     >
@@ -158,7 +161,10 @@ export function ChatPanel({
       </div>
 
       {/* Messages feed */}
-      <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3 bg-[#17191F]">
+      <div
+        ref={messagesContainerRef}
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3.5 sm:p-4 space-y-3 bg-[#17191F]"
+      >
         {messages.length === 0 ? (
           <div className="h-full flex items-center justify-center text-center px-6">
             <p className="text-xs text-[#A9A9B1] leading-relaxed">

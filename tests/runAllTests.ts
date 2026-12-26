@@ -19,6 +19,8 @@ import { registerStageBMobileSkillDeckTests } from './stageBMobileSkillDeck.test
 import { registerStageCAdaptiveTargetUxTests } from './stageCAdaptiveTargetUx.test.ts';
 import { registerStageEFeatureAndVotingTests } from './stageEFeatureAndVoting.test.ts';
 import { registerReleasePrepNarratorTests } from './releasePrepNarrator.test.ts';
+import { registerHeaderFullscreenToggleTests } from './headerFullscreenToggle.test.ts';
+import { registerQuickReliabilityFixTests } from './quickReliabilityFix.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -3020,6 +3022,8 @@ registerStageBMobileSkillDeckTests(test);
 registerStageCAdaptiveTargetUxTests(test);
 registerStageEFeatureAndVotingTests(test);
 registerReleasePrepNarratorTests(test);
+registerHeaderFullscreenToggleTests(test);
+registerQuickReliabilityFixTests(test);
 
 (async () => {
   for (const item of queue) {

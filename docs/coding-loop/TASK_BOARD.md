@@ -94,3 +94,14 @@
 | **NC2-4** | Deploy runtime copies & register in `AI_READY_AUDIO_KEYS` (`audioRegistry.ts`) | AGENT 03 / 02 | NC2-3 | **COMPLETE** | In-sync bit-for-bit mirroring to `public/audio-ai/` |
 | **NC2-5** | Safe pause at quota ceiling (`night_whisper_4`), documentation & test update | AGENT 09 / 10 | NC2-4 | **COMPLETE** | 127/127 tests pass; `AI_NARRATOR_COMPLETION_AUDIT.md` authored |
 
+---
+
+## Quick Reliability Fix (**COMPLETE — VERIFIED LOCALLY**)
+
+| ID | Task | Owner | Dependencies | Status | Verification Criteria |
+| --- | --- | --- | --- | --- | --- |
+| **QF-A** | Fix AI narrator on Vercel (`vercel.json` `/audio-ai/` exclusion, 8 missing mirrors restored, `audio.ts` readiness/volume/`AbortError`/`stopVoice` fixes, honest AI UI status) | AGENT 03 | `NARRATOR-COMPLETE-2` | **COMPLETE** | 20/20 AI MP3s in `public/audio-ai/` & `dist/audio-ai/`; Human default preserved |
+| **QF-B** | Fix choppy background audio (equal-power crossfade loop, gentle limiter, node disconnect & failure cleanup) | AGENT 03 | QF-A | **COMPLETE** | Single ambient instance persists across phases; clean disconnect on stop |
+| **QF-C** | Fix mobile chat keyboard closing (`ChatBottomSheet` `onCloseRef` + `[open]` deps, `ChatPanel` container scroll + flexible compact height, memoized `closeChatOverlay`) | AGENT 06 | None | **COMPLETE** | Rerenders never steal input focus; clean close & focus restore |
+| **QF-D** | Fix Dawn phase too fast (`morningDurationSec: 12 → 20` in `roleRegistry.ts`, update `nightfallCountdown.test.ts`) | AGENT 08 | None | **COMPLETE** | Night/Discussion/Voting unchanged; server deadline/pause/reconnect preserved |
+| **QF-V** | Add `tests/quickReliabilityFix.test.ts` (6 suites), run full build/test/audio checks, author `QUICK_FIX_REPORT.md` | AGENT 09 / 10 | QF-A..QF-D | **COMPLETE** | `139/139` tests pass, `0` lint errors, clean build, audio SHA-256 intact |

@@ -21,6 +21,8 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Stage F — Final Release-Readiness Audit (CHK-F1)** | Final comprehensive read-only audit across roles, multiplayer reliability, security, responsive UI/UX, audio asset integrity, and 9 reports under `docs/stage-f/` | **COMPLETE (`CHK-F1` APPROVED)** | Unlocked Release Prep |
 | **Release Preparation & Narrator Completion (RELEASE-PREP-1)** | Release staging validation, AI Charon narrator preservation (`archive/narrator/ai-charon/`), public runtime copies (`public/audio-ai/`), player-selectable Human/AI voice source settings (Human default), 7 new test suites | **COMPLETE (verified)** | Superseded by NARRATOR-COMPLETE-2 |
 | **AI Narrator Completion Fix (NARRATOR-COMPLETE-2)** | Generation of 12 new AI Charon recordings (20 total: 10 EN, 10 FIL), bit-for-bit archive & runtime mirror, `AI_READY_AUDIO_KEYS` registration, quota pause documented at `night_whisper_4` | **COMPLETE (verified with limitations)** | **20/46 Ready, 26 Pending Quota** |
+| **Header Fullscreen Toggle** | Single fullscreen toggle button in `CompactGameHeader` using `useFullscreen` hook & Fullscreen API (`fullscreenchange` synced) + 6 tests | **COMPLETE (verified)** | Baseline in workspace |
+| **Quick Reliability Fix** | Vercel `/audio-ai/` rewrite & 8 missing runtime copies, audio engine volume/AbortError/readiness hardening, seamless crossfaded ambience & disconnect cleanup, `ChatBottomSheet` focus-trap fix & container-only scroll, Dawn `morningDurationSec: 12 → 20` + 6 tests | **COMPLETE (verified locally)** | Live Vercel & device QA pending |
 
 ---
 
@@ -32,15 +34,15 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 
 ---
 
-## Last Verified Snapshot (`NARRATOR-COMPLETE-2` Gate)
+## Last Verified Snapshot (`Quick Reliability Fix` Gate)
 Verified via local execution:
-- `npm test` (`tsx tests/runAllTests.ts`): **All 127 test suites passed**.
+- `npm test` (`tsx tests/runAllTests.ts`): **All 139 test suites passed**.
 - `npm run lint` (`tsc --noEmit`): **0 errors**.
-- `npm run build`: **Succeeded (Vite frontend + esbuild server bundle)**.
-- `32/32` protected MP3 human audio SHA-256 baseline (`16` EN, `16` FIL): intact.
-- `20/20` preserved AI Charon audio SHA-256 baseline (`10` EN, `10` FIL): verified and mirrored in `public/audio-ai/`.
+- `compile_applet` + `npm run build`: **Succeeded (`dist/` 1.06s, `server.js` 256.0kb)**.
+- `32/32` protected MP3 human audio SHA-256 baseline (`16` EN, `16` FIL): intact and identical in `dist/audio/`.
+- `20/20` preserved AI Charon audio SHA-256 baseline (`10` EN, `10` FIL): verified, mirrored in `public/audio-ai/`, and identical in `dist/audio-ai/`.
 - `26/46` AI recordings pending free-tier daily quota reset: documented in `AI_NARRATOR_COMPLETION_AUDIT.md`.
-- Real browser / Android Chrome / iOS Safari physical device testing: **Recommended via Manual Device QA Checklist**.
+- Live Vercel `/audio-ai/` serving & Android Chrome / iOS Safari physical device testing: **Pending live verification** (see `docs/quick-reliability-fix/QUICK_FIX_REPORT.md`).
 
 ---
 

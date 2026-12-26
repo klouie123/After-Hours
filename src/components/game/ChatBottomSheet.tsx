@@ -34,6 +34,8 @@ export function ChatBottomSheet({
 }) {
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -41,14 +43,18 @@ export function ChatBottomSheet({
     closeButtonRef.current?.focus();
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      previousFocusRef.current?.focus?.();
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -83,7 +89,7 @@ export function ChatBottomSheet({
         </div>
 
         {/* Internally scrolling chat panel with preserved draft/channel */}
-        <div className="min-h-0 flex-1 overflow-hidden pb-1">
+        <div className="min-h-0 flex-1 flex flex-col overflow-hidden pb-1">
           <ChatPanel
             allowedChannels={allowedChannels}
             chat={chat}

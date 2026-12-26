@@ -118,3 +118,15 @@
   - Created `docs/release-prep/AI_NARRATOR_COMPLETION_AUDIT.md` with 46-file tracking matrix.
 - **Verification Snapshot:** `npm test` (`127/127` suites passed), `npm run lint` (`0` errors), `compile_applet` clean, `32/32` human audio intact, `20/20` AI audio bit-for-bit match, production bundle clean.
 
+---
+
+## `QUICK-FIX-1` — Quick Reliability Fix Gate (**COMPLETE — VERIFIED LOCALLY**)
+- **Date:** 2026-12-26
+- **Verdict:** **PASS WITH LIMITATIONS** (Live Vercel `/audio-ai/` response headers & physical Android Chrome / iOS Safari checks pending).
+- **Scope Delivered:**
+  - **FIX A:** Restored 8 missing runtime mirror copies in `public/audio-ai/` from `archive/narrator/ai-charon/`, excluded `audio-ai/` in `vercel.json` rewrite, hardened `audio.ts` (handler detach before `src = ''`, ignore `AbortError`/stale rejections, remove unnecessary `crossOrigin = 'anonymous'`, allow volume `0` & always sync `activeVoiceEl.volume`, AI-aware `isVoiceAssetReady` / `getSampleVoiceKey` / `getAiManifestSummary`), updated `CinematicNarrator.tsx` AI status labels.
+  - **FIX B:** Seamless equal-power crossfaded brown-noise loop, gentle master limiter, full ambient node `.disconnect()` cleanup, error-safe `startAmbience()` teardown.
+  - **FIX C:** Fixed `ChatBottomSheet.tsx` focus effect (`onCloseRef`, deps `[open]`, `isConnected` restore guard), replaced `ChatPanel.tsx` `scrollIntoView` with direct container scroll + flexible compact height, memoized `closeChatOverlay` in `GamePage.tsx`.
+  - **FIX D:** Increased default `morningDurationSec` from `12`s → `20`s (`game/roles/roleRegistry.ts`), preserving Night (`30`s), Discussion (`120`s), Voting (`60`s), Nightfall (`15`s), Execution (`12`s), and server authority.
+  - Added `tests/quickReliabilityFix.test.ts` (6 suites) and `docs/quick-reliability-fix/QUICK_FIX_REPORT.md`.
+- **Verification Snapshot:** `npm test` (`139/139` suites passed), `tsc --noEmit` (`0` errors), `compile_applet` + `npm run build` (`dist/` `1.06s`, `server.js` `256.0kb`), `32/32` human audio intact & in `dist/audio`, `20/20` AI audio bit-for-bit match in `public/audio-ai` & `dist/audio-ai`.

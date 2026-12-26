@@ -14,14 +14,20 @@ import {
 import type { PublicNarratorEvent, TextSpeed } from '../../../shared/types.ts';
 import { SceneBackdrop } from '../shared/SceneBackdrop.tsx';
 import { formatDuration } from '../shared/CountdownTimer.tsx';
-import { audioEngine, type AudioManifestSummary, type AudioPreferences } from '../../services/audio.ts';
+import {
+  audioEngine,
+  type AudioManifestSummary,
+  type AudioPreferences,
+  type NarratorVoiceSource,
+} from '../../services/audio.ts';
 import { localizeNarratorEvent, type NarratorLanguage } from '../../services/narrationLocalization.ts';
 import { PixelButton } from '../ui/PixelUI.tsx';
 
 export function buildVoiceLibraryStatus(
   summary: AudioManifestSummary,
   language: NarratorLanguage,
-  currentClipReady: boolean
+  currentClipReady: boolean,
+  voiceSource: NarratorVoiceSource = 'human'
 ): {
   headline: string;
   enLine: string;
@@ -35,14 +41,25 @@ export function buildVoiceLibraryStatus(
   const localeReadyCount = language === 'fil' ? summary.filReadyCount : summary.enReadyCount;
   const currentNote =
     summary.readyFilesCount === 0
-      ? 'Voice recordings are still being prepared — captions, ambience, and SFX are active.'
+      ? voiceSource === 'ai'
+        ? 'AI Charon voice recordings are still being prepared — captions, ambience, and SFX are active.'
+        : 'Voice recordings are still being prepared — captions, ambience, and SFX are active.'
       : localeReadyCount === 0
-      ? `${languageLabel} voice recordings are still being prepared — captions, ambience, and SFX are active.`
+      ? voiceSource === 'ai'
+        ? `${languageLabel} AI Charon voice recordings are still being prepared — captions, ambience, and SFX are active.`
+        : `${languageLabel} voice recordings are still being prepared — captions, ambience, and SFX are active.`
       : currentClipReady
-      ? `${languageLabel} narrator audio is active for this line.`
+      ? voiceSource === 'ai'
+        ? `${languageLabel} AI Charon narrator audio is active for this line.`
+        : `${languageLabel} narrator audio is active for this line.`
+      : voiceSource === 'ai'
+      ? `This line has no ${languageLabel} AI Charon recording yet — synchronized captions remain active (never substituted with Human voice).`
       : `This line is awaiting a ${languageLabel} recording — synchronized captions are active.`;
   return {
-    headline: `Voice library: ${summary.readyFilesCount} / ${summary.totalFiles} recordings ready`,
+    headline:
+      voiceSource === 'ai'
+        ? `AI Charon library: ${summary.readyFilesCount} / ${summary.totalFiles} recordings ready`
+        : `Voice library: ${summary.readyFilesCount} / ${summary.totalFiles} recordings ready`,
     enLine: `English recordings available: ${summary.enReadyCount} / ${summary.enTotalCount}`,
     filLine: `Filipino recordings available: ${summary.filReadyCount} / ${summary.filTotalCount}`,
     remainingLine: `Remaining recordings: ${summary.pendingFilesCount} pending`,
@@ -96,7 +113,7 @@ export function CinematicNarrator({
   useEffect(() => audioEngine.onPreferencesChange(setAudioPrefs), []);
   useEffect(() => {
     setSampleNotice(null);
-  }, [audioPrefs.language, audioPrefs.voiceEnabled, muted]);
+  }, [audioPrefs.language, audioPrefs.voiceSource, audioPrefs.voiceEnabled, muted]);
   useEffect(() => {
     if (!fixedLayout || !showAudioMenu) return;
     const onKey = (e: KeyboardEvent) => {
@@ -146,10 +163,19 @@ export function CinematicNarrator({
 
   const audioSettingsPanel = showAudioMenu
     ? (() => {
-        const summary = audioEngine.getManifestSummary();
+        const activeVoiceSource: NarratorVoiceSource = audioPrefs.voiceSource ?? 'human';
+        const summary =
+          activeVoiceSource === 'ai'
+            ? audioEngine.getAiManifestSummary()
+            : audioEngine.getManifestSummary();
         const currentClipReady = audioEngine.isVoiceAssetReady(event.audioKey);
         const sampleKey = audioEngine.getSampleVoiceKey(audioPrefs.language);
-        const libraryStatus = buildVoiceLibraryStatus(summary, audioPrefs.language, currentClipReady);
+        const libraryStatus = buildVoiceLibraryStatus(
+          summary,
+          audioPrefs.language,
+          currentClipReady,
+          activeVoiceSource
+        );
         return (
           <div className="p-3.5 sm:p-4 rounded-[2px] bg-[#101217]/97 border-2 border-[#B58A4A] space-y-4 text-xs shadow-[0_8px_0_rgba(10,11,15,0.65)]">
             {fixedLayout && (

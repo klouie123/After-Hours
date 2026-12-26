@@ -719,7 +719,7 @@ export function createDefaultSettings(
     discussionDurationSec: 120,
     votingDurationSec: 60,
     nightActionDurationSec: 30,
-    morningDurationSec: 12,
+    morningDurationSec: 20,
     executionDurationSec: 12,
     roleRevealDurationSec: 18,
     nightIntroDurationSec: 15,
