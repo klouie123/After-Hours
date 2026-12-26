@@ -505,7 +505,7 @@ export function registerVotingVictoryTests(test: TestFn): void {
       players: [
         { id: 'ass', name: 'Assassin', avatar: 'dagger', isAlive: false },
         { id: 'help', name: 'Accomplice', avatar: 'mask', isAlive: true },
-        { id: 'exec', name: 'Executioner', avatar: 'raven', isAlive: false },
+        { id: 'exec', name: 'Executioner', avatar: 'raven', isAlive: true },
         { id: 'surv', name: 'Survivor', avatar: 'lantern', isAlive: true },
         { id: 'jok', name: 'Joker', avatar: 'mask', isAlive: false },
         { id: 'det', name: 'Detective', avatar: 'owl', isAlive: true },

@@ -25,6 +25,9 @@ function buildBotObservation(state) {
         seatIndex: Number(p.seatIndex),
         isAlive: Boolean(p.isAlive)
       };
+      if (p.eliminationReason !== void 0) {
+        entry.eliminationReason = p.eliminationReason;
+      }
       if (p.revealedRole !== void 0) {
         entry.revealedRole = p.revealedRole;
       }
@@ -45,6 +48,9 @@ function buildBotObservation(state) {
     if (typeof srcRole.usesRemaining === "number") {
       builtRole.usesRemaining = srcRole.usesRemaining;
     }
+    if (typeof srcRole.cooldownRemainingNights === "number") {
+      builtRole.cooldownRemainingNights = srcRole.cooldownRemainingNights;
+    }
     if (typeof srcRole.lastProtectedTargetId === "string") {
       builtRole.lastProtectedTargetId = srcRole.lastProtectedTargetId;
     }
@@ -53,6 +59,19 @@ function buildBotObservation(state) {
     }
     if (typeof srcRole.executionerTargetId === "string") {
       builtRole.executionerTargetId = srcRole.executionerTargetId;
+    }
+    if (Array.isArray(srcRole.executionerTargets)) {
+      builtRole.executionerTargetIds = Object.freeze(
+        srcRole.executionerTargets.map((t) => String(t.playerId))
+      );
+    }
+    if (Array.isArray(srcRole.executionerCompletedTargetIds)) {
+      builtRole.executionerCompletedTargetIds = Object.freeze(
+        srcRole.executionerCompletedTargetIds.map(String)
+      );
+    }
+    if (typeof srcRole.executionerQuota === "number") {
+      builtRole.executionerQuota = srcRole.executionerQuota;
     }
     if (srcRole.instinctCard) {
       builtRole.instinctCardId = srcRole.instinctCard.id;
@@ -298,6 +317,19 @@ function decideRoleAbility(observation, profile, rngState) {
   }
   const roleId = prompt.roleId ?? observation.privateRole?.roleId;
   const targets = prompt.eligibleTargetIds;
+  if (roleId === "assassin" && prompt.nightNumber === 1 && prompt.allowsSkip) {
+    return {
+      decision: {
+        kind: "night_action",
+        payload: {
+          promptId: prompt.promptId,
+          targetId: null,
+          skip: true
+        }
+      },
+      nextRngState: rngState
+    };
+  }
   const skipRoll = nextRng(rngState);
   let state = skipRoll.nextState;
   let skipChance = 0.15;
@@ -425,11 +457,15 @@ function decideVote(observation, profile, rngState) {
       nextRngState: state
     };
   }
-  const execTargetId = observation.privateRole?.executionerTargetId;
-  if (execTargetId && eligible.includes(execTargetId) && profile !== "random") {
+  const completedSet = new Set(observation.privateRole?.executionerCompletedTargetIds ?? []);
+  const activeExecTargets = observation.privateRole?.executionerTargetIds && observation.privateRole.executionerTargetIds.length > 0 ? observation.privateRole.executionerTargetIds.filter(
+    (id) => !completedSet.has(id) && eligible.includes(id)
+  ) : observation.privateRole?.executionerTargetId && eligible.includes(observation.privateRole.executionerTargetId) ? [observation.privateRole.executionerTargetId] : [];
+  if (activeExecTargets.length > 0 && profile !== "random") {
+    const execPick = drawIndex(state, activeExecTargets.length);
     return {
-      decision: { kind: "vote", targetId: execTargetId },
-      nextRngState: state
+      decision: { kind: "vote", targetId: activeExecTargets[execPick.index] ?? activeExecTargets[0] },
+      nextRngState: execPick.nextState
     };
   }
   const avoid = getKnownImposterIds(observation);
@@ -739,12 +775,12 @@ var ROLE_REGISTRY = {
     id: "executioner",
     name: "The Executioner",
     faction: "independent",
-    summary: "Assigned one secret mark; wins if the council votes them out.",
-    description: "A personal grudge binds you to one guest in this room. See them condemned in daylight.",
-    abilityName: "Marked Name",
-    abilityDescription: "Convince the room to vote out your assigned target during daytime voting.",
-    winCondition: "Your assigned target is eliminated by daytime vote.",
-    specialInstructions: "If your mark falls at night instead, your private contract ends without victory.",
+    summary: "Assigned a secret quota of marks; wins immediately while alive once voted out.",
+    description: "Cold grudges bind you to specific guests in this room. Condemn your full quota in daylight while keeping yourself breathing.",
+    abilityName: "Marked Ledger",
+    abilityDescription: "Your targets scale by room size (2 in 6\u20138, 3 in 9\u201315, 4 in 16\u201320). Only daytime vote eliminations advance your ledger.",
+    winCondition: "Complete your assigned quota of daytime-voted marks while you remain alive.",
+    specialInstructions: "If an active mark falls at night or via bodyguard sacrifice, a living replacement mark is assigned automatically.",
     actsAtNight: false,
     nightPriority: 999,
     canTargetSelf: false,
@@ -1093,7 +1129,7 @@ function createDefaultSettings(preset = 6, bounds) {
     morningDurationSec: 12,
     executionDurationSec: 12,
     roleRevealDurationSec: 18,
-    nightIntroDurationSec: 10,
+    nightIntroDurationSec: 15,
     narratorTextSpeed: "normal",
     revealRoleOnElimination: true,
     tieEliminatesNobody: true,
@@ -1307,10 +1343,14 @@ function resolveNight(params) {
     }
   }
   const protectedPlayerIds = /* @__PURE__ */ new Set();
+  const doctorProtectionsByTarget = /* @__PURE__ */ new Map();
   for (const action of validRoleActions.values()) {
     const rec = roles.get(action.actorId);
     if (rec?.roleId === "doctor" && action.targetId && !silencedPlayerIds.has(action.actorId)) {
       protectedPlayerIds.add(action.targetId);
+      const list = doctorProtectionsByTarget.get(action.targetId) ?? [];
+      list.push(action.actorId);
+      doctorProtectionsByTarget.set(action.targetId, list);
     }
   }
   for (const action of validInstinctActions.values()) {
@@ -1319,6 +1359,7 @@ function resolveNight(params) {
     }
   }
   const deaths = [];
+  const bodyguardInterceptedActorIds = /* @__PURE__ */ new Set();
   if (attackTargetId) {
     const guardId = bodyguardByTarget.get(attackTargetId);
     const isTargetProtected = protectedPlayerIds.has(attackTargetId);
@@ -1331,7 +1372,15 @@ function resolveNight(params) {
           message: "You were targeted in the night, yet protection kept you breathing."
         });
       }
+      for (const doctorId of doctorProtectionsByTarget.get(attackTargetId) ?? []) {
+        addPrivateEvent(doctorId, {
+          type: "protection",
+          title: "Shield Held",
+          message: doctorId === attackTargetId ? "Your medical ward held\u2014a lethal strike against you was deflected tonight." : `Your medical shield held\u2014${targetPlayer?.name ?? "your patient"} survived a targeted strike tonight.`
+        });
+      }
     } else if (guardId) {
+      bodyguardInterceptedActorIds.add(guardId);
       const guardPlayer = playerMap.get(guardId);
       const guardRec = roles.get(guardId);
       const targetPlayer = playerMap.get(attackTargetId);
@@ -1348,6 +1397,19 @@ function resolveNight(params) {
           title: "Sworn Duty Fulfilled",
           message: `You stepped in front of the strike meant for ${targetPlayer?.name ?? "your ward"}.`
         });
+      } else if (guardPlayer) {
+        addPrivateEvent(guardId, {
+          type: "protection",
+          title: "Sworn Duty Fulfilled",
+          message: `You stepped in front of the strike meant for ${targetPlayer?.name ?? "your ward"}, and medical aid kept you standing.`
+        });
+        for (const doctorId of doctorProtectionsByTarget.get(guardId) ?? []) {
+          addPrivateEvent(doctorId, {
+            type: "protection",
+            title: "Shield Held",
+            message: `Your medical shield held\u2014${guardPlayer.name} survived a lethal strike tonight.`
+          });
+        }
       }
       if (targetPlayer) {
         addPrivateEvent(targetPlayer.id, {
@@ -1453,6 +1515,7 @@ function resolveNight(params) {
     privateEventsByPlayer,
     silencedPlayerIds,
     manipulatedPlayerIds,
+    bodyguardInterceptedActorIds,
     lastNightSummaryClue,
     visitedByPlayer
   };
@@ -1646,6 +1709,11 @@ function applyResume(params) {
 }
 
 // game/engine/roleDistributor.ts
+function getExecutionerQuota(playerCount) {
+  if (playerCount <= 8) return 2;
+  if (playerCount <= 15) return 3;
+  return 4;
+}
 function shuffle(items, rng) {
   const arr = [...items];
   for (let i = arr.length - 1; i > 0; i--) {
@@ -1653,6 +1721,106 @@ function shuffle(items, rng) {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+function pickInitialExecutionerTargets(params) {
+  const { executionerId, quota, roles, playerIds, rng } = params;
+  const crewCandidates = shuffle(
+    Array.from(roles.values()).filter((r) => r.playerId !== executionerId && ROLE_REGISTRY[r.roleId].faction === "crew").map((r) => r.playerId),
+    rng
+  );
+  const nonExecFallback = shuffle(
+    playerIds.filter((id) => {
+      if (id === executionerId) return false;
+      const r = roles.get(id);
+      return !r || ROLE_REGISTRY[r.roleId].faction !== "crew" && r.roleId !== "executioner";
+    }),
+    rng
+  );
+  const anyOtherFallback = shuffle(
+    playerIds.filter((id) => id !== executionerId),
+    rng
+  );
+  const chosen = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const pool of [crewCandidates, nonExecFallback, anyOtherFallback]) {
+    for (const id of pool) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      chosen.push(id);
+      if (chosen.length >= quota) return chosen;
+    }
+  }
+  return chosen;
+}
+function replaceFallenExecutionerTargets(params) {
+  const { roles, players, eliminatedPlayerIds, rng } = params;
+  if (eliminatedPlayerIds.size === 0) return [];
+  const livingPlayerSet = new Set(players.filter((p) => p.isAlive).map((p) => p.id));
+  const replacements = [];
+  for (const rec of roles.values()) {
+    if (rec.roleId !== "executioner") continue;
+    if (!livingPlayerSet.has(rec.playerId)) continue;
+    const completed = new Set(rec.executionerCompletedTargetIds ?? []);
+    const activeIds = rec.executionerTargetIds && rec.executionerTargetIds.length > 0 ? [...rec.executionerTargetIds] : rec.executionerTargetId ? [rec.executionerTargetId] : [];
+    const quota = rec.executionerQuota ?? Math.max(1, activeIds.length);
+    if (completed.size >= quota) continue;
+    const nextActive = [];
+    const fallenToReplace = [];
+    for (const targetId of activeIds) {
+      if (completed.has(targetId)) {
+        nextActive.push(targetId);
+        continue;
+      }
+      if (eliminatedPlayerIds.has(targetId) || !livingPlayerSet.has(targetId)) {
+        fallenToReplace.push(targetId);
+      } else {
+        nextActive.push(targetId);
+      }
+    }
+    if (fallenToReplace.length === 0) continue;
+    const excluded = /* @__PURE__ */ new Set([rec.playerId, ...nextActive, ...completed]);
+    const livingCrewPool = shuffle(
+      players.filter((p) => {
+        if (!p.isAlive || excluded.has(p.id)) return false;
+        const tRec = roles.get(p.id);
+        return tRec ? ROLE_REGISTRY[tRec.roleId].faction === "crew" : false;
+      }).map((p) => p.id),
+      rng
+    );
+    const livingOtherNonExecPool = shuffle(
+      players.filter((p) => {
+        if (!p.isAlive || excluded.has(p.id)) return false;
+        const tRec = roles.get(p.id);
+        return tRec ? ROLE_REGISTRY[tRec.roleId].faction !== "crew" && tRec.roleId !== "executioner" : true;
+      }).map((p) => p.id),
+      rng
+    );
+    const livingAnyFallback = shuffle(
+      players.filter((p) => p.isAlive && !excluded.has(p.id)).map((p) => p.id),
+      rng
+    );
+    const candidateQueue = [...livingCrewPool, ...livingOtherNonExecPool, ...livingAnyFallback];
+    const usedReplacements = /* @__PURE__ */ new Set();
+    for (const fallenId of fallenToReplace) {
+      let replacementId = null;
+      for (const cand of candidateQueue) {
+        if (usedReplacements.has(cand) || excluded.has(cand)) continue;
+        replacementId = cand;
+        usedReplacements.add(cand);
+        excluded.add(cand);
+        nextActive.push(cand);
+        break;
+      }
+      replacements.push({
+        executionerId: rec.playerId,
+        replacedTargetId: fallenId,
+        replacementTargetId: replacementId
+      });
+    }
+    rec.executionerTargetIds = nextActive;
+    rec.executionerTargetId = nextActive.find((id) => !completed.has(id));
+  }
+  return replacements;
 }
 function distributeRoles(params) {
   const { playerIds, preferredCounts, allowInstinctCards, rng } = params;
@@ -1677,15 +1845,20 @@ function distributeRoles(params) {
     }
     result.set(playerId, record);
   }
-  const crewTargets = Array.from(result.values()).filter((r) => ROLE_REGISTRY[r.roleId].faction === "crew").map((r) => r.playerId);
+  const quota = getExecutionerQuota(playerIds.length);
   for (const record of result.values()) {
     if (record.roleId === "executioner") {
-      const eligible = crewTargets.filter((id) => id !== record.playerId);
-      const fallback = playerIds.filter((id) => id !== record.playerId);
-      const source = eligible.length > 0 ? eligible : fallback;
-      if (source.length > 0) {
-        record.executionerTargetId = source[Math.floor(rng() * source.length)];
-      }
+      const targets = pickInitialExecutionerTargets({
+        executionerId: record.playerId,
+        quota,
+        roles: result,
+        playerIds,
+        rng
+      });
+      record.executionerQuota = Math.max(1, Math.min(quota, targets.length || quota));
+      record.executionerTargetIds = targets;
+      record.executionerCompletedTargetIds = [];
+      record.executionerTargetId = targets[0];
     }
   }
   return result;
@@ -1697,6 +1870,8 @@ function evaluateVictory(params) {
   const independentWinners = [...params.priorIndependentWinners ?? []];
   const hasWinner = (playerId) => independentWinners.some((w) => w.playerId === playerId);
   let jokerJustWonPlayerId;
+  const executionerJustWonPlayerIds = [];
+  const executionerProgressUpdates = [];
   if (votedOutPlayerId) {
     const votedPlayer = players.find((p) => p.id === votedOutPlayerId);
     const votedRole = roles.get(votedOutPlayerId);
@@ -1711,14 +1886,32 @@ function evaluateVictory(params) {
       });
     }
     for (const p of players) {
+      if (!p.isAlive) continue;
       const rec = roles.get(p.id);
-      if (rec?.roleId === "executioner" && rec.executionerTargetId === votedOutPlayerId && !hasWinner(p.id)) {
+      if (rec?.roleId !== "executioner" || hasWinner(p.id)) continue;
+      const activeTargets = rec.executionerTargetIds && rec.executionerTargetIds.length > 0 ? rec.executionerTargetIds : rec.executionerTargetId ? [rec.executionerTargetId] : [];
+      const completed = rec.executionerCompletedTargetIds ?? [];
+      const quota = rec.executionerQuota ?? (rec.executionerTargetIds && rec.executionerTargetIds.length > 0 ? rec.executionerTargetIds.length : 1);
+      if (!activeTargets.includes(votedOutPlayerId) || completed.includes(votedOutPlayerId)) {
+        continue;
+      }
+      const nextCompletedCount = completed.length + 1;
+      const justWon = nextCompletedCount >= quota;
+      executionerProgressUpdates.push({
+        playerId: p.id,
+        eliminatedTargetId: votedOutPlayerId,
+        completedCount: nextCompletedCount,
+        quota,
+        justWon
+      });
+      if (justWon) {
+        executionerJustWonPlayerIds.push(p.id);
         independentWinners.push({
           playerId: p.id,
           playerName: p.name,
           roleId: "executioner",
           roleName: ROLE_REGISTRY.executioner.name,
-          objective: `Saw their marked target (${votedPlayer?.name ?? "target"}) voted out.`
+          objective: quota > 1 ? `Saw all ${quota} marked targets condemned by daytime council votes while surviving.` : `Saw their marked target (${votedPlayer?.name ?? "target"}) voted out.`
         });
       }
     }
@@ -1778,7 +1971,9 @@ function evaluateVictory(params) {
     winningFaction,
     reason,
     independentWinners,
-    jokerJustWonPlayerId
+    jokerJustWonPlayerId,
+    executionerJustWonPlayerIds: executionerJustWonPlayerIds.length > 0 ? executionerJustWonPlayerIds : void 0,
+    executionerProgressUpdates: executionerProgressUpdates.length > 0 ? executionerProgressUpdates : void 0
   };
 }
 function buildVictorySummary(params) {
@@ -1797,7 +1992,9 @@ function buildVictorySummary(params) {
       roleName: def.name,
       faction: def.faction,
       isAlive: p.isAlive,
-      won
+      won,
+      ...p.eliminationReason ? { eliminationReason: p.eliminationReason } : {},
+      ...p.eliminatedDay !== void 0 ? { eliminatedDay: p.eliminatedDay } : {}
     };
   });
   const winners = fullRoster.filter((r) => r.won).map((r) => ({
@@ -2242,7 +2439,11 @@ var AfterHoursGameManager = class {
       settings: room.settings,
       players: Array.from(room.players.values()).map((p) => ({ ...p })),
       displayTokenHashes: Array.from(room.displayTokenHashes),
-      roles: Array.from(room.roles.values()).map((r) => ({ ...r })),
+      roles: Array.from(room.roles.values()).map((r) => ({
+        ...r,
+        ...r.executionerTargetIds ? { executionerTargetIds: [...r.executionerTargetIds] } : {},
+        ...r.executionerCompletedTargetIds ? { executionerCompletedTargetIds: [...r.executionerCompletedTargetIds] } : {}
+      })),
       pause: { ...room.pause },
       narrator: room.narrator,
       narratorHistory: [...room.narratorHistory],
@@ -2255,7 +2456,12 @@ var AfterHoursGameManager = class {
       nightSilenceIds: Array.from(room.nightSilenceIds),
       lastNightSummaryClue: room.lastNightSummaryClue,
       votes: Array.from(room.votes.values()).map((v) => ({ ...v })),
-      lastVoteSummary: room.lastVoteSummary ? { ...room.lastVoteSummary } : void 0,
+      lastVoteSummary: room.lastVoteSummary ? {
+        ...room.lastVoteSummary,
+        ...room.lastVoteSummary.candidateResults ? {
+          candidateResults: room.lastVoteSummary.candidateResults.map((c) => ({ ...c }))
+        } : {}
+      } : void 0,
       independentWinners: room.independentWinners.map((w) => ({ ...w })),
       victory: room.victory ? { ...room.victory } : null,
       chat: {
@@ -2277,7 +2483,11 @@ var AfterHoursGameManager = class {
     }
     const roles = /* @__PURE__ */ new Map();
     for (const r of snapshot.roles) {
-      roles.set(r.playerId, { ...r });
+      roles.set(r.playerId, {
+        ...r,
+        ...r.executionerTargetIds ? { executionerTargetIds: [...r.executionerTargetIds] } : {},
+        ...r.executionerCompletedTargetIds ? { executionerCompletedTargetIds: [...r.executionerCompletedTargetIds] } : {}
+      });
     }
     const privateEvents = /* @__PURE__ */ new Map();
     for (const item of snapshot.privateEvents) {
@@ -2329,7 +2539,12 @@ var AfterHoursGameManager = class {
       nightSilenceIds: new Set(snapshot.nightSilenceIds),
       lastNightSummaryClue: snapshot.lastNightSummaryClue,
       votes,
-      lastVoteSummary: snapshot.lastVoteSummary ? { ...snapshot.lastVoteSummary } : void 0,
+      lastVoteSummary: snapshot.lastVoteSummary ? {
+        ...snapshot.lastVoteSummary,
+        ...snapshot.lastVoteSummary.candidateResults ? {
+          candidateResults: snapshot.lastVoteSummary.candidateResults.map((c) => ({ ...c }))
+        } : {}
+      } : void 0,
       independentWinners: snapshot.independentWinners.map((w) => ({ ...w })),
       victory: snapshot.victory ? { ...snapshot.victory } : null,
       chat: {
@@ -3455,6 +3670,13 @@ var AfterHoursGameManager = class {
                   error: "You cannot target a member of your own faction."
                 };
               }
+              if (room.dayNumber === 1) {
+                return {
+                  ok: false,
+                  status: 400,
+                  error: "First Night Truce: Assassin attacks are forbidden on Night 1."
+                };
+              }
             }
           }
           if (def.noConsecutiveRepeat && rec.lastProtectedTargetId === payload.targetId) {
@@ -3998,7 +4220,14 @@ var AfterHoursGameManager = class {
       (a) => a.nightNumber === room.dayNumber
     );
     const rolesForResolution = new Map(
-      Array.from(room.roles.entries()).map(([playerId, rec]) => [playerId, { ...rec }])
+      Array.from(room.roles.entries()).map(([playerId, rec]) => [
+        playerId,
+        {
+          ...rec,
+          ...rec.executionerTargetIds ? { executionerTargetIds: [...rec.executionerTargetIds] } : {},
+          ...rec.executionerCompletedTargetIds ? { executionerCompletedTargetIds: [...rec.executionerCompletedTargetIds] } : {}
+        }
+      ])
     );
     const resolution = resolveNight({
       nightNumber: room.dayNumber,
@@ -4025,6 +4254,10 @@ var AfterHoursGameManager = class {
         committedActors.add(key);
         continue;
       }
+      if (resolution.silencedPlayerIds.has(action.actorId)) {
+        committedActors.add(key);
+        continue;
+      }
       const actor = room.players.get(action.actorId);
       const rec = room.roles.get(action.actorId);
       if (!actor?.isAlive || !rec) continue;
@@ -4035,13 +4268,16 @@ var AfterHoursGameManager = class {
         if (def.targetRequirement === "dead_any" ? target.isAlive : !target.isAlive) continue;
         if (def.targetRequirement === "alive_other" && target.id === actor.id) continue;
         if (rec.roleId === "assassin") {
+          if (room.dayNumber === 1) continue;
           const targetRec = room.roles.get(target.id);
           if (targetRec && ROLE_REGISTRY[targetRec.roleId].faction === "imposter") continue;
         }
         committedActors.add(key);
         if (def.noConsecutiveRepeat) rec.lastProtectedTargetId = action.targetId;
         if (def.usesPerMatch !== void 0 && rec.usesRemaining !== void 0) {
-          rec.usesRemaining = Math.max(0, rec.usesRemaining - 1);
+          if (rec.roleId !== "bodyguard" || resolution.bodyguardInterceptedActorIds.has(action.actorId)) {
+            rec.usesRemaining = Math.max(0, rec.usesRemaining - 1);
+          }
         }
         if (def.cooldownNights) rec.lastUsedNight = room.dayNumber;
       } else if (action.actionType === "instinct_card" && !rec.instinctCardUsed) {
@@ -4051,6 +4287,7 @@ var AfterHoursGameManager = class {
     }
     room.lastNightSummaryClue = resolution.lastNightSummaryClue;
     room.nightSilenceIds = resolution.silencedPlayerIds;
+    const nightDeadIds = /* @__PURE__ */ new Set();
     for (const d of resolution.deaths) {
       const target = room.players.get(d.playerId);
       const rec = room.roles.get(d.playerId);
@@ -4058,9 +4295,30 @@ var AfterHoursGameManager = class {
       target.isAlive = false;
       target.eliminationReason = d.reason;
       target.eliminatedDay = room.dayNumber;
+      nightDeadIds.add(d.playerId);
       if (room.settings.revealRoleOnElimination && rec) {
         target.revealedRole = rec.roleId;
         target.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
+      }
+    }
+    if (nightDeadIds.size > 0) {
+      const replacements = replaceFallenExecutionerTargets({
+        roles: room.roles,
+        players: Array.from(room.players.values()).map((p) => ({ id: p.id, isAlive: p.isAlive })),
+        eliminatedPlayerIds: nightDeadIds,
+        rng: secureRandomFloat
+      });
+      for (const rep of replacements) {
+        const fallenName = room.players.get(rep.replacedTargetId)?.name ?? "Your mark";
+        const nextName = rep.replacementTargetId ? room.players.get(rep.replacementTargetId)?.name ?? "another guest" : null;
+        this.addPrivateEvent(room, rep.executionerId, {
+          id: this.nextId("pe"),
+          type: "info",
+          title: "Mark Replaced",
+          message: nextName ? `${fallenName} fell before daytime voting. Your replacement mark is ${nextName}.` : `${fallenName} fell before daytime voting, leaving no additional replacement marks available.`,
+          nightNumber: room.dayNumber,
+          timestamp: now
+        });
       }
     }
     for (const [playerId, events] of resolution.privateEventsByPlayer.entries()) {
@@ -4132,14 +4390,21 @@ var AfterHoursGameManager = class {
     room.phase = "EXECUTION";
     room.phaseStartedAt = now;
     room.phaseDeadlineAt = now + room.settings.executionDurationSec * 1e3;
-    const aliveIds = new Set(
-      Array.from(room.players.values()).filter((p) => p.isAlive).map((p) => p.id)
-    );
+    const alivePlayersAtClose = Array.from(room.players.values()).filter((p) => p.isAlive).sort((a, b) => a.seatIndex - b.seatIndex);
+    const aliveIds = new Set(alivePlayersAtClose.map((p) => p.id));
     const tally = tallyVotes({
       votes: Array.from(room.votes.values()),
       alivePlayerIds: aliveIds,
       tieEliminatesNobody: true
     });
+    const candidateResults = alivePlayersAtClose.map((p) => ({
+      playerId: p.id,
+      playerName: p.name,
+      avatar: p.avatar,
+      seatIndex: p.seatIndex,
+      votes: tally.countsByTarget.get(p.id) ?? 0,
+      isEliminated: tally.eliminatedPlayerId === p.id
+    })).sort((a, b) => b.votes - a.votes || a.seatIndex - b.seatIndex);
     let eliminatedInfo = null;
     if (tally.eliminatedPlayerId) {
       const victim = room.players.get(tally.eliminatedPlayerId);
@@ -4160,13 +4425,15 @@ var AfterHoursGameManager = class {
       }
     }
     room.lastVoteSummary = {
+      dayNumber: room.dayNumber,
       eliminatedPlayerId: tally.eliminatedPlayerId,
       eliminatedPlayerName: eliminatedInfo?.name ?? null,
       revealedRoleName: eliminatedInfo?.revealedRoleName,
       revealedFaction: eliminatedInfo?.revealedFaction,
       wasTie: tally.wasTie,
       totalVotes: tally.totalVotes,
-      abstainCount: tally.abstainCount
+      abstainCount: tally.abstainCount,
+      candidateResults
     };
     const victoryCheck = evaluateVictory({
       players: Array.from(room.players.values()),
@@ -4181,6 +4448,26 @@ var AfterHoursGameManager = class {
         type: "victory_status",
         title: "Last Laugh Achieved",
         message: "The council voted you out. You have fulfilled your independent objective.",
+        nightNumber: room.dayNumber,
+        timestamp: now
+      });
+    }
+    for (const prog of victoryCheck.executionerProgressUpdates ?? []) {
+      const execRec = room.roles.get(prog.playerId);
+      if (execRec) {
+        const completed = [...execRec.executionerCompletedTargetIds ?? []];
+        if (!completed.includes(prog.eliminatedTargetId)) {
+          completed.push(prog.eliminatedTargetId);
+        }
+        execRec.executionerCompletedTargetIds = completed;
+        const activeTargets = execRec.executionerTargetIds && execRec.executionerTargetIds.length > 0 ? execRec.executionerTargetIds : execRec.executionerTargetId ? [execRec.executionerTargetId] : [];
+        execRec.executionerTargetId = activeTargets.find((id) => !completed.includes(id));
+      }
+      this.addPrivateEvent(room, prog.playerId, {
+        id: this.nextId("pe"),
+        type: prog.justWon ? "victory_status" : "info",
+        title: prog.justWon ? "Contract Fulfilled" : `Mark Eliminated (${prog.completedCount}/${prog.quota})`,
+        message: prog.justWon ? `All ${prog.quota} marked targets have been voted out while you survived. You claim an independent victory.` : `${eliminatedInfo?.name ?? "Your marked target"} was voted out by the council (${prog.completedCount}/${prog.quota} completed).`,
         nightNumber: room.dayNumber,
         timestamp: now
       });
@@ -4207,6 +4494,7 @@ var AfterHoursGameManager = class {
       this.finalizeGameOver(room, result, now);
       return;
     }
+    room.lastVoteSummary = void 0;
     room.dayNumber += 1;
     assertTransition("VICTORY_CHECK", "NIGHT_INTRO");
     room.phase = "NIGHT_INTRO";
@@ -4286,6 +4574,19 @@ var AfterHoursGameManager = class {
       const rec = room.roles.get(player.id);
       if (rec) {
         const def = ROLE_REGISTRY[rec.roleId];
+        let cooldownRemainingNights;
+        if (def.cooldownNights) {
+          if (rec.lastUsedNight !== void 0) {
+            const isDaytime = room.phase === "MORNING_ANNOUNCEMENT" || room.phase === "DISCUSSION" || room.phase === "VOTING" || room.phase === "EXECUTION";
+            const referenceNight = isDaytime ? room.dayNumber + 1 : room.dayNumber;
+            cooldownRemainingNights = Math.max(
+              0,
+              rec.lastUsedNight + def.cooldownNights + 1 - referenceNight
+            );
+          } else {
+            cooldownRemainingNights = 0;
+          }
+        }
         privateRole = {
           roleId: rec.roleId,
           roleName: def.name,
@@ -4296,6 +4597,7 @@ var AfterHoursGameManager = class {
           winCondition: def.winCondition,
           specialInstructions: def.specialInstructions,
           usesRemaining: rec.usesRemaining,
+          cooldownRemainingNights,
           lastProtectedTargetId: rec.lastProtectedTargetId,
           silencedThisNight: room.nightSilenceIds.has(player.id),
           promotedToAssassin: rec.promotedToAssassin
@@ -4309,7 +4611,33 @@ var AfterHoursGameManager = class {
             used: rec.instinctCardUsed
           };
         }
-        if (rec.executionerTargetId) {
+        if (rec.roleId === "executioner") {
+          const completedIds = rec.executionerCompletedTargetIds ?? [];
+          const completedSet = new Set(completedIds);
+          const rawTargetIds = rec.executionerTargetIds && rec.executionerTargetIds.length > 0 ? rec.executionerTargetIds : rec.executionerTargetId ? [rec.executionerTargetId] : [];
+          const allTrackedIds = [...completedIds];
+          for (const id of rawTargetIds) {
+            if (!allTrackedIds.includes(id)) allTrackedIds.push(id);
+          }
+          const primaryId = rawTargetIds.find((id) => !completedSet.has(id)) ?? rec.executionerTargetId ?? allTrackedIds[0];
+          const quota = rec.executionerQuota ?? (rawTargetIds.length > 0 ? rawTargetIds.length : 1);
+          privateRole.executionerQuota = quota;
+          privateRole.executionerCompletedCount = completedIds.length;
+          privateRole.executionerCompletedTargetIds = [...completedIds];
+          privateRole.executionerTargets = allTrackedIds.map((targetId) => {
+            const tp = room.players.get(targetId);
+            const status = completedSet.has(targetId) ? "voted_out" : tp && !tp.isAlive ? "eliminated" : "alive";
+            return {
+              playerId: targetId,
+              playerName: tp?.name ?? "Unknown Guest",
+              status
+            };
+          });
+          if (primaryId) {
+            privateRole.executionerTargetId = primaryId;
+            privateRole.executionerTargetName = room.players.get(primaryId)?.name;
+          }
+        } else if (rec.executionerTargetId) {
           privateRole.executionerTargetId = rec.executionerTargetId;
           privateRole.executionerTargetName = room.players.get(rec.executionerTargetId)?.name;
         }
@@ -4622,19 +4950,27 @@ var SupabasePersistenceStore = class {
     );
     if (sessErr) throw new Error(`Supabase game_sessions upsert failed: ${sessErr.message}`);
     if (snapshot.roles.length > 0) {
-      const roleRows = snapshot.roles.map((r) => ({
-        session_id: snapshot.sessionId,
-        player_id: r.playerId,
-        role_id: r.roleId,
-        faction: ROLE_REGISTRY[r.roleId].faction,
-        instinct_card_id: r.instinctCardId ?? null,
-        instinct_card_used: r.instinctCardUsed,
-        executioner_target_id: r.executionerTargetId ?? null,
-        uses_remaining: r.usesRemaining ?? null,
-        last_protected_target_id: r.lastProtectedTargetId ?? null,
-        last_used_night: r.lastUsedNight ?? null,
-        promoted_to_assassin: Boolean(r.promotedToAssassin)
-      }));
+      const roleRows = snapshot.roles.map((r) => {
+        const targetIds = r.executionerTargetIds && r.executionerTargetIds.length > 0 ? r.executionerTargetIds : r.executionerTargetId ? [r.executionerTargetId] : [];
+        const completedIds = r.executionerCompletedTargetIds ?? [];
+        const primaryTarget = r.executionerTargetId ?? targetIds[0] ?? null;
+        return {
+          session_id: snapshot.sessionId,
+          player_id: r.playerId,
+          role_id: r.roleId,
+          faction: ROLE_REGISTRY[r.roleId].faction,
+          instinct_card_id: r.instinctCardId ?? null,
+          instinct_card_used: r.instinctCardUsed,
+          executioner_target_id: primaryTarget,
+          executioner_target_ids: targetIds,
+          executioner_eliminated_target_ids: completedIds,
+          executioner_quota: r.executionerQuota ?? null,
+          uses_remaining: r.usesRemaining ?? null,
+          last_protected_target_id: r.lastProtectedTargetId ?? null,
+          last_used_night: r.lastUsedNight ?? null,
+          promoted_to_assassin: Boolean(r.promotedToAssassin)
+        };
+      });
       const { error: roleErr } = await this.client.from("player_roles").upsert(roleRows, { onConflict: "session_id,player_id" });
       if (roleErr) throw new Error(`Supabase player_roles upsert failed: ${roleErr.message}`);
     }
@@ -4684,7 +5020,13 @@ var SupabasePersistenceStore = class {
       const { error: effErr } = await this.client.from("player_effects").insert(effectRows);
       if (effErr) throw new Error(`Supabase player_effects insert failed: ${effErr.message}`);
     }
-    if (snapshot.votes.length > 0) {
+    if (snapshot.phase === "EXECUTION" && snapshot.lastVoteSummary) {
+      const purgeDay = snapshot.lastVoteSummary.dayNumber ?? snapshot.dayNumber;
+      const { error: votePurgeErr } = await this.client.from("votes").delete().eq("session_id", snapshot.sessionId).eq("day_number", purgeDay);
+      if (votePurgeErr) {
+        throw new Error(`Supabase votes purge failed: ${votePurgeErr.message}`);
+      }
+    } else if (snapshot.votes.length > 0) {
       const voteRows = snapshot.votes.map((v) => ({
         session_id: snapshot.sessionId,
         day_number: snapshot.dayNumber,
@@ -4899,17 +5241,24 @@ var SupabasePersistenceStore = class {
         isQaBotMatch,
         players,
         displayTokenHashes: (dispRes.data ?? []).map((d) => String(d.token_hash)),
-        roles: (rolesRes.data ?? []).map((role) => ({
-          playerId: String(role.player_id),
-          roleId: String(role.role_id),
-          instinctCardId: role.instinct_card_id ?? void 0,
-          instinctCardUsed: Boolean(role.instinct_card_used),
-          executionerTargetId: role.executioner_target_id ? String(role.executioner_target_id) : void 0,
-          usesRemaining: typeof role.uses_remaining === "number" ? role.uses_remaining : void 0,
-          lastProtectedTargetId: role.last_protected_target_id ? String(role.last_protected_target_id) : void 0,
-          lastUsedNight: typeof role.last_used_night === "number" ? role.last_used_night : void 0,
-          promotedToAssassin: Boolean(role.promoted_to_assassin)
-        })),
+        roles: (rolesRes.data ?? []).map((role) => {
+          const targetIds = Array.isArray(role.executioner_target_ids) ? role.executioner_target_ids.map(String) : role.executioner_target_id ? [String(role.executioner_target_id)] : void 0;
+          const completedIds = Array.isArray(role.executioner_eliminated_target_ids) ? role.executioner_eliminated_target_ids.map(String) : void 0;
+          return {
+            playerId: String(role.player_id),
+            roleId: String(role.role_id),
+            instinctCardId: role.instinct_card_id ?? void 0,
+            instinctCardUsed: Boolean(role.instinct_card_used),
+            executionerTargetId: role.executioner_target_id ? String(role.executioner_target_id) : targetIds?.[0],
+            executionerTargetIds: targetIds,
+            executionerCompletedTargetIds: completedIds,
+            executionerQuota: typeof role.executioner_quota === "number" ? role.executioner_quota : void 0,
+            usesRemaining: typeof role.uses_remaining === "number" ? role.uses_remaining : void 0,
+            lastProtectedTargetId: role.last_protected_target_id ? String(role.last_protected_target_id) : void 0,
+            lastUsedNight: typeof role.last_used_night === "number" ? role.last_used_night : void 0,
+            promotedToAssassin: Boolean(role.promoted_to_assassin)
+          };
+        }),
         pause: {
           isPaused: Boolean(sess.is_paused),
           pausedByPlayerId: sess.paused_by_player_id ? String(sess.paused_by_player_id) : null,
@@ -5121,7 +5470,11 @@ var InMemoryPersistenceStore = class {
     this.failNextDelete = shouldFail;
   }
   async saveRoomSnapshot(snapshot) {
-    this.rooms.set(snapshot.id, clone(snapshot));
+    const persisted = clone(snapshot);
+    if (persisted.phase === "EXECUTION" && persisted.lastVoteSummary) {
+      persisted.votes = [];
+    }
+    this.rooms.set(snapshot.id, persisted);
   }
   async loadActiveRoomSnapshots() {
     const out = [];

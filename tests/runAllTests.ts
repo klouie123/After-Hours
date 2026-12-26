@@ -12,6 +12,13 @@ import { registerAutoBalanceAudioTests } from './autoBalanceAudio.test.ts';
 import { registerVotingVictoryTests } from './votingVictory.test.ts';
 import { registerImposterIntelligenceTests } from './imposterIntelligence.test.ts';
 import { registerFlexibleNightActionsTests } from './flexibleNightActions.test.ts';
+import { registerPhaseDeadlineReconcilerTests } from './phaseDeadlineReconciler.test.ts';
+import { registerNightfallCountdownTests } from './nightfallCountdown.test.ts';
+import { registerStageAMobileShellTests } from './stageAMobileShell.test.ts';
+import { registerStageBMobileSkillDeckTests } from './stageBMobileSkillDeck.test.ts';
+import { registerStageCAdaptiveTargetUxTests } from './stageCAdaptiveTargetUx.test.ts';
+import { registerStageEFeatureAndVotingTests } from './stageEFeatureAndVoting.test.ts';
+import { registerReleasePrepNarratorTests } from './releasePrepNarrator.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -470,8 +477,10 @@ test('Active match survives simulated server restart with tokens, secret roles, 
     true
   );
 
-  // Submit active night action with idempotency key
-  const activeStep = room.nightQueue[room.nightQueueIndex];
+  // Submit active night action with idempotency key (excluding Night 1 Assassin Truce step)
+  const activeStep =
+    room.nightQueue.find((q) => room.roles.get(q.actorId)?.roleId !== 'assassin') ??
+    room.nightQueue[room.nightQueueIndex];
   assert.ok(activeStep, 'Night queue must have at least one active step');
   const activeActor = room.players.get(activeStep.actorId)!;
   const activeTarget = Array.from(room.players.values()).find((p) => p.id !== activeActor.id && p.isAlive)!;
@@ -942,7 +951,9 @@ test('Simultaneous pause/resume and player action races enforce optimistic locki
   gm.tick(room.phaseDeadlineAt! + 10);
   assert.equal(room.phase, 'NIGHT_ACTIONS');
 
-  const active = room.nightQueue[room.nightQueueIndex];
+  const active =
+    room.nightQueue.find((q) => room.roles.get(q.actorId)?.roleId !== 'assassin') ??
+    room.nightQueue[room.nightQueueIndex];
   const actor = room.players.get(active.actorId)!;
   const bystander = Array.from(room.players.values()).find((p) => p.id !== actor.id)!;
   const target = Array.from(room.players.values()).find((p) => p.id !== actor.id && p.isAlive)!;
@@ -1329,11 +1340,13 @@ test('Responsive viewport contract checks across mobile portrait/landscape, tabl
   assert.equal(css.includes('overflow-x: hidden'), true);
 
   const gamePage = fs.readFileSync('src/pages/GamePage.tsx', 'utf8');
-  assert.equal(gamePage.includes('min-h-[100dvh]'), true);
-  assert.equal(gamePage.includes('pb-mobile-nav'), true);
-  assert.equal(gamePage.includes('md:grid-cols-12'), true, 'Tablet 2-column grid required');
-  assert.equal(gamePage.includes('xl:col-span-8'), true, 'Desktop wide workspace ratio required');
-  assert.equal(gamePage.includes('md:hidden fixed bottom-0'), true, 'Mobile thumb bottom nav required');
+  const gameShell = fs.readFileSync('src/components/game/GameViewportShell.tsx', 'utf8');
+  const bottomDock = fs.readFileSync('src/components/game/BottomGameDock.tsx', 'utf8');
+  assert.equal(gameShell.includes('h-[100dvh]'), true, 'Fixed mobile 100dvh shell required');
+  assert.equal(gameShell.includes('overflow-hidden'), true, 'Fixed mobile shell must avoid document scroll');
+  assert.equal(gameShell.includes('grid-cols-12'), true, 'Tablet 2-column grid required');
+  assert.equal(gameShell.includes('xl:col-span-8'), true, 'Desktop wide workspace ratio required');
+  assert.equal(bottomDock.includes('md:hidden') && bottomDock.includes('pb-safe'), true, 'Mobile thumb bottom dock with safe-area required');
   assert.equal(gamePage.includes('setIsRoleRevealed(false)'), true, 'Role auto-conceal privacy preserved');
 
   const lobbyPage = fs.readFileSync('src/pages/LobbyPage.tsx', 'utf8');
@@ -2300,6 +2313,7 @@ test('Night action reliability regression: no-target null payloads, actor/prompt
   // Helper to configure a deterministic crew_member with a specific no-target instinct card as active actor
   const prepareInstinctPrompt = (cardId: 'last_witness' | 'self_defense') => {
     const { gm, room } = createStartedRoom();
+    room.dayNumber = 2;
     const crewEntry = Array.from(room.roles.entries()).find(([, r]) => r.roleId === 'crew_member')!;
     const actor = room.players.get(crewEntry[0])!;
     crewEntry[1].instinctCardId = cardId;
@@ -2999,6 +3013,13 @@ registerAutoBalanceAudioTests(test);
 registerVotingVictoryTests(test);
 registerImposterIntelligenceTests(test);
 registerFlexibleNightActionsTests(test);
+registerPhaseDeadlineReconcilerTests(test);
+registerNightfallCountdownTests(test);
+registerStageAMobileShellTests(test);
+registerStageBMobileSkillDeckTests(test);
+registerStageCAdaptiveTargetUxTests(test);
+registerStageEFeatureAndVotingTests(test);
+registerReleasePrepNarratorTests(test);
 
 (async () => {
   for (const item of queue) {

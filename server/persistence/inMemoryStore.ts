@@ -49,7 +49,11 @@ export class InMemoryPersistenceStore implements PersistenceRepository {
   }
 
   public async saveRoomSnapshot(snapshot: PersistedRoomSnapshot): Promise<void> {
-    this.rooms.set(snapshot.id, clone(snapshot));
+    const persisted = clone(snapshot);
+    if (persisted.phase === 'EXECUTION' && persisted.lastVoteSummary) {
+      persisted.votes = [];
+    }
+    this.rooms.set(snapshot.id, persisted);
   }
 
   public async loadActiveRoomSnapshots(): Promise<PersistedRoomSnapshot[]> {

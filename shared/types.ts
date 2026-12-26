@@ -166,6 +166,14 @@ export interface PrivateRolePayload {
   /** Executioner only */
   executionerTargetId?: string;
   executionerTargetName?: string;
+  executionerQuota?: number;
+  executionerCompletedCount?: number;
+  executionerCompletedTargetIds?: string[];
+  executionerTargets?: Array<{
+    playerId: string;
+    playerName: string;
+    status: 'alive' | 'voted_out' | 'replaced' | 'eliminated';
+  }>;
   /** Living imposters only — fellow imposters */
   fellowImposters?: Array<{
     id: string;
@@ -176,6 +184,8 @@ export interface PrivateRolePayload {
     isAlive: boolean;
   }>;
   usesRemaining?: number;
+  /** Authoritative server-computed recharge nights remaining (e.g. Sheriff cooldown) */
+  cooldownRemainingNights?: number;
   lastProtectedTargetId?: string;
   /** If player is silenced this night */
   silencedThisNight?: boolean;
@@ -270,6 +280,15 @@ export interface PauseStateDTO {
   initiatorConnected: boolean;
 }
 
+export interface CandidateVoteResultDTO {
+  playerId: string;
+  playerName: string;
+  avatar: AvatarId;
+  seatIndex: number;
+  votes: number;
+  isEliminated: boolean;
+}
+
 export interface VoteStatusDTO {
   votingOpen: boolean;
   myVoteTargetId: string | null; // null = abstain or not voted
@@ -280,6 +299,7 @@ export interface VoteStatusDTO {
   voteWeight: number;
   /** Only populated after VOTING closes during EXECUTION/GAME_OVER */
   tallySummary?: {
+    dayNumber?: number;
     eliminatedPlayerId: string | null;
     eliminatedPlayerName: string | null;
     revealedRoleName?: string;
@@ -287,6 +307,7 @@ export interface VoteStatusDTO {
     wasTie: boolean;
     totalVotes: number;
     abstainCount: number;
+    candidateResults?: CandidateVoteResultDTO[];
   };
 }
 
@@ -317,6 +338,8 @@ export interface VictorySummaryDTO {
     faction: Faction;
     isAlive: boolean;
     won: boolean;
+    eliminationReason?: 'night_attack' | 'day_vote' | 'bodyguard_sacrifice';
+    eliminatedDay?: number;
   }>;
   endedAt: number;
   totalDays: number;

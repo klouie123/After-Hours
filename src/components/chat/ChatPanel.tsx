@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Send, Lock } from 'lucide-react';
 import type { ChatChannel, ChatMessageDTO, GamePhase, PublicPlayer } from '../../../shared/types.ts';
 import { AvatarGlyph } from '../shared/AvatarGlyph.tsx';
+import { PixelButton, PixelNotice, PixelPanel } from '../ui/PixelUI.tsx';
 
 const CHANNEL_LABELS: Record<ChatChannel, string> = {
   lobby: 'Lobby',
@@ -20,6 +21,10 @@ export function ChatPanel({
   onSend,
   compact = false,
   fillHeight = false,
+  activeChannel: controlledChannel,
+  onActiveChannelChange,
+  draft: controlledDraft,
+  onDraftChange,
 }: {
   allowedChannels: ChatChannel[];
   chat: Record<ChatChannel, ChatMessageDTO[]>;
@@ -30,12 +35,36 @@ export function ChatPanel({
   onSend: (channel: ChatChannel, body: string) => Promise<void>;
   compact?: boolean;
   fillHeight?: boolean;
+  activeChannel?: ChatChannel;
+  onActiveChannelChange?: (channel: ChatChannel) => void;
+  draft?: string;
+  onDraftChange?: (draft: string) => void;
 }) {
-  const [activeChannel, setActiveChannel] = useState<ChatChannel>(allowedChannels[0] ?? 'public');
-  const [draft, setDraft] = useState('');
+  const [uncontrolledChannel, setUncontrolledChannel] = useState<ChatChannel>(
+    allowedChannels[0] ?? 'public'
+  );
+  const [uncontrolledDraft, setUncontrolledDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const activeChannel =
+    controlledChannel !== undefined && allowedChannels.includes(controlledChannel)
+      ? controlledChannel
+      : allowedChannels.includes(uncontrolledChannel)
+      ? uncontrolledChannel
+      : allowedChannels[0] ?? 'public';
+
+  const setActiveChannel = (next: ChatChannel) => {
+    setUncontrolledChannel(next);
+    onActiveChannelChange?.(next);
+  };
+
+  const draft = controlledDraft !== undefined ? controlledDraft : uncontrolledDraft;
+  const setDraft = (next: string) => {
+    setUncontrolledDraft(next);
+    onDraftChange?.(next);
+  };
 
   useEffect(() => {
     if (!allowedChannels.includes(activeChannel)) {
@@ -85,8 +114,9 @@ export function ChatPanel({
   };
 
   return (
-    <div
-      className={`flex flex-col bg-[#121216] border border-white/10 rounded-2xl overflow-hidden ${
+    <PixelPanel
+      tone="deep"
+      className={`flex flex-col overflow-hidden ${
         fillHeight
           ? 'h-[calc(100dvh-14rem)] min-h-[340px] max-h-[680px]'
           : compact
@@ -95,7 +125,11 @@ export function ChatPanel({
       }`}
     >
       {/* Segmented interactive channel tabs */}
-      <div className="flex items-center gap-1 p-2 border-b border-white/10 bg-[#18181D] overflow-x-auto">
+      <div
+        className="flex items-center gap-1 p-1.5 border-b-2 border-[#3C3D48] bg-[#292A31] overflow-x-auto shrink-0"
+        role="tablist"
+        aria-label="Chat channels"
+      >
         {allowedChannels.map((channel) => {
           const active = channel === activeChannel;
           const isPrivate = channel === 'imposter' || channel === 'ghost';
@@ -103,18 +137,20 @@ export function ChatPanel({
             <button
               key={channel}
               type="button"
+              role="tab"
+              aria-selected={active}
               onClick={() => setActiveChannel(channel)}
-              className={`flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`flex items-center gap-1.5 px-3 py-2 min-h-[44px] sm:min-h-[38px] rounded-[2px] border-2 font-pixel text-[10px] uppercase transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? channel === 'imposter'
-                    ? 'bg-[#8B2635]/30 text-[#F0EDE6]'
+                    ? 'bg-[#3B2226] border-[#8F353B] text-[#F4ECDA]'
                     : channel === 'ghost'
-                    ? 'bg-white/10 text-[#F0EDE6]'
-                    : 'bg-[#C9A45C]/20 text-[#DFD0AE]'
-                  : 'text-[#9B968B] hover:text-[#F0EDE6]'
+                    ? 'bg-[#34343D] border-[#636373] text-[#F4ECDA]'
+                    : 'bg-[#3A3022] border-[#B58A4A] text-[#F4ECDA]'
+                  : 'border-transparent text-[#A9A9B1] hover:text-[#F4ECDA]'
               }`}
             >
-              {isPrivate && <Lock className="w-3 h-3" />}
+              {isPrivate && <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />}
               <span>{CHANNEL_LABELS[channel]}</span>
             </button>
           );
@@ -122,10 +158,10 @@ export function ChatPanel({
       </div>
 
       {/* Messages feed */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-3">
+      <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3 bg-[#17191F]">
         {messages.length === 0 ? (
           <div className="h-full flex items-center justify-center text-center px-6">
-            <p className="text-xs text-[#6F6B63] leading-relaxed">
+            <p className="text-xs text-[#A9A9B1] leading-relaxed">
               {activeChannel === 'imposter'
                 ? 'Private channel visible only to living Imposters.'
                 : activeChannel === 'ghost'
@@ -141,19 +177,19 @@ export function ChatPanel({
             if (msg.isSystem) {
               return (
                 <div key={msg.id} className="text-center py-1">
-                  <span className="text-xs text-[#6F6B63] italic">{msg.body}</span>
+                  <span className="font-mono text-xs text-[#A9A9B1] italic">{msg.body}</span>
                 </div>
               );
             }
             return (
               <div key={msg.id} className={`flex gap-2.5 ${isMine ? 'flex-row-reverse' : ''}`}>
-                <span className="w-7 h-7 rounded-full bg-white/5 border border-white/10 flex items-center justify-center shrink-0 text-[#DFD0AE] mt-0.5">
+                <span className="w-7 h-7 rounded-[2px] bg-[#292A31] border border-[#464652] flex items-center justify-center shrink-0 text-[#D7B273] mt-0.5">
                   <AvatarGlyph avatar={msg.senderAvatar} className="w-3.5 h-3.5" />
                 </span>
                 <div className={`max-w-[78%] space-y-0.5 ${isMine ? 'items-end flex flex-col' : ''}`}>
-                  <div className="flex items-center gap-2 text-[11px] text-[#9B968B]">
-                    <span className="font-medium text-[#CFCAC0]">{msg.senderName}</span>
-                    <span className="tabular-nums text-[#6F6B63]">
+                  <div className="flex items-center gap-2 text-[11px] text-[#A9A9B1]">
+                    <span className="font-semibold text-[#E8D9B7]">{msg.senderName}</span>
+                    <span className="font-mono tabular-nums text-[#94949F]">
                       {new Date(msg.timestamp).toLocaleTimeString([], {
                         hour: '2-digit',
                         minute: '2-digit',
@@ -161,12 +197,12 @@ export function ChatPanel({
                     </span>
                   </div>
                   <div
-                    className={`rounded-xl px-3.5 py-2 text-sm leading-relaxed break-words ${
+                    className={`rounded-[2px] px-3 py-2 text-sm leading-relaxed break-words border-2 ${
                       isMine
-                        ? 'bg-[#C9A45C]/18 text-[#F0EDE6] border border-[#C9A45C]/25'
+                        ? 'bg-[#342C20] text-[#F4ECDA] border-[#B58A4A]/70'
                         : activeChannel === 'imposter'
-                        ? 'bg-[#8B2635]/20 text-[#F0EDE6] border border-[#8B2635]/30'
-                        : 'bg-[#18181D] text-[#E5E0D5] border border-white/8'
+                        ? 'bg-[#352126] text-[#F4ECDA] border-[#8F353B]/75'
+                        : 'bg-[#292A31] text-[#E8D9B7] border-[#464652]'
                     }`}
                   >
                     {msg.body}
@@ -180,8 +216,8 @@ export function ChatPanel({
       </div>
 
       {/* Input (16px on mobile prevents iOS Safari auto-zoom on focus) */}
-      <form onSubmit={handleSubmit} className="p-2.5 border-t border-white/10 bg-[#18181D] shrink-0">
-        {error && <p className="text-xs text-[#E06C7C] mb-1.5 px-1">{error}</p>}
+      <form onSubmit={handleSubmit} className="p-2.5 border-t-2 border-[#3C3D48] bg-[#292A31] shrink-0 space-y-2">
+        {error && <PixelNotice tone="error">{error}</PixelNotice>}
         <div className="flex items-center gap-2">
           <input
             type="text"
@@ -199,18 +235,20 @@ export function ChatPanel({
                 ? 'Public chat sleeps during night'
                 : 'Read-only in this channel'
             }
-            className="flex-1 min-w-0 min-h-[44px] rounded-lg bg-[#121216] border border-white/10 px-3 text-base sm:text-sm text-[#F0EDE6] placeholder:text-[#6F6B63] focus:outline-none focus:border-[#C9A45C] disabled:opacity-50"
+            className="flex-1 min-w-0 min-h-[44px] rounded-[2px] bg-[#17191F] border-2 border-[#464652] px-3 text-base sm:text-sm text-[#F4ECDA] placeholder:text-[#94949F] focus:border-[#D7B273] disabled:opacity-50"
           />
-          <button
+          <PixelButton
             type="submit"
+            variant="primary"
+            size="md"
             disabled={!canPostInChannel || !draft.trim() || sending}
-            className="min-w-[44px] min-h-[44px] px-3 rounded-lg bg-[#C9A45C] text-[#0A0A0C] flex items-center justify-center hover:bg-[#DFD0AE] disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+            className="min-w-[44px] px-3 shrink-0"
             aria-label="Send message"
           >
-            <Send className="w-4 h-4" />
-          </button>
+            <Send className="w-4 h-4" aria-hidden="true" />
+          </PixelButton>
         </div>
       </form>
-    </div>
+    </PixelPanel>
   );
 }

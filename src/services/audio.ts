@@ -1,6 +1,7 @@
 import type { GamePhase, PublicNarratorEvent } from '../../shared/types.ts';
 import type { NarratorLanguage } from './narrationLocalization.ts';
 import {
+  AI_READY_AUDIO_KEYS,
   AUDIO_ASSET_MANIFEST,
   getAudioManifestCounts,
   isAudioEntryReady,
@@ -8,8 +9,11 @@ import {
   type AudioManifestCounts,
 } from './audioRegistry.ts';
 
+export type NarratorVoiceSource = 'human' | 'ai';
+
 export interface AudioPreferences {
   language: NarratorLanguage;
+  voiceSource: NarratorVoiceSource;
   voiceEnabled: boolean;
   ambienceEnabled: boolean;
   sfxEnabled: boolean;
@@ -22,6 +26,7 @@ const PREFS_STORAGE_KEY = 'ah_audio_prefs_v1';
 
 export const DEFAULT_AUDIO_PREFS: AudioPreferences = {
   language: 'en',
+  voiceSource: 'human', // Human Narrator is DEFAULT
   voiceEnabled: true,
   ambienceEnabled: true,
   sfxEnabled: true,
@@ -79,6 +84,7 @@ function loadPrefs(): AudioPreferences {
     const parsed = JSON.parse(raw) as Partial<AudioPreferences>;
     return {
       language: parsed.language === 'fil' ? 'fil' : 'en',
+      voiceSource: parsed.voiceSource === 'ai' ? 'ai' : 'human',
       voiceEnabled:
         typeof parsed.voiceEnabled === 'boolean'
           ? parsed.voiceEnabled
@@ -193,6 +199,8 @@ export class AfterHoursAudioEngine {
     const next: AudioPreferences = {
       language:
         patch.language === 'fil' ? 'fil' : patch.language === 'en' ? 'en' : this.prefs.language,
+      voiceSource:
+        patch.voiceSource === 'ai' ? 'ai' : patch.voiceSource === 'human' ? 'human' : this.prefs.voiceSource,
       voiceEnabled:
         typeof patch.voiceEnabled === 'boolean' ? patch.voiceEnabled : this.prefs.voiceEnabled,
       ambienceEnabled:
@@ -498,9 +506,25 @@ export class AfterHoursAudioEngine {
       return false;
     }
 
-    const path = entry.paths[this.prefs.language];
-    if (!path || !isAudioEntryReady(entry, this.prefs.language) || this.missingAssetPaths.has(path)) {
-      // Asset not yet supplied or failed to load — stay silent with synchronized captions rather than cross-language fallback, 404 retry loops, or robotic TTS.
+    const lang = this.prefs.language;
+    const aiReadyKeys = AI_READY_AUDIO_KEYS;
+
+    let path: string;
+    if (this.prefs.voiceSource === 'ai') {
+      if (!aiReadyKeys[lang].has(audioKey)) {
+        this.playedEventIds.add(event.id);
+        return false; // AI recording missing — stay silent with captions, never fall back to human audio
+      }
+      path = `/audio-ai/${lang}/${audioKey}.mp3`;
+    } else {
+      path = entry.paths[lang];
+      if (!path || !isAudioEntryReady(entry, lang)) {
+        this.playedEventIds.add(event.id);
+        return false;
+      }
+    }
+
+    if (this.missingAssetPaths.has(path)) {
       this.playedEventIds.add(event.id);
       return false;
     }

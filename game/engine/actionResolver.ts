@@ -34,6 +34,7 @@ export interface NightResolutionOutput {
   privateEventsByPlayer: Map<string, PrivateEvent[]>;
   silencedPlayerIds: Set<string>;
   manipulatedPlayerIds: Set<string>;
+  bodyguardInterceptedActorIds: Set<string>;
   lastNightSummaryClue: string;
   visitedByPlayer: Map<string, boolean>;
 }
@@ -204,10 +205,14 @@ export function resolveNight(params: {
 
   // Step 6: Collect Doctor protections & Self Defense Instinct Card
   const protectedPlayerIds = new Set<string>();
+  const doctorProtectionsByTarget = new Map<string, string[]>();
   for (const action of validRoleActions.values()) {
     const rec = roles.get(action.actorId);
     if (rec?.roleId === 'doctor' && action.targetId && !silencedPlayerIds.has(action.actorId)) {
       protectedPlayerIds.add(action.targetId);
+      const list = doctorProtectionsByTarget.get(action.targetId) ?? [];
+      list.push(action.actorId);
+      doctorProtectionsByTarget.set(action.targetId, list);
     }
   }
   for (const action of validInstinctActions.values()) {
@@ -218,6 +223,7 @@ export function resolveNight(params: {
 
   // Step 7: Determine deaths
   const deaths: NightDeath[] = [];
+  const bodyguardInterceptedActorIds = new Set<string>();
   if (attackTargetId) {
     const guardId = bodyguardByTarget.get(attackTargetId);
     const isTargetProtected = protectedPlayerIds.has(attackTargetId);
@@ -232,8 +238,20 @@ export function resolveNight(params: {
           message: 'You were targeted in the night, yet protection kept you breathing.',
         });
       }
+      // Notify only protecting Doctor(s) with private Shield Held confirmation (never naming the attacker)
+      for (const doctorId of doctorProtectionsByTarget.get(attackTargetId) ?? []) {
+        addPrivateEvent(doctorId, {
+          type: 'protection',
+          title: 'Shield Held',
+          message:
+            doctorId === attackTargetId
+              ? 'Your medical ward held—a lethal strike against you was deflected tonight.'
+              : `Your medical shield held—${targetPlayer?.name ?? 'your patient'} survived a targeted strike tonight.`,
+        });
+      }
     } else if (guardId) {
-      // Bodyguard intercepts the strike
+      // Bodyguard actually intercepts the strike meant for attackTargetId
+      bodyguardInterceptedActorIds.add(guardId);
       const guardPlayer = playerMap.get(guardId);
       const guardRec = roles.get(guardId);
       const targetPlayer = playerMap.get(attackTargetId);
@@ -250,6 +268,20 @@ export function resolveNight(params: {
           title: 'Sworn Duty Fulfilled',
           message: `You stepped in front of the strike meant for ${targetPlayer?.name ?? 'your ward'}.`,
         });
+      } else if (guardPlayer) {
+        // Doctor protected the Bodyguard during their interception
+        addPrivateEvent(guardId, {
+          type: 'protection',
+          title: 'Sworn Duty Fulfilled',
+          message: `You stepped in front of the strike meant for ${targetPlayer?.name ?? 'your ward'}, and medical aid kept you standing.`,
+        });
+        for (const doctorId of doctorProtectionsByTarget.get(guardId) ?? []) {
+          addPrivateEvent(doctorId, {
+            type: 'protection',
+            title: 'Shield Held',
+            message: `Your medical shield held—${guardPlayer.name} survived a lethal strike tonight.`,
+          });
+        }
       }
       if (targetPlayer) {
         addPrivateEvent(targetPlayer.id, {
@@ -385,6 +417,7 @@ export function resolveNight(params: {
     privateEventsByPlayer,
     silencedPlayerIds,
     manipulatedPlayerIds,
+    bodyguardInterceptedActorIds,
     lastNightSummaryClue,
     visitedByPlayer,
   };

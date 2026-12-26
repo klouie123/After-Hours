@@ -4,6 +4,7 @@ import { Eye, EyeOff, Shield, Flame, Compass, Info, Sparkles } from 'lucide-reac
 import type { PrivateRolePayload } from '../../../shared/types.ts';
 import { SCENE_IMAGES } from '../../services/assets.ts';
 import { audioEngine } from '../../services/audio.ts';
+import { FactionBadge, PixelButton, PixelDivider } from '../ui/PixelUI.tsx';
 
 function RoleDetailsContent({
   role,
@@ -14,19 +15,12 @@ function RoleDetailsContent({
   onSelectInfo: (panel: 'role' | 'ability' | null) => void;
   activeInfo: 'role' | 'ability' | null;
 }) {
-  const factionLabel =
-    role.faction === 'imposter'
-      ? 'Imposter Faction'
-      : role.faction === 'independent'
-      ? 'Independent'
-      : 'Crew Faction';
-
   const factionAccent =
     role.faction === 'imposter'
-      ? 'text-[#E06C7C]'
+      ? 'text-[#EE8C93]'
       : role.faction === 'independent'
-      ? 'text-[#C9A45C]'
-      : 'text-[#DFD0AE]';
+      ? 'text-[#D7B273]'
+      : 'text-[#95BCE5]';
 
   const RoleIcon =
     role.faction === 'imposter' ? Flame : role.faction === 'independent' ? Compass : Shield;
@@ -34,31 +28,31 @@ function RoleDetailsContent({
   return (
     <>
       <div className="space-y-4">
-        <div className="flex items-center justify-between text-xs">
-          <span className={`font-medium tracking-wide ${factionAccent}`}>{factionLabel}</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <FactionBadge faction={role.faction} fullLabel />
           <button
             type="button"
             onClick={() => onSelectInfo(activeInfo === 'role' ? null : 'role')}
             aria-label="Toggle role details"
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 border border-white/10 hover:border-[#C9A45C]/50 transition-colors"
+            className="min-h-[38px] inline-flex items-center gap-1.5 rounded-[2px] px-2.5 py-1 bg-[#17191F] border-2 border-[#464652] hover:border-[#B58A4A] transition-colors"
             title="Role information"
           >
-            <RoleIcon className={`w-4 h-4 ${factionAccent}`} />
-            <Info className="w-3 h-3 text-[#9B968B]" />
+            <RoleIcon className={`w-4 h-4 ${factionAccent}`} aria-hidden="true" />
+            <Info className="w-3.5 h-3.5 text-[#A9A9B1]" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="border-b border-white/10 pb-4">
-          <h3 className="font-display text-3xl text-[#F0EDE6] leading-tight">{role.roleName}</h3>
+        <div className="pb-3.5 border-b-2 border-dashed border-[#464652]">
+          <h3 className="font-display text-3xl text-[#F4ECDA] leading-tight">{role.roleName}</h3>
           {role.promotedToAssassin && (
-            <p className="mt-1 text-xs text-[#E06C7C]">
+            <p className="mt-1.5 font-mono text-xs text-[#EE8C93]">
               Promoted to lead the Imposter faction.
             </p>
           )}
-          <p className="mt-2 text-sm text-[#CFCAC0] leading-relaxed">{role.description}</p>
+          <p className="mt-2 text-sm text-[#E8D9B7] leading-relaxed">{role.description}</p>
           {activeInfo === 'role' && (
-            <div className="mt-3 p-3 rounded-lg bg-[#0A0A0C]/60 border border-[#C9A45C]/25 text-xs text-[#DFD0AE] leading-relaxed">
-              <span className="font-semibold">Role Guide:</span> {role.winCondition}
+            <div className="mt-3 p-3 rounded-[2px] bg-[#17191F] border-2 border-[#B58A4A]/70 text-xs text-[#E8D9B7] leading-relaxed">
+              <span className="font-semibold text-[#D7B273]">Role Guide:</span> {role.winCondition}
               {role.specialInstructions ? ` ${role.specialInstructions}` : ''}
             </div>
           )}
@@ -68,18 +62,18 @@ function RoleDetailsContent({
           <button
             type="button"
             onClick={() => onSelectInfo(activeInfo === 'ability' ? null : 'ability')}
-            className="w-full text-left flex items-center justify-between gap-2 rounded-lg p-2 -mx-2 hover:bg-white/5 transition-colors"
+            className="w-full min-h-[40px] text-left flex items-center justify-between gap-2 rounded-[2px] px-2.5 py-1.5 bg-[#17191F]/80 border border-[#464652] hover:border-[#B58A4A] transition-colors"
             aria-label="Toggle ability instructions"
           >
-            <span className="text-xs font-medium text-[#DFD0AE] flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#C9A45C] shrink-0" />
+            <span className="font-pixel text-[10px] uppercase tracking-wider text-[#D7B273] flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Ability · {role.abilityName}</span>
             </span>
-            <Info className="w-3.5 h-3.5 text-[#9B968B] shrink-0" />
+            <Info className="w-3.5 h-3.5 text-[#A9A9B1] shrink-0" aria-hidden="true" />
           </button>
-          <p className="text-xs text-[#9B968B] leading-relaxed">{role.abilityDescription}</p>
+          <p className="text-xs text-[#A9A9B1] leading-relaxed pt-0.5">{role.abilityDescription}</p>
           {activeInfo === 'ability' && (
-            <div className="p-2.5 rounded-lg bg-[#0A0A0C]/60 border border-white/10 text-xs text-[#CFCAC0] leading-relaxed">
+            <div className="p-2.5 rounded-[2px] bg-[#17191F] border border-[#555666] text-xs text-[#E8D9B7] leading-relaxed">
               {role.abilityDescription}
               {role.usesRemaining !== undefined
                 ? ` Remaining uses: ${role.usesRemaining}.`
@@ -87,44 +81,70 @@ function RoleDetailsContent({
             </div>
           )}
           {role.usesRemaining !== undefined && (
-            <p className="text-xs text-[#C9A45C] tabular-nums pt-0.5">
+            <p className="font-mono text-xs text-[#D7B273] tabular-nums pt-0.5">
               Uses remaining: {role.usesRemaining}
+            </p>
+          )}
+          {role.roleId === 'assassin' && (
+            <p className="font-mono text-[11px] text-[#EE8C93] pt-0.5">
+              Rule: Night 1 Truce blocks attacks on the first night.
+            </p>
+          )}
+          {role.roleId === 'doctor' && (
+            <p className="font-mono text-[11px] text-[#8ED0A6] pt-0.5">
+              Rule: Cannot protect the same guest two consecutive nights.
+            </p>
+          )}
+          {role.roleId === 'sheriff' && (
+            <p className="font-mono text-[11px] text-[#95BCE5] pt-0.5">
+              Cooldown: Recharges for 1 night after every Suspicion Check.
+            </p>
+          )}
+          {role.roleId === 'psychic' && (
+            <p className="font-mono text-[11px] text-[#95BCE5] pt-0.5">
+              Condition: Requires at least one eliminated guest.
             </p>
           )}
         </div>
 
         {role.specialInstructions && (
-          <div className="pt-3 border-t border-white/10 space-y-1">
-            <p className="text-xs font-medium text-[#DFD0AE]">Special Instructions</p>
-            <p className="text-xs text-[#CFCAC0] leading-relaxed">{role.specialInstructions}</p>
+          <div className="pt-3 border-t-2 border-dashed border-[#464652] space-y-1">
+            <p className="font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
+              Special Instructions
+            </p>
+            <p className="text-xs text-[#E8D9B7] leading-relaxed">{role.specialInstructions}</p>
           </div>
         )}
 
         {role.instinctCard && (
-          <div className="pt-3 border-t border-white/10 space-y-1">
-            <p className="text-xs font-medium text-[#C9A45C]">
+          <div className="pt-3 border-t-2 border-dashed border-[#464652] space-y-1">
+            <p className="font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
               Instinct Card · {role.instinctCard.name}{' '}
               {role.instinctCard.used ? '(Used)' : '(Available)'}
             </p>
-            <p className="text-xs text-[#9B968B] leading-relaxed">
+            <p className="text-xs text-[#A9A9B1] leading-relaxed">
               {role.instinctCard.description}
             </p>
           </div>
         )}
 
         {role.executionerTargetName && (
-          <div className="pt-3 border-t border-white/10 space-y-1">
-            <p className="text-xs font-medium text-[#C9A45C]">Assigned Mark</p>
-            <p className="text-sm text-[#F0EDE6]">{role.executionerTargetName}</p>
+          <div className="pt-3 border-t-2 border-dashed border-[#464652] space-y-1">
+            <p className="font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
+              Assigned Mark
+            </p>
+            <p className="text-sm font-semibold text-[#F4ECDA]">{role.executionerTargetName}</p>
           </div>
         )}
 
         {role.fellowImposters && role.fellowImposters.length > 0 && (
-          <div className="pt-3 border-t border-white/10 space-y-1.5">
-            <p className="text-xs font-medium text-[#E06C7C]">Fellow Imposters</p>
+          <div className="pt-3 border-t-2 border-dashed border-[#8F353B]/70 space-y-1.5">
+            <p className="font-pixel text-[10px] uppercase tracking-wider text-[#EE8C93]">
+              Fellow Imposters
+            </p>
             <div className="space-y-1">
               {role.fellowImposters.map((ally) => (
-                <p key={ally.id} className="text-xs text-[#CFCAC0]">
+                <p key={ally.id} className="font-mono text-xs text-[#E8D9B7]">
                   {ally.name} · {ally.roleName}
                   {!ally.isAlive ? ' (Eliminated)' : ''}
                 </p>
@@ -134,9 +154,10 @@ function RoleDetailsContent({
         )}
       </div>
 
-      <div className="pt-4 mt-4 border-t border-white/10 space-y-1">
-        <p className="text-xs font-medium text-[#DFD0AE]">Objective</p>
-        <p className="text-xs text-[#9B968B] leading-relaxed">{role.winCondition}</p>
+      <div className="pt-3.5 mt-4 space-y-1">
+        <PixelDivider tone={role.faction === 'imposter' ? 'crimson' : 'brass'} className="mb-3" />
+        <p className="font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">Objective</p>
+        <p className="text-xs text-[#E8D9B7] leading-relaxed">{role.winCondition}</p>
       </div>
     </>
   );
@@ -157,15 +178,15 @@ export function PrivateRoleCard({
 
   const surfaceClass =
     role.faction === 'imposter'
-      ? 'border-[#8B2635]/60 bg-gradient-to-b from-[#1E1316] to-[#111115]'
+      ? 'border-[#8F353B] bg-[#2B2126]'
       : role.faction === 'independent'
-      ? 'border-[#C9A45C]/50 bg-gradient-to-b from-[#1C1912] to-[#111115]'
-      : 'border-white/15 bg-gradient-to-b from-[#18181D] to-[#111115]';
+      ? 'border-[#B58A4A] bg-[#2D2820]'
+      : 'border-[#5E86B0] bg-[#242933]';
 
   // Accessible non-flipping layout used on desktop Role Briefing
   if (inlineMode) {
     return (
-      <div className={`w-full rounded-2xl border ${surfaceClass} p-6 shadow-2xl flex flex-col justify-between`}>
+      <div className={`w-full rounded-[2px] border-2 ${surfaceClass} p-6 shadow-[0_4px_0_rgba(10,11,15,0.5)] flex flex-col justify-between`}>
         <RoleDetailsContent
           role={role}
           activeInfo={activeInfo}
@@ -182,12 +203,12 @@ export function PrivateRoleCard({
   };
 
   return (
-    <div className="flex flex-col items-center gap-4 sm:gap-6 py-1 sm:py-2 w-full">
+    <div className="flex flex-col items-center gap-4 sm:gap-5 py-1 sm:py-2 w-full">
       <div className="w-full max-w-[340px] perspective-card">
         <motion.div
           animate={{ rotateY: revealed ? 180 : 0 }}
-          transition={{ duration: 0.55, ease: [0.16, 1, 0.3, 1] }}
-          className="relative w-full min-h-[390px] sm:min-h-[450px] landscape-compact-role preserve-3d"
+          transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
+          className="relative w-full min-h-[395px] sm:min-h-[455px] landscape-compact-role preserve-3d"
         >
           {/* FACE DOWN — NO overflow on the backface-hidden plane itself (fixes WebKit/mobile bleed) */}
           <div
@@ -208,19 +229,21 @@ export function PrivateRoleCard({
               visibility: revealed ? 'hidden' : 'visible',
               pointerEvents: revealed ? 'none' : 'auto',
             }}
-            className="backface-hidden card-face-front absolute inset-0 rounded-2xl border border-[#C9A45C]/30 bg-[#121216] shadow-2xl cursor-pointer"
+            className="backface-hidden card-face-front absolute inset-0 rounded-[2px] border-2 border-[#B58A4A] bg-[#17191F] shadow-[0_6px_0_rgba(10,11,15,0.65)] cursor-pointer"
           >
-            <div className="relative w-full h-full rounded-2xl overflow-hidden flex flex-col justify-end p-6">
+            <div className="relative w-full h-full rounded-[1px] overflow-hidden flex flex-col justify-end p-5">
               <img
                 src={SCENE_IMAGES.card_back}
                 alt="Concealed identity card"
                 referrerPolicy="no-referrer"
-                className="absolute inset-0 w-full h-full object-cover"
+                className="absolute inset-0 w-full h-full object-cover scale-[1.1] pixel-art"
               />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#0A0A0C]/95 via-[#0A0A0C]/40 to-transparent" />
-              <div className="relative z-10 text-center space-y-2 pb-2">
-                <p className="font-display text-2xl text-[#F0EDE6]">Sealed Identity</p>
-                <p className="text-xs text-[#9B968B] leading-relaxed">
+              <div className="absolute inset-0 bg-gradient-to-t from-[#101217]/95 via-[#101217]/30 to-transparent" />
+              <div className="relative z-10 text-center space-y-1.5 bg-[#17191F]/90 border-2 border-[#B58A4A]/70 rounded-[2px] p-3">
+                <p className="font-pixel text-[11px] uppercase tracking-wider text-[#D7B273]">
+                  Sealed Identity
+                </p>
+                <p className="text-xs text-[#E8D9B7] leading-relaxed">
                   Shield your screen, then tap to turn this card over.
                 </p>
               </div>
@@ -234,9 +257,9 @@ export function PrivateRoleCard({
               visibility: revealed ? 'visible' : 'hidden',
               pointerEvents: revealed ? 'auto' : 'none',
             }}
-            className={`backface-hidden card-face-back absolute inset-0 rounded-2xl border ${surfaceClass} shadow-2xl`}
+            className={`backface-hidden card-face-back absolute inset-0 rounded-[2px] border-2 ${surfaceClass} shadow-[0_6px_0_rgba(10,11,15,0.65)]`}
           >
-            <div className="w-full h-full rounded-2xl overflow-y-auto p-5 sm:p-6 flex flex-col justify-between">
+            <div className="w-full h-full rounded-[1px] overflow-y-auto p-5 flex flex-col justify-between">
               {revealed ? (
                 <RoleDetailsContent
                   role={role}
@@ -252,29 +275,27 @@ export function PrivateRoleCard({
         </motion.div>
       </div>
 
-      <button
-        type="button"
+      <PixelButton
+        variant={revealed ? 'secondary' : 'primary'}
+        size="lg"
+        fullWidth
         onClick={handleToggle}
-        className={`w-full max-w-[340px] min-h-[48px] px-6 py-3 rounded-lg font-semibold text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
-          revealed
-            ? 'bg-[#202027] text-[#F0EDE6] border border-white/15 hover:bg-[#2A2A33]'
-            : 'bg-[#C9A45C] text-[#0A0A0C] hover:bg-[#DFD0AE]'
-        }`}
+        className="max-w-[340px] whitespace-nowrap"
       >
         {revealed ? (
           <>
-            <EyeOff className="w-4 h-4" />
+            <EyeOff className="w-4 h-4" aria-hidden="true" />
             <span>Hide My Role</span>
           </>
         ) : (
           <>
-            <Eye className="w-4 h-4" />
+            <Eye className="w-4 h-4" aria-hidden="true" />
             <span>Reveal My Role</span>
           </>
         )}
-      </button>
+      </PixelButton>
 
-      <p className="text-xs text-[#6F6B63] text-center max-w-[320px] leading-relaxed">
+      <p className="text-xs text-[#A9A9B1] text-center max-w-[320px] leading-relaxed">
         Navigating away from this screen automatically conceals your card again.
       </p>
     </div>

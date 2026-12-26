@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type {
   AvatarId,
   BotProfile,
+  CandidateVoteResultDTO,
   ChatChannel,
   ChatMessageDTO,
   ClientGameState,
@@ -34,6 +35,7 @@ import {
 } from '../game/engine/pauseManager.ts';
 import {
   distributeRoles,
+  replaceFallenExecutionerTargets,
   type AssignedRoleRecord,
 } from '../game/engine/roleDistributor.ts';
 import {
@@ -313,7 +315,13 @@ export class AfterHoursGameManager {
       settings: room.settings,
       players: Array.from(room.players.values()).map((p) => ({ ...p })),
       displayTokenHashes: Array.from(room.displayTokenHashes),
-      roles: Array.from(room.roles.values()).map((r) => ({ ...r })),
+      roles: Array.from(room.roles.values()).map((r) => ({
+        ...r,
+        ...(r.executionerTargetIds ? { executionerTargetIds: [...r.executionerTargetIds] } : {}),
+        ...(r.executionerCompletedTargetIds
+          ? { executionerCompletedTargetIds: [...r.executionerCompletedTargetIds] }
+          : {}),
+      })),
       pause: { ...room.pause },
       narrator: room.narrator,
       narratorHistory: [...room.narratorHistory],
@@ -326,7 +334,16 @@ export class AfterHoursGameManager {
       nightSilenceIds: Array.from(room.nightSilenceIds),
       lastNightSummaryClue: room.lastNightSummaryClue,
       votes: Array.from(room.votes.values()).map((v) => ({ ...v })),
-      lastVoteSummary: room.lastVoteSummary ? { ...room.lastVoteSummary } : undefined,
+      lastVoteSummary: room.lastVoteSummary
+        ? {
+            ...room.lastVoteSummary,
+            ...(room.lastVoteSummary.candidateResults
+              ? {
+                  candidateResults: room.lastVoteSummary.candidateResults.map((c) => ({ ...c })),
+                }
+              : {}),
+          }
+        : undefined,
       independentWinners: room.independentWinners.map((w) => ({ ...w })),
       victory: room.victory ? { ...room.victory } : null,
       chat: {
@@ -349,7 +366,13 @@ export class AfterHoursGameManager {
     }
     const roles = new Map<string, AssignedRoleRecord>();
     for (const r of snapshot.roles) {
-      roles.set(r.playerId, { ...r });
+      roles.set(r.playerId, {
+        ...r,
+        ...(r.executionerTargetIds ? { executionerTargetIds: [...r.executionerTargetIds] } : {}),
+        ...(r.executionerCompletedTargetIds
+          ? { executionerCompletedTargetIds: [...r.executionerCompletedTargetIds] }
+          : {}),
+      });
     }
     const privateEvents = new Map<string, PrivateEvent[]>();
     for (const item of snapshot.privateEvents) {
@@ -406,7 +429,16 @@ export class AfterHoursGameManager {
       nightSilenceIds: new Set(snapshot.nightSilenceIds),
       lastNightSummaryClue: snapshot.lastNightSummaryClue,
       votes,
-      lastVoteSummary: snapshot.lastVoteSummary ? { ...snapshot.lastVoteSummary } : undefined,
+      lastVoteSummary: snapshot.lastVoteSummary
+        ? {
+            ...snapshot.lastVoteSummary,
+            ...(snapshot.lastVoteSummary.candidateResults
+              ? {
+                  candidateResults: snapshot.lastVoteSummary.candidateResults.map((c) => ({ ...c })),
+                }
+              : {}),
+          }
+        : undefined,
       independentWinners: snapshot.independentWinners.map((w) => ({ ...w })),
       victory: snapshot.victory ? { ...snapshot.victory } : null,
       chat: {
@@ -1813,6 +1845,13 @@ export class AfterHoursGameManager {
                   error: 'You cannot target a member of your own faction.',
                 };
               }
+              if (room.dayNumber === 1) {
+                return {
+                  ok: false,
+                  status: 400,
+                  error: 'First Night Truce: Assassin attacks are forbidden on Night 1.',
+                };
+              }
             }
           }
           if (def.noConsecutiveRepeat && rec.lastProtectedTargetId === payload.targetId) {
@@ -2489,7 +2528,16 @@ export class AfterHoursGameManager {
       (a) => a.nightNumber === room.dayNumber
     );
     const rolesForResolution = new Map(
-      Array.from(room.roles.entries()).map(([playerId, rec]) => [playerId, { ...rec }])
+      Array.from(room.roles.entries()).map(([playerId, rec]) => [
+        playerId,
+        {
+          ...rec,
+          ...(rec.executionerTargetIds ? { executionerTargetIds: [...rec.executionerTargetIds] } : {}),
+          ...(rec.executionerCompletedTargetIds
+            ? { executionerCompletedTargetIds: [...rec.executionerCompletedTargetIds] }
+            : {}),
+        },
+      ])
     );
 
     const resolution = resolveNight({
@@ -2506,7 +2554,8 @@ export class AfterHoursGameManager {
       now,
     });
 
-    // Commit ability usage, cooldowns, and instinct card consumption strictly once per final non-skipped action.
+    // Commit ability usage, cooldowns, and instinct card consumption strictly once per final
+    // non-skipped, non-silenced action (silenced players never lose charges or cooldowns).
     const committedActors = new Set<string>();
     for (let i = currentNightActions.length - 1; i >= 0; i -= 1) {
       const action = currentNightActions[i];
@@ -2516,6 +2565,10 @@ export class AfterHoursGameManager {
         (q) => q.actorId === action.actorId && q.actionType === action.actionType
       );
       if (action.skipped || queueItem?.skipped || (queueItem && skippedPrompts.has(queueItem.promptId))) {
+        committedActors.add(key);
+        continue;
+      }
+      if (resolution.silencedPlayerIds.has(action.actorId)) {
         committedActors.add(key);
         continue;
       }
@@ -2530,13 +2583,17 @@ export class AfterHoursGameManager {
         if (def.targetRequirement === 'dead_any' ? target.isAlive : !target.isAlive) continue;
         if (def.targetRequirement === 'alive_other' && target.id === actor.id) continue;
         if (rec.roleId === 'assassin') {
+          if (room.dayNumber === 1) continue;
           const targetRec = room.roles.get(target.id);
           if (targetRec && ROLE_REGISTRY[targetRec.roleId].faction === 'imposter') continue;
         }
         committedActors.add(key);
         if (def.noConsecutiveRepeat) rec.lastProtectedTargetId = action.targetId;
         if (def.usesPerMatch !== undefined && rec.usesRemaining !== undefined) {
-          rec.usesRemaining = Math.max(0, rec.usesRemaining - 1);
+          // Bodyguard charge is consumed ONLY when an actual interception occurs
+          if (rec.roleId !== 'bodyguard' || resolution.bodyguardInterceptedActorIds.has(action.actorId)) {
+            rec.usesRemaining = Math.max(0, rec.usesRemaining - 1);
+          }
         }
         if (def.cooldownNights) rec.lastUsedNight = room.dayNumber;
       } else if (action.actionType === 'instinct_card' && !rec.instinctCardUsed) {
@@ -2549,6 +2606,7 @@ export class AfterHoursGameManager {
     room.nightSilenceIds = resolution.silencedPlayerIds;
 
     // Apply deaths
+    const nightDeadIds = new Set<string>();
     for (const d of resolution.deaths) {
       const target = room.players.get(d.playerId);
       const rec = room.roles.get(d.playerId);
@@ -2556,9 +2614,36 @@ export class AfterHoursGameManager {
       target.isAlive = false;
       target.eliminationReason = d.reason;
       target.eliminatedDay = room.dayNumber;
+      nightDeadIds.add(d.playerId);
       if (room.settings.revealRoleOnElimination && rec) {
         target.revealedRole = rec.roleId;
         target.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
+      }
+    }
+
+    // Replace any Executioner mark killed by night attack or bodyguard sacrifice immediately
+    if (nightDeadIds.size > 0) {
+      const replacements = replaceFallenExecutionerTargets({
+        roles: room.roles,
+        players: Array.from(room.players.values()).map((p) => ({ id: p.id, isAlive: p.isAlive })),
+        eliminatedPlayerIds: nightDeadIds,
+        rng: secureRandomFloat,
+      });
+      for (const rep of replacements) {
+        const fallenName = room.players.get(rep.replacedTargetId)?.name ?? 'Your mark';
+        const nextName = rep.replacementTargetId
+          ? room.players.get(rep.replacementTargetId)?.name ?? 'another guest'
+          : null;
+        this.addPrivateEvent(room, rep.executionerId, {
+          id: this.nextId('pe'),
+          type: 'info',
+          title: 'Mark Replaced',
+          message: nextName
+            ? `${fallenName} fell before daytime voting. Your replacement mark is ${nextName}.`
+            : `${fallenName} fell before daytime voting, leaving no additional replacement marks available.`,
+          nightNumber: room.dayNumber,
+          timestamp: now,
+        });
       }
     }
 
@@ -2649,16 +2734,29 @@ export class AfterHoursGameManager {
     room.phaseStartedAt = now;
     room.phaseDeadlineAt = now + room.settings.executionDurationSec * 1000;
 
-    const aliveIds = new Set(
-      Array.from(room.players.values())
-        .filter((p) => p.isAlive)
-        .map((p) => p.id)
-    );
+    // Snapshot every player alive when voting concludes BEFORE marking any victim eliminated,
+    // so the anonymous tally popup includes every living candidate (including 0-vote players).
+    const alivePlayersAtClose = Array.from(room.players.values())
+      .filter((p) => p.isAlive)
+      .sort((a, b) => a.seatIndex - b.seatIndex);
+    const aliveIds = new Set(alivePlayersAtClose.map((p) => p.id));
+
     const tally = tallyVotes({
       votes: Array.from(room.votes.values()),
       alivePlayerIds: aliveIds,
       tieEliminatesNobody: true,
     });
+
+    const candidateResults: CandidateVoteResultDTO[] = alivePlayersAtClose
+      .map((p) => ({
+        playerId: p.id,
+        playerName: p.name,
+        avatar: p.avatar,
+        seatIndex: p.seatIndex,
+        votes: tally.countsByTarget.get(p.id) ?? 0,
+        isEliminated: tally.eliminatedPlayerId === p.id,
+      }))
+      .sort((a, b) => b.votes - a.votes || a.seatIndex - b.seatIndex);
 
     let eliminatedInfo: {
       name: string;
@@ -2690,6 +2788,7 @@ export class AfterHoursGameManager {
     }
 
     room.lastVoteSummary = {
+      dayNumber: room.dayNumber,
       eliminatedPlayerId: tally.eliminatedPlayerId,
       eliminatedPlayerName: eliminatedInfo?.name ?? null,
       revealedRoleName: eliminatedInfo?.revealedRoleName,
@@ -2697,9 +2796,10 @@ export class AfterHoursGameManager {
       wasTie: tally.wasTie,
       totalVotes: tally.totalVotes,
       abstainCount: tally.abstainCount,
+      candidateResults,
     };
 
-    // Check independent Joker / Executioner objectives right after daytime elimination
+    // Check independent Joker / Multi-Target Executioner objectives right after daytime elimination
     const victoryCheck = evaluateVictory({
       players: Array.from(room.players.values()),
       roles: room.roles,
@@ -2714,6 +2814,37 @@ export class AfterHoursGameManager {
         type: 'victory_status',
         title: 'Last Laugh Achieved',
         message: 'The council voted you out. You have fulfilled your independent objective.',
+        nightNumber: room.dayNumber,
+        timestamp: now,
+      });
+    }
+
+    for (const prog of victoryCheck.executionerProgressUpdates ?? []) {
+      const execRec = room.roles.get(prog.playerId);
+      if (execRec) {
+        const completed = [...(execRec.executionerCompletedTargetIds ?? [])];
+        if (!completed.includes(prog.eliminatedTargetId)) {
+          completed.push(prog.eliminatedTargetId);
+        }
+        execRec.executionerCompletedTargetIds = completed;
+        const activeTargets =
+          execRec.executionerTargetIds && execRec.executionerTargetIds.length > 0
+            ? execRec.executionerTargetIds
+            : execRec.executionerTargetId
+            ? [execRec.executionerTargetId]
+            : [];
+        execRec.executionerTargetId = activeTargets.find((id) => !completed.includes(id));
+      }
+
+      this.addPrivateEvent(room, prog.playerId, {
+        id: this.nextId('pe'),
+        type: prog.justWon ? 'victory_status' : 'info',
+        title: prog.justWon
+          ? 'Contract Fulfilled'
+          : `Mark Eliminated (${prog.completedCount}/${prog.quota})`,
+        message: prog.justWon
+          ? `All ${prog.quota} marked targets have been voted out while you survived. You claim an independent victory.`
+          : `${eliminatedInfo?.name ?? 'Your marked target'} was voted out by the council (${prog.completedCount}/${prog.quota} completed).`,
         nightNumber: room.dayNumber,
         timestamp: now,
       });
@@ -2747,6 +2878,8 @@ export class AfterHoursGameManager {
       return;
     }
 
+    // Clear stale voting tally summary before entering the next night cycle
+    room.lastVoteSummary = undefined;
     room.dayNumber += 1;
     assertTransition('VICTORY_CHECK', 'NIGHT_INTRO');
     room.phase = 'NIGHT_INTRO';
@@ -2846,6 +2979,23 @@ export class AfterHoursGameManager {
       const rec = room.roles.get(player.id);
       if (rec) {
         const def = ROLE_REGISTRY[rec.roleId];
+        let cooldownRemainingNights: number | undefined;
+        if (def.cooldownNights) {
+          if (rec.lastUsedNight !== undefined) {
+            const isDaytime =
+              room.phase === 'MORNING_ANNOUNCEMENT' ||
+              room.phase === 'DISCUSSION' ||
+              room.phase === 'VOTING' ||
+              room.phase === 'EXECUTION';
+            const referenceNight = isDaytime ? room.dayNumber + 1 : room.dayNumber;
+            cooldownRemainingNights = Math.max(
+              0,
+              rec.lastUsedNight + def.cooldownNights + 1 - referenceNight
+            );
+          } else {
+            cooldownRemainingNights = 0;
+          }
+        }
         privateRole = {
           roleId: rec.roleId,
           roleName: def.name,
@@ -2856,6 +3006,7 @@ export class AfterHoursGameManager {
           winCondition: def.winCondition,
           specialInstructions: def.specialInstructions,
           usesRemaining: rec.usesRemaining,
+          cooldownRemainingNights,
           lastProtectedTargetId: rec.lastProtectedTargetId,
           silencedThisNight: room.nightSilenceIds.has(player.id),
           promotedToAssassin: rec.promotedToAssassin,
@@ -2869,7 +3020,47 @@ export class AfterHoursGameManager {
             used: rec.instinctCardUsed,
           };
         }
-        if (rec.executionerTargetId) {
+        if (rec.roleId === 'executioner') {
+          const completedIds = rec.executionerCompletedTargetIds ?? [];
+          const completedSet = new Set(completedIds);
+          const rawTargetIds =
+            rec.executionerTargetIds && rec.executionerTargetIds.length > 0
+              ? rec.executionerTargetIds
+              : rec.executionerTargetId
+              ? [rec.executionerTargetId]
+              : [];
+          const allTrackedIds = [...completedIds];
+          for (const id of rawTargetIds) {
+            if (!allTrackedIds.includes(id)) allTrackedIds.push(id);
+          }
+          const primaryId =
+            rawTargetIds.find((id) => !completedSet.has(id)) ??
+            rec.executionerTargetId ??
+            allTrackedIds[0];
+          const quota =
+            rec.executionerQuota ?? (rawTargetIds.length > 0 ? rawTargetIds.length : 1);
+
+          privateRole.executionerQuota = quota;
+          privateRole.executionerCompletedCount = completedIds.length;
+          privateRole.executionerCompletedTargetIds = [...completedIds];
+          privateRole.executionerTargets = allTrackedIds.map((targetId) => {
+            const tp = room.players.get(targetId);
+            const status: 'alive' | 'voted_out' | 'replaced' | 'eliminated' = completedSet.has(targetId)
+              ? 'voted_out'
+              : tp && !tp.isAlive
+              ? 'eliminated'
+              : 'alive';
+            return {
+              playerId: targetId,
+              playerName: tp?.name ?? 'Unknown Guest',
+              status,
+            };
+          });
+          if (primaryId) {
+            privateRole.executionerTargetId = primaryId;
+            privateRole.executionerTargetName = room.players.get(primaryId)?.name;
+          }
+        } else if (rec.executionerTargetId) {
           privateRole.executionerTargetId = rec.executionerTargetId;
           privateRole.executionerTargetName = room.players.get(rec.executionerTargetId)?.name;
         }

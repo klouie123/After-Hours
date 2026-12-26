@@ -319,15 +319,16 @@ export const ROLE_REGISTRY: Record<RoleId, RoleDefinition> = {
     id: 'executioner',
     name: 'The Executioner',
     faction: 'independent',
-    summary: 'Assigned one secret mark; wins if the council votes them out.',
+    summary: 'Assigned a secret quota of marks; wins immediately while alive once voted out.',
     description:
-      'A personal grudge binds you to one guest in this room. See them condemned in daylight.',
-    abilityName: 'Marked Name',
+      'Cold grudges bind you to specific guests in this room. Condemn your full quota in daylight while keeping yourself breathing.',
+    abilityName: 'Marked Ledger',
     abilityDescription:
-      'Convince the room to vote out your assigned target during daytime voting.',
-    winCondition: 'Your assigned target is eliminated by daytime vote.',
+      'Your targets scale by room size (2 in 6–8, 3 in 9–15, 4 in 16–20). Only daytime vote eliminations advance your ledger.',
+    winCondition:
+      'Complete your assigned quota of daytime-voted marks while you remain alive.',
     specialInstructions:
-      'If your mark falls at night instead, your private contract ends without victory.',
+      'If an active mark falls at night or via bodyguard sacrifice, a living replacement mark is assigned automatically.',
     actsAtNight: false,
     nightPriority: 999,
     canTargetSelf: false,
@@ -721,7 +722,7 @@ export function createDefaultSettings(
     morningDurationSec: 12,
     executionDurationSec: 12,
     roleRevealDurationSec: 18,
-    nightIntroDurationSec: 10,
+    nightIntroDurationSec: 15,
     narratorTextSpeed: 'normal',
     revealRoleOnElimination: true,
     tieEliminatesNobody: true,

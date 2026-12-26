@@ -14,10 +14,10 @@ export function SceneBackdrop({
 
   const scrimClass =
     overlayStrength === 'soft'
-      ? 'bg-gradient-to-t from-[#0A0A0C] via-[#0A0A0C]/55 to-[#0A0A0C]/45'
+      ? 'bg-gradient-to-t from-[#17191F] via-[#17191F]/62 to-[#17191F]/42'
       : overlayStrength === 'heavy'
-      ? 'bg-gradient-to-t from-[#0A0A0C] via-[#0A0A0C]/85 to-[#0A0A0C]/75'
-      : 'bg-gradient-to-t from-[#0A0A0C] via-[#0A0A0C]/70 to-[#0A0A0C]/55';
+      ? 'bg-gradient-to-t from-[#17191F] via-[#17191F]/88 to-[#17191F]/76'
+      : 'bg-gradient-to-t from-[#17191F] via-[#17191F]/74 to-[#17191F]/54';
 
   return (
     <div className={`pointer-events-none absolute inset-0 overflow-hidden ${className}`} aria-hidden="true">
@@ -27,13 +27,13 @@ export function SceneBackdrop({
           alt=""
           referrerPolicy="no-referrer"
           onError={() => setFailed(true)}
-          className="w-full h-full object-cover object-center transition-opacity duration-700"
+          className="w-full h-full object-cover object-center pixel-art transition-opacity duration-500"
         />
       ) : (
-        <div className="w-full h-full bg-[radial-gradient(ellipse_at_top,#1f1c18_0%,#0a0a0c_70%)]" />
+        <div className="w-full h-full bg-[#17191F] bg-[radial-gradient(ellipse_at_top,#2d2b35_0%,#17191f_72%)]" />
       )}
       <div className={`absolute inset-0 ${scrimClass}`} />
-      <div className="absolute inset-0 film-grain opacity-60" />
+      <div className="absolute inset-0 film-grain opacity-35" />
     </div>
   );
 }

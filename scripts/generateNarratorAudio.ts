@@ -285,6 +285,50 @@ async function masterToMp3(wavPath: string, mp3Path: string): Promise<number> {
   return Number.parseFloat(stdout.trim()) || 0;
 }
 
+async function validateMp3(
+  mp3Path: string,
+  minDurationSec = 1.0,
+  maxDurationSec = 35.0
+): Promise<{ valid: boolean; duration: number; error?: string }> {
+  try {
+    const stat = fs.statSync(mp3Path);
+    if (stat.size < 2048) {
+      return { valid: false, duration: 0, error: `File too small: ${stat.size} bytes` };
+    }
+
+    // Verify MP3 stream decoding
+    await execFileAsync('ffmpeg', ['-v', 'error', '-i', mp3Path, '-f', 'null', '-']);
+
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'stream=sample_rate,channels:format=duration,bit_rate',
+      '-of',
+      'json',
+      mp3Path,
+    ]);
+    const info = JSON.parse(stdout);
+    const duration = parseFloat(info.format?.duration || '0');
+    const sampleRate = parseInt(info.streams?.[0]?.sample_rate || '0', 10);
+    const channels = parseInt(info.streams?.[0]?.channels || '0', 10);
+
+    if (duration < minDurationSec || duration > maxDurationSec) {
+      return { valid: false, duration, error: `Duration out of bounds: ${duration.toFixed(2)}s` };
+    }
+    if (sampleRate !== 44100) {
+      return { valid: false, duration, error: `Unexpected sample rate: ${sampleRate} Hz (expected 44100)` };
+    }
+    if (channels !== 1) {
+      return { valid: false, duration, error: `Unexpected channels: ${channels} (expected 1 mono)` };
+    }
+
+    return { valid: true, duration };
+  } catch (err) {
+    return { valid: false, duration: 0, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 async function run(): Promise<void> {
   const args = process.argv.slice(2);
   const force = args.includes('--force');
@@ -300,9 +344,16 @@ async function run(): Promise<void> {
     process.exit(1);
   }
 
-  const outBase = path.resolve(process.cwd(), 'public', 'audio');
-  fs.mkdirSync(path.join(outBase, 'en'), { recursive: true });
-  fs.mkdirSync(path.join(outBase, 'fil'), { recursive: true });
+  // Archive is the immutable source of truth for AI Charon narration
+  const archiveBase = path.resolve(process.cwd(), 'archive', 'narrator', 'ai-charon');
+  // Runtime directory deployed for in-game player-selected playback
+  const runtimeBase = path.resolve(process.cwd(), 'public', 'audio-ai');
+
+  fs.mkdirSync(path.join(archiveBase, 'en'), { recursive: true });
+  fs.mkdirSync(path.join(archiveBase, 'fil'), { recursive: true });
+  fs.mkdirSync(path.join(runtimeBase, 'en'), { recursive: true });
+  fs.mkdirSync(path.join(runtimeBase, 'fil'), { recursive: true });
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-narrator-'));
 
   const jobs: Array<{ lang: 'en' | 'fil'; entry: NarrationScriptEntry }> = [];
@@ -313,64 +364,100 @@ async function run(): Promise<void> {
 
   let completed = 0;
   let totalBytes = 0;
-  const results: Array<{ key: string; lang: string; sec: number; kb: number }> = [];
+  let newlyGenerated = 0;
+  const results: Array<{ key: string; lang: string; sec: number; kb: number; newlyGenerated: boolean }> = [];
 
-  const fast = args.includes('--fast');
-  const concurrency = fast ? 3 : 1;
-  let cursor = 0;
-  async function worker(): Promise<void> {
-    while (true) {
-      const idx = cursor++;
-      if (idx >= jobs.length) return;
-      const { lang, entry } = jobs[idx];
-      const mp3Path = path.join(outBase, lang, `${entry.audioKey}.mp3`);
-      if (!force && fs.existsSync(mp3Path) && fs.statSync(mp3Path).size > 2048) {
+  try {
+    for (let i = 0; i < jobs.length; i++) {
+      const { lang, entry } = jobs[i];
+      const archiveMp3Path = path.join(archiveBase, lang, `${entry.audioKey}.mp3`);
+      const runtimeMp3Path = path.join(runtimeBase, lang, `${entry.audioKey}.mp3`);
+
+      // If approved file already exists in archive, preserve byte-for-byte
+      if (!force && fs.existsSync(archiveMp3Path) && fs.statSync(archiveMp3Path).size > 2048) {
         completed += 1;
-        const stat = fs.statSync(mp3Path);
+        // Ensure runtime mirror exists
+        if (!fs.existsSync(runtimeMp3Path) || fs.statSync(runtimeMp3Path).size !== fs.statSync(archiveMp3Path).size) {
+          fs.copyFileSync(archiveMp3Path, runtimeMp3Path);
+        }
+        const stat = fs.statSync(archiveMp3Path);
         totalBytes += stat.size;
-        results.push({ key: entry.audioKey, lang, sec: -1, kb: Math.round(stat.size / 1024) });
-        console.log(`[skip] ${lang}/${entry.audioKey}.mp3 (${Math.round(stat.size / 1024)} KB)`);
+        results.push({ key: entry.audioKey, lang, sec: -1, kb: Math.round(stat.size / 1024), newlyGenerated: false });
+        console.log(`[skip existing] ${lang}/${entry.audioKey}.mp3 (${Math.round(stat.size / 1024)} KB)`);
         continue;
       }
 
+      console.log(`\n[generating ${i + 1}/${jobs.length}] ${lang}/${entry.audioKey}...`);
       const wavPath = path.join(tmpDir, `${lang}_${entry.audioKey}.wav`);
-      await generateClipWav(lang, entry, wavPath);
-      const sec = await masterToMp3(wavPath, mp3Path);
+      try {
+        await generateClipWav(lang, entry, wavPath);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isQuota = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.toLowerCase().includes('quota');
+        if (isQuota) {
+          console.warn(`\n[QUOTA_STOP] Free-tier quota or rate limit reached on ${lang}/${entry.audioKey}.`);
+          console.warn(`Stopping generation safely to preserve existing progress.`);
+          break;
+        }
+        console.error(`Generation error for ${lang}/${entry.audioKey}:`, msg);
+        break;
+      }
+
+      if (!fs.existsSync(wavPath)) {
+        console.warn(`No wav produced for ${lang}/${entry.audioKey}, stopping.`);
+        break;
+      }
+
+      const sec = await masterToMp3(wavPath, archiveMp3Path);
       try {
         fs.unlinkSync(wavPath);
       } catch {
-        // ignore cleanup error
+        // ignore
       }
-      const stat = fs.statSync(mp3Path);
+
+      // Validate mastered MP3
+      const val = await validateMp3(archiveMp3Path);
+      if (!val.valid) {
+        console.error(`Validation failed for ${lang}/${entry.audioKey}: ${val.error}`);
+        try { fs.unlinkSync(archiveMp3Path); } catch {}
+        continue;
+      }
+
+      // Mirror bit-for-bit to runtime copy
+      fs.copyFileSync(archiveMp3Path, runtimeMp3Path);
+
+      const stat = fs.statSync(archiveMp3Path);
       totalBytes += stat.size;
       completed += 1;
+      newlyGenerated += 1;
       results.push({
         key: entry.audioKey,
         lang,
         sec: Number(sec.toFixed(2)),
         kb: Math.round(stat.size / 1024),
+        newlyGenerated: true,
       });
+
       console.log(
-        `[${completed}/${jobs.length}] ${lang}/${entry.audioKey}.mp3  ${sec.toFixed(2)}s  ${Math.round(stat.size / 1024)} KB`
+        `[${completed}/${jobs.length}] READY: ${lang}/${entry.audioKey}.mp3 (${sec.toFixed(2)}s, ${Math.round(stat.size / 1024)} KB)`
       );
-      if (!fast && cursor < jobs.length) {
-        await sleep(21_000);
+
+      // Sleep 15s to respect Gemini free-tier rate limits
+      if (i < jobs.length - 1) {
+        console.log('Sleeping 15s for rate limit pacing...');
+        await sleep(15_000);
       }
     }
-  }
-
-  try {
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
   console.log(
-    `\nDone: ${completed}/${jobs.length} clips ready (${(totalBytes / (1024 * 1024)).toFixed(2)} MB total).`
+    `\nSummary: ${completed}/${jobs.length} clips ready (${newlyGenerated} newly generated, ${(totalBytes / (1024 * 1024)).toFixed(2)} MB total).`
   );
 }
 
 run().catch((err) => {
-  console.error('Generation failed:', err);
+  console.error('Generation script terminated:', err);
   process.exit(1);
 });

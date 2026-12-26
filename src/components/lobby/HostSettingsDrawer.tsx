@@ -6,6 +6,7 @@ import {
   SUPPORTED_MAX_PLAYERS,
   SUPPORTED_MIN_PLAYERS,
 } from '../../../game/roles/roleRegistry.ts';
+import { PixelDivider, PixelPanel, StatusTag } from '../ui/PixelUI.tsx';
 
 export function HostSettingsPanel({
   settings,
@@ -50,10 +51,13 @@ export function HostSettingsPanel({
   };
 
   return (
-    <div className="bg-[#18181D] border border-white/10 rounded-2xl p-5 space-y-6">
+    <PixelPanel tone="slate" className="p-4 sm:p-5 space-y-5">
       <div className="space-y-1">
-        <h3 className="font-display text-2xl text-[#F0EDE6]">Match Configuration</h3>
-        <p className="text-xs text-[#9B968B]">
+        <p className="font-pixel text-[11px] uppercase tracking-wider text-[#D7B273]">
+          Room Rules
+        </p>
+        <h3 className="font-display text-2xl text-[#F4ECDA]">Match Configuration</h3>
+        <p className="text-xs text-[#A9A9B1] leading-relaxed">
           {isHost
             ? 'Set player bounds and adjust phase pacing. Roles auto-balance on match start.'
             : 'Configured by the host. Roles auto-balance for everyone seated at match start.'}
@@ -62,15 +66,17 @@ export function HostSettingsPanel({
 
       {/* Min/Max Player Range */}
       <div className="space-y-3">
-        <p className="text-xs font-medium text-[#DFD0AE]">Player Range</p>
+        <p className="font-pixel text-[11px] uppercase tracking-wider text-[#E8D9B7]">
+          Player Range
+        </p>
         <div className="grid grid-cols-2 gap-3">
           <label className="space-y-1.5 block">
-            <span className="text-[11px] text-[#9B968B] block">Minimum Players</span>
+            <span className="font-mono text-xs text-[#A9A9B1] block">Minimum Players</span>
             <select
               disabled={!isHost || saving}
               value={settings.minPlayers}
               onChange={(e) => handleMinChange(Number(e.target.value))}
-              className="w-full min-h-[44px] rounded-xl bg-[#121216] border border-white/10 px-3 text-base sm:text-xs text-[#F0EDE6] tabular-nums focus:outline-none focus:border-[#C9A45C] disabled:opacity-60"
+              className="w-full min-h-[44px] rounded-[2px] bg-[#17191F] border-2 border-[#464652] px-3 text-base sm:text-xs text-[#F4ECDA] tabular-nums focus:border-[#D7B273] disabled:opacity-60"
             >
               {playerOptions.map((n) => (
                 <option key={n} value={n}>
@@ -81,12 +87,12 @@ export function HostSettingsPanel({
           </label>
 
           <label className="space-y-1.5 block">
-            <span className="text-[11px] text-[#9B968B] block">Maximum Players</span>
+            <span className="font-mono text-xs text-[#A9A9B1] block">Maximum Players</span>
             <select
               disabled={!isHost || saving}
               value={settings.maxPlayers}
               onChange={(e) => handleMaxChange(Number(e.target.value))}
-              className="w-full min-h-[44px] rounded-xl bg-[#121216] border border-white/10 px-3 text-base sm:text-xs text-[#F0EDE6] tabular-nums focus:outline-none focus:border-[#C9A45C] disabled:opacity-60"
+              className="w-full min-h-[44px] rounded-[2px] bg-[#17191F] border-2 border-[#464652] px-3 text-base sm:text-xs text-[#F4ECDA] tabular-nums focus:border-[#D7B273] disabled:opacity-60"
             >
               {playerOptions
                 .filter((n) => n >= Math.max(settings.minPlayers, playerCount))
@@ -99,20 +105,20 @@ export function HostSettingsPanel({
           </label>
         </div>
 
-        {/* Clean inline auto-balanced role composition preview */}
-        <div className="pt-2 space-y-1 text-xs text-[#9B968B] leading-relaxed">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[#CFCAC0]">
-            <span className="tabular-nums">
+        {/* Auto-balanced role composition preview */}
+        <div className="p-3 bg-[#17191F] border border-[#464652] rounded-[2px] space-y-1.5 text-xs text-[#A9A9B1] leading-relaxed">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[#E8D9B7]">
+            <span className="font-mono tabular-nums">
               {isAtActualCount
                 ? `Auto-balanced for ${effectiveCount} seated players`
                 : `Preview at ${effectiveCount} players (minimum to start)`}
             </span>
-            <span className="text-[11px] text-[#DFD0AE] tabular-nums">
+            <span className="font-mono text-[11px] text-[#D7B273] tabular-nums">
               {summary.crew} Crew · {summary.imposter} Imposter{summary.imposter === 1 ? '' : 's'}
               {summary.independent > 0 ? ` · ${summary.independent} Independent` : ''}
             </span>
           </div>
-          <p>
+          <p className="text-[#A9A9B1]">
             {Object.entries(previewCounts)
               .filter(([, count]) => (count ?? 0) > 0)
               .map(([roleId, count]) => `${count}× ${ROLE_REGISTRY[roleId as RoleId]?.name ?? roleId}`)
@@ -121,12 +127,16 @@ export function HostSettingsPanel({
         </div>
       </div>
 
+      <PixelDivider />
+
       {/* Timers */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-white/10">
-        <label className="space-y-1.5 block">
-          <span className="text-xs text-[#CFCAC0] flex justify-between">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <label className="space-y-2 block">
+          <span className="text-xs text-[#E8D9B7] flex justify-between gap-2">
             <span>Discussion</span>
-            <span className="font-mono tabular-nums text-[#DFD0AE]">{settings.discussionDurationSec}s</span>
+            <span className="font-mono tabular-nums text-[#D7B273] font-semibold">
+              {settings.discussionDurationSec}s
+            </span>
           </span>
           <input
             type="range"
@@ -136,24 +146,26 @@ export function HostSettingsPanel({
             disabled={!isHost || saving}
             value={settings.discussionDurationSec}
             onChange={(e) => onUpdate({ discussionDurationSec: Number(e.target.value) })}
-            className="w-full accent-[#C9A45C]"
+            className="w-full min-h-[28px]"
           />
         </label>
 
         <div className="space-y-1.5">
-          <span className="text-xs text-[#CFCAC0] flex justify-between">
+          <span className="text-xs text-[#E8D9B7] flex items-center justify-between gap-2">
             <span>Voting</span>
-            <span className="text-[11px] uppercase tracking-wider text-[#DFD0AE]">Untimed</span>
+            <StatusTag tone="info">Untimed</StatusTag>
           </span>
-          <p className="text-[11px] text-[#9B968B] leading-snug pt-0.5">
+          <p className="text-xs text-[#A9A9B1] leading-snug pt-0.5">
             One sealed, final vote per eligible guest.
           </p>
         </div>
 
-        <label className="space-y-1.5 block">
-          <span className="text-xs text-[#CFCAC0] flex justify-between">
+        <label className="space-y-2 block">
+          <span className="text-xs text-[#E8D9B7] flex justify-between gap-2">
             <span>Shared Night</span>
-            <span className="font-mono tabular-nums text-[#DFD0AE]">{settings.nightActionDurationSec}s</span>
+            <span className="font-mono tabular-nums text-[#D7B273] font-semibold">
+              {settings.nightActionDurationSec}s
+            </span>
           </span>
           <input
             type="range"
@@ -163,13 +175,15 @@ export function HostSettingsPanel({
             disabled={!isHost || saving}
             value={settings.nightActionDurationSec}
             onChange={(e) => onUpdate({ nightActionDurationSec: Number(e.target.value) })}
-            className="w-full accent-[#C9A45C]"
+            className="w-full min-h-[28px]"
           />
         </label>
       </div>
 
+      <PixelDivider />
+
       {/* Rule toggles */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-4 border-t border-white/10">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
         {[
           {
             key: 'revealRoleOnElimination' as const,
@@ -196,16 +210,21 @@ export function HostSettingsPanel({
             key={item.key}
             type="button"
             disabled={!isHost || saving}
+            aria-pressed={item.val}
             onClick={() => onUpdate({ [item.key]: !item.val })}
-            className="min-h-[44px] flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#121216] border border-white/8 text-left disabled:opacity-60"
+            className={`min-h-[48px] flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-[2px] border-2 text-left transition-colors disabled:opacity-60 ${
+              item.val
+                ? 'bg-[#222B27] border-[#5F9E78] hover:border-[#8ED0A6]'
+                : 'bg-[#17191F] border-[#464652] hover:border-[#636373]'
+            }`}
           >
-            <span className="text-xs text-[#CFCAC0]">{item.label}</span>
-            <span className={`text-xs font-medium ${item.val ? 'text-[#C9A45C]' : 'text-[#6F6B63]'}`}>
+            <span className="text-xs text-[#E8D9B7] leading-snug">{item.label}</span>
+            <StatusTag tone={item.val ? 'success' : 'muted'} className="shrink-0">
               {item.val ? 'On' : 'Off'}
-            </span>
+            </StatusTag>
           </button>
         ))}
       </div>
-    </div>
+    </PixelPanel>
   );
 }

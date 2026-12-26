@@ -11,6 +11,7 @@ export interface BotObservationPlayer {
   readonly id: string;
   readonly seatIndex: number;
   readonly isAlive: boolean;
+  readonly eliminationReason?: 'night_attack' | 'day_vote' | 'bodyguard_sacrifice';
   readonly revealedRole?: RoleId;
   readonly revealedFaction?: Faction;
 }
@@ -24,10 +25,14 @@ export interface BotObservationPrivateRole {
   readonly roleId: RoleId;
   readonly faction: Faction;
   readonly usesRemaining?: number;
+  readonly cooldownRemainingNights?: number;
   readonly lastProtectedTargetId?: string;
   readonly silencedThisNight: boolean;
   readonly promotedToAssassin?: boolean;
   readonly executionerTargetId?: string;
+  readonly executionerTargetIds?: readonly string[];
+  readonly executionerCompletedTargetIds?: readonly string[];
+  readonly executionerQuota?: number;
   readonly instinctCardId?: InstinctCardId;
   readonly instinctCardUsed?: boolean;
   readonly fellowImposters?: readonly BotObservationFellowImposter[];
@@ -96,6 +101,7 @@ export function buildBotObservation(state: ClientGameState): BotObservation | nu
         id: string;
         seatIndex: number;
         isAlive: boolean;
+        eliminationReason?: 'night_attack' | 'day_vote' | 'bodyguard_sacrifice';
         revealedRole?: RoleId;
         revealedFaction?: Faction;
       } = {
@@ -103,6 +109,9 @@ export function buildBotObservation(state: ClientGameState): BotObservation | nu
         seatIndex: Number(p.seatIndex),
         isAlive: Boolean(p.isAlive),
       };
+      if (p.eliminationReason !== undefined) {
+        entry.eliminationReason = p.eliminationReason;
+      }
       if (p.revealedRole !== undefined) {
         entry.revealedRole = p.revealedRole;
       }
@@ -120,10 +129,14 @@ export function buildBotObservation(state: ClientGameState): BotObservation | nu
       roleId: RoleId;
       faction: Faction;
       usesRemaining?: number;
+      cooldownRemainingNights?: number;
       lastProtectedTargetId?: string;
       silencedThisNight: boolean;
       promotedToAssassin?: boolean;
       executionerTargetId?: string;
+      executionerTargetIds?: readonly string[];
+      executionerCompletedTargetIds?: readonly string[];
+      executionerQuota?: number;
       instinctCardId?: InstinctCardId;
       instinctCardUsed?: boolean;
       fellowImposters?: readonly BotObservationFellowImposter[];
@@ -136,6 +149,9 @@ export function buildBotObservation(state: ClientGameState): BotObservation | nu
     if (typeof srcRole.usesRemaining === 'number') {
       builtRole.usesRemaining = srcRole.usesRemaining;
     }
+    if (typeof srcRole.cooldownRemainingNights === 'number') {
+      builtRole.cooldownRemainingNights = srcRole.cooldownRemainingNights;
+    }
     if (typeof srcRole.lastProtectedTargetId === 'string') {
       builtRole.lastProtectedTargetId = srcRole.lastProtectedTargetId;
     }
@@ -144,6 +160,19 @@ export function buildBotObservation(state: ClientGameState): BotObservation | nu
     }
     if (typeof srcRole.executionerTargetId === 'string') {
       builtRole.executionerTargetId = srcRole.executionerTargetId;
+    }
+    if (Array.isArray(srcRole.executionerTargets)) {
+      builtRole.executionerTargetIds = Object.freeze(
+        srcRole.executionerTargets.map((t) => String(t.playerId))
+      );
+    }
+    if (Array.isArray(srcRole.executionerCompletedTargetIds)) {
+      builtRole.executionerCompletedTargetIds = Object.freeze(
+        srcRole.executionerCompletedTargetIds.map(String)
+      );
+    }
+    if (typeof srcRole.executionerQuota === 'number') {
+      builtRole.executionerQuota = srcRole.executionerQuota;
     }
     if (srcRole.instinctCard) {
       builtRole.instinctCardId = srcRole.instinctCard.id;

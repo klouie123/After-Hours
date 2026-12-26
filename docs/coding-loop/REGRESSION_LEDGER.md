@@ -1,0 +1,151 @@
+# AFTER HOURS — Regression & Verification Ledger
+
+---
+
+## Baseline Ledger (Captured Before Stage A Edits)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 101 test suites passed** | `VERIFIED` | Includes bot, voting, victory, imposter intelligence, flexible night, D-01 reconciler (11 tests), and 15s Nightfall (5 tests) |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Ran freshly prior to Stage A source changes |
+| Production Bundle | `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` 1.10s, `server.js` 239.4kb) | `VERIFIED` | Ran freshly prior to Stage A source changes |
+| Audio Checksums | `sha256sum -c /tmp/audio_baseline.sha256 --quiet` | **32/32 MP3 files verified intact** | `VERIFIED` | 16 EN + 16 FIL |
+| Git Working Tree Diff | `test -d .git` | **GIT_ABSENT** | `VERIFIED` | No `.git/` directory in container |
+| Android Chrome Physical Test | Real device browser check | **NOT RUN** | `UNKNOWN` | No physical device / browser runtime available in container |
+| iOS Safari Physical Test | Real device WebKit check | **NOT RUN** | `UNKNOWN` | No physical device / Safari WebKit available in container |
+
+---
+
+## Stage A Post-Implementation Ledger (`CHK-A1` — Freshly Executed)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 106 test suites passed** (`101` baseline + `5` Stage A suites) | `VERIFIED` | Ran after final `GamePage.tsx` and `stageAMobileShell.test.ts` edits |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Co-executed after final edits |
+| Applet & Production Build | `compile_applet` + `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `1.01s`, `server.js` `239.4kb`) | `VERIFIED` | `dist/index.html` and `server.js` timestamps verified newer than all source files |
+| Audio Checksums & Dist Sync | `sha256sum -c /tmp/audio_baseline.sha256 --quiet && diff -rq public/audio dist/audio` | **32/32 MP3 files intact, dist/audio identical** | `VERIFIED` | Zero edits to `audio.ts`, `audioRegistry.ts`, `narrationLocalization.ts`, or MP3s |
+| Legacy JPG & Secret Scan | Read-only filesystem & `src/` scan | **13 JPGs preserved (6 photo + 6 pixel + screenshot); 0 secret hits in `src/`** | `VERIFIED` | Zero deletions or key leaks |
+| Protected File Mtimes | Read-only `statSync` check | **Untouched** (`package.json`, `shared/types.ts`, `game/*`, `server/*`, `audio*`, `reconciler`, `App.tsx`) | `VERIFIED` | Strictly within Stage A ownership |
+| Git Working Tree Diff | `test -d .git` | **GIT_ABSENT** (`false`) | `VERIFIED` | No `.git/` metadata available in container |
+| Android Chrome Physical Test | Real device Chrome touch/viewport QA | **NOT RUN** | `UNKNOWN` | No physical device or browser runtime in container |
+| iOS Safari Physical Test | Real device WebKit `100dvh`/safe-area QA | **NOT RUN** | `UNKNOWN` | No physical device or Safari WebKit runtime in container |
+
+### Stage A Test Coverage Breakdown (`tests/stageAMobileShell.test.ts`)
+- Fixed viewport shell (`h-[100dvh]`, `overflow-hidden`, `md:grid-cols-12`, `xl:col-span-8`) and accessible `BottomGameDock` (`Story`, `Role`, `Players`, `Chat`).
+- `FixedNarratorStage` / `CinematicNarrator` `fixedLayout` reserved caption container (`data-reserved-caption="true"`) & `D-04` separated slider/checkbox labels.
+- `PlayerRosterStage` renders `6–20` players with `data-player-id`, shows Imposter Allies only to living non-Display Imposters, zero secret role leaks.
+- `PrivateRoleOverlay` re-conceals on close/dismiss and mounts zero secret role strings while concealed.
+- `ChatBottomSheet` enforces channel permissions (`lobby`, `public`, `imposter`, `ghost`) and Display read-only isolation.
+- Single `useServerCountdown` timing source and Display Mode (`if (state.isDisplayMode)`) preserved in `GamePage.tsx`.
+
+---
+
+## Stage B Post-Implementation Ledger (`CHK-B1` — Freshly Executed)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 113 test suites passed** (`106` baseline/Stage A + `7` Stage B suites) | `VERIFIED` | Ran after final `LobbyPage.tsx` and `tests/stageBMobileSkillDeck.test.ts` updates |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Co-executed cleanly with `compile_applet` after final edits |
+| Applet & Production Build | `compile_applet` + `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `1.02s`, `server.js` `239.4kb`) | `VERIFIED` | `dist/index.html` and `server.js` mtimes (`16:54`) newer than all edited source files |
+| Audio Checksums & Dist Sync | `sha256sum -c /tmp/audio_baseline.sha256 --quiet && diff -rq public/audio dist/audio` | **32/32 MP3 files intact, `dist/audio` identical** | `VERIFIED` | Zero edits to `audio.ts`, `audioRegistry.ts`, `narrationLocalization.ts`, or MP3s |
+| Secret & Protected Files Scan | `grep` scan of `src/` + `stat` mtime check | **0 secret hits; protected files untouched** | `VERIFIED` | `package.json`, `game/engine/stateMachine.ts`, `server/gameManager.ts`, `CountdownTimer.tsx`, `phaseDeadlineReconciler.ts`, `App.tsx`, `audio.ts` untouched |
+| Git Working Tree Diff | `test -d .git` | **GIT_ABSENT** | `VERIFIED` | No `.git/` directory available in container |
+| Android Chrome Physical Test | Real device browser touch/drag QA | **NOT RUN** | `UNKNOWN` | No physical device or browser runtime in container |
+| iOS Safari Physical Test | Real device WebKit Pointer Events QA | **NOT RUN** | `UNKNOWN` | No physical device or Safari WebKit runtime in container |
+
+### Stage B Test Coverage Breakdown (`tests/stageBMobileSkillDeck.test.ts`)
+- Stage B0 `HomePage` (`h-[100dvh]`, `Play`, `How to Play`, `Roles`, `Archive`, `Sign In`, desktop `md+` intact) & `CreateRoomPage` (`Host & Emblem` / `Room Rules`, pinned submit, single `#host-name`).
+- Stage B0 `LobbyPage` strict Host (`Host Settings`, `QA Bot Players`, `Start Match`, `data-lobby-roster-scroll="true"`) vs Guest (`Room Info`, `Match Overview`, zero host/bot controls) with 20 players.
+- Stage B1 `useCardDrag` (`DRAG_THRESHOLD_PX === 10`, `GHOST_VERTICAL_OFFSET_PX === 28`, hit-testing `data-player-drop-id`, zero auto-submit drop rule, `pointercancel`/`blur`/`visibilitychange`/multi-touch guards).
+- Stage B1 `SkillCard` (`touch-none` strictly scoped to draggable active cards) & `DragOverlayGhost` (`translate3d` with `-28px` vertical offset).
+- Stage B1 `SkillDeck` (single-prompt `NIGHT_ACTIONS`, `Skip Tonight`, `Night Action Passed` finality, standby passive/objective cards, `VOTING` `2x Vote` + `Abstain`).
+- Stage B1 `ActionConfirmDock` (explicit `Confirm Action` / `Update Target`, 1-step `Confirm Skip Tonight`, `anonymous_tip` input, Imposter ally vote warning, confirmed selection preserved on invalid replacement).
+- Stage B1 `PlayerRosterStage` (`data-player-drop-id`, `data-target-eligible`, `Confirmed`/`Staged` indicators) & `GamePage.tsx` Stage B1 slots + Imposter secrecy guard.
+
+---
+
+## Stage C Post-Implementation Ledger (`CHK-C1` — Freshly Executed)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 118 test suites passed** (`113` prior + `5` Stage C suites) | `VERIFIED` | Ran freshly after final Stage C edits |
+| TypeScript Check | `lint_applet` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Co-executed cleanly with `compile_applet` |
+| Applet & Production Build | `compile_applet` + `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `927ms`, `server.js` `239.4kb`) | `VERIFIED` | Rebuilt cleanly after final edits |
+| Audio Checksums & Dist Sync | `sha256sum -c /tmp/stage_c_audio_baseline.sha256 --quiet && diff -rq public/audio dist/audio` | **32/32 MP3 files intact, `dist/audio` identical** | `VERIFIED` | Zero edits to audio registry or MP3s |
+| Secret & Protected Files Scan | `grep` scan of `src/` + `stat` mtime check | **0 secret hits; protected files untouched** | `VERIFIED` | `server.ts`, `gameManager.ts`, `roleRegistry.ts`, `stateMachine.ts`, `shared/types.ts`, `audio*`, `reconciler`, `App.tsx`, `package.json` untouched |
+| Git Working Tree Diff | `test -d .git` | **GIT_ABSENT** | `VERIFIED` | No `.git/` directory available in container |
+| Android Chrome Physical Test | Real device browser touch/drag/overlay QA | **NOT RUN** | `UNKNOWN` | No physical device or browser runtime in container |
+| iOS Safari Physical Test | Real device WebKit `100dvh`/overlay/drag QA | **NOT RUN** | `UNKNOWN` | No physical device or Safari WebKit runtime in container |
+
+### Stage C Test Coverage Breakdown (`tests/stageCAdaptiveTargetUx.test.ts`)
+- `computeAdaptiveTargetGrid` fits `6`, `10`, `15`, and `20` players without outer/grid scrolling across `320x568`, `360x740`, `390x844`, `412x915`, `768x1024`, `1280x800`, and short landscape `667x375` (`>= 44px` tile height), plus triggers honest `requiresScrollFallback` on ultra-short constrained height (`320x380`).
+- `TargetSelectionOverlay` renders 20-player grids, Doctor repeat-target locks (`Protected Last Night`), Assassin Night 1 Truce locks (`Ally · Locked`), Silencer non-blocking ally caution (`Staged · Ally Caution` + banner), floating draggable card, explicit Confirm / Skip / Cancel, and timer formatting.
+- `NoticeOverlayLayer` renders `pointer-events-none` absolute stack capped at 2 visible notices with individual dismissal buttons and zero layout flow shift.
+- `deriveRoleUxState` covers all 15 roles accurately (including Sheriff `Recharging` during `NIGHT_ACTIONS`, Assassin Night 1 Truce, Psychic eliminated-target lock, Bodyguard/Psychic uses, Executioner mark, Crew Instinct card) and `PrivateRoleCard` preserves concealed DOM emptiness.
+- Collectible showcase `SkillCard` + `GameViewportShell` centerpiece expansion without `mobileRosterSlot` + removal of redundant `Open My Role` button in `ROLE_ASSIGNMENT` while keeping `ROLE_BRIEFING` (`I'm Ready`, `Open Sealed Role Card`) intact.
+
+---
+
+## Stage D Read-Only Audit Ledger (`CHK-D1` — Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 118 test suites passed** | `VERIFIED` | Zero code edits made in Stage D |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Re-verified cleanly at Stage D close |
+| Audio Checksums | `32` MP3 SHA-256 baseline | **32/32 MP3 files intact** | `VERIFIED` | Zero audio or registry changes |
+| Read-Only Source Check | Timestamp / mtime audit of `src/`, `game/`, `server/`, `shared/`, `tests/`, `supabase/`, `public/` | **0 non-doc files modified** | `VERIFIED` | Only `docs/stage-d/*` and `docs/coding-loop/*` updated |
+| Physical Device / Live Production DB | Real mobile Chrome/Safari & hosted Supabase | **NOT RUN** | `UNKNOWN` | No physical device or live DB session attached |
+
+---
+
+## Stage E Implementation Ledger (`CHK-E1` — Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 120 test suites passed** | `VERIFIED` | Added `stageEEliminationStatus.test.ts` & `stageEAnonymousVotingResults.test.ts` |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | No type issues |
+| Applet & Production Build | `compile_applet` + `npm run build` | **Passed** | `VERIFIED` | Clean bundle and server build |
+| Audio Checksums | `32` MP3 SHA-256 baseline | **32/32 MP3 files intact** | `VERIFIED` | Protected assets untouched |
+
+---
+
+## Stage F Final Audit Ledger (`CHK-F1` — Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 120 test suites passed** | `VERIFIED` | Full regression run |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Verified cleanly |
+| Production Bundle | `npm run build` | **Passed** | `VERIFIED` | Zero build warnings or errors |
+| Audio Checksums | `32` MP3 SHA-256 baseline | **32/32 MP3 files intact** | `VERIFIED` | Human audio untouched |
+| Readiness Verdict | Read-only release readiness evaluation | **READY FOR PUBLIC RELEASE (WITH LIMITATIONS)** | `VERIFIED` | All criteria satisfied |
+
+---
+
+## Stage RELEASE-PREP-1 Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 127 test suites passed** | `VERIFIED` | 7 new suites in `tests/releasePrepNarrator.test.ts` |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Zero type errors |
+| Applet & Production Build | `compile_applet` + `npm run build` | **Passed** | `VERIFIED` | Client dist and server bundle verified |
+| Human Audio Baseline | SHA-256 checksum verification | **32/32 MP3 files intact** | `VERIFIED` | 16 EN + 16 FIL human audio untouched |
+| AI Audio Archive & Mirror | SHA-256 checksum comparison | **8/8 MP3 files match bit-for-bit** | `VERIFIED` | `archive/narrator/ai-charon/` mirrored to `public/audio-ai/` |
+| Voice Settings & Defaults | Test suite validation | **Passed** | `VERIFIED` | Human Narrator default strictly verified across unconfigured players |
+| Audio Playback & Fallback | Audio service execution test | **Passed** | `VERIFIED` | Missing AI clips trigger captions without cross-substituting human voice |
+
+---
+
+## Stage NARRATOR-COMPLETE-2 Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 127 test suites passed** | `VERIFIED` | Verified with all 20 AI recordings registered and SHA-256 validated |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Zero type errors |
+| Applet & Production Build | `compile_applet` + `npm run build` | **Passed** | `VERIFIED` | Client dist and server bundle verified |
+| Human Audio Baseline | SHA-256 checksum verification | **32/32 MP3 files intact** | `VERIFIED` | 16 EN + 16 FIL human audio untouched |
+| AI Audio Archive & Mirror | SHA-256 checksum comparison | **20/20 MP3 files match bit-for-bit** | `VERIFIED` | 10 EN + 10 FIL files mirrored to `public/audio-ai/` |
+| AI Audio Format & Decoding | `ffmpeg` decoding & `ffprobe` format inspection | **20/20 MP3 files verified** | `VERIFIED` | Mono, 44.1 kHz, ~80 kbps, loudness normalized to -16 LUFS |
+| AI Quota Documentation | Free tier rate-limit detection | **Documented at `night_whisper_4`** | `VERIFIED` | Safe pause; 26 remaining pending files tracked |
+
+
+

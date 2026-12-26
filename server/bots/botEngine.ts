@@ -225,6 +225,21 @@ function decideRoleAbility(
   const roleId = prompt.roleId ?? observation.privateRole?.roleId;
   const targets = prompt.eligibleTargetIds;
 
+  // Respect First Night Truce: Assassin cleanly skips on Night 1 instead of triggering 400
+  if (roleId === 'assassin' && prompt.nightNumber === 1 && prompt.allowsSkip) {
+    return {
+      decision: {
+        kind: 'night_action',
+        payload: {
+          promptId: prompt.promptId,
+          targetId: null,
+          skip: true,
+        },
+      },
+      nextRngState: rngState,
+    };
+  }
+
   const skipRoll = nextRng(rngState);
   let state = skipRoll.nextState;
 
@@ -383,12 +398,23 @@ function decideVote(
     };
   }
 
-  // Aggressive or Executioner prioritizes legitimate own Executioner objective
-  const execTargetId = observation.privateRole?.executionerTargetId;
-  if (execTargetId && eligible.includes(execTargetId) && profile !== 'random') {
+  // Defensive or aggressive Executioner prioritizes any active living mark on their contract
+  const completedSet = new Set(observation.privateRole?.executionerCompletedTargetIds ?? []);
+  const activeExecTargets =
+    observation.privateRole?.executionerTargetIds &&
+    observation.privateRole.executionerTargetIds.length > 0
+      ? observation.privateRole.executionerTargetIds.filter(
+          (id) => !completedSet.has(id) && eligible.includes(id)
+        )
+      : observation.privateRole?.executionerTargetId &&
+        eligible.includes(observation.privateRole.executionerTargetId)
+      ? [observation.privateRole.executionerTargetId]
+      : [];
+  if (activeExecTargets.length > 0 && profile !== 'random') {
+    const execPick = drawIndex(state, activeExecTargets.length);
     return {
-      decision: { kind: 'vote', targetId: execTargetId },
-      nextRngState: state,
+      decision: { kind: 'vote', targetId: activeExecTargets[execPick.index] ?? activeExecTargets[0] },
+      nextRngState: execPick.nextState,
     };
   }
 

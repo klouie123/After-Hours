@@ -31,6 +31,10 @@ import {
   type ConnectionStatus,
   type RealtimeSubscription,
 } from './services/realtime.ts';
+import {
+  PhaseDeadlineReconciler,
+  type RefreshStateResult,
+} from './services/phaseDeadlineReconciler.ts';
 import { seedNarratorHistorySafely } from './services/audio.ts';
 import {
   isSupabaseAuthConfigured,
@@ -73,6 +77,13 @@ function AfterHoursApp() {
   const subRef = useRef<RealtimeSubscription | null>(null);
   const gameStateRef = useRef<ClientGameState | null>(null);
   gameStateRef.current = gameState;
+  const activeRoomCodeRef = useRef<string | null>(gameState?.roomCode ?? null);
+  activeRoomCodeRef.current = gameState?.roomCode ?? null;
+  const refreshInFlightRef = useRef<{
+    roomCode: string;
+    promise: Promise<RefreshStateResult>;
+  } | null>(null);
+  const deadlineReconcilerRef = useRef<PhaseDeadlineReconciler | null>(null);
   const wakeRetryAbortRef = useRef<AbortController | null>(null);
   const nightActionKeyTrackerRef = useRef<NightActionDraftKeyTracker>(new NightActionDraftKeyTracker());
   const activePromptId = gameState?.activePrompt?.promptId ?? null;
@@ -91,8 +102,23 @@ function AfterHoursApp() {
   useEffect(() => () => cancelWakeRetry(), [cancelWakeRetry]);
 
   const applyAuthoritativeState = useCallback(
-    (next: ClientGameState) => {
+    (next: ClientGameState, opts?: { expectedRoomCode?: string | null }): boolean => {
+      if (opts && opts.expectedRoomCode !== undefined) {
+        if (!opts.expectedRoomCode || activeRoomCodeRef.current !== opts.expectedRoomCode) {
+          return false;
+        }
+        if (next.roomCode !== opts.expectedRoomCode) {
+          return false;
+        }
+      }
+      const current = gameStateRef.current;
+      if (current && current.roomCode === next.roomCode && next.revision < current.revision) {
+        deadlineReconcilerRef.current?.onAuthoritativeState(current);
+        return false;
+      }
       cancelWakeRetry();
+      activeRoomCodeRef.current = next.roomCode;
+      gameStateRef.current = next;
       setLastRoomHint(next.roomCode);
       setRecoveryNotice(null);
       setGameState((prev) => {
@@ -100,18 +126,60 @@ function AfterHoursApp() {
         if (next.revision >= prev.revision) return next;
         return prev;
       });
+      deadlineReconcilerRef.current?.onAuthoritativeState(next);
+      return true;
     },
     [cancelWakeRetry]
   );
 
-  const refreshAuthoritativeState = useCallback(async () => {
-    try {
-      const res = await gameApi.getState();
-      applyAuthoritativeState(res.state);
-    } catch {
-      // Preserve existing state and allow caller to surface the action error
+  const refreshAuthoritativeState = useCallback((): Promise<RefreshStateResult> => {
+    const expectedRoomCode = activeRoomCodeRef.current;
+    if (!expectedRoomCode) {
+      return Promise.resolve({ ok: false, state: null, rejected: false });
     }
+    if (refreshInFlightRef.current && refreshInFlightRef.current.roomCode === expectedRoomCode) {
+      return refreshInFlightRef.current.promise;
+    }
+
+    const promise: Promise<RefreshStateResult> = gameApi
+      .getState()
+      .then((res) => {
+        const applied = applyAuthoritativeState(res.state, { expectedRoomCode });
+        return {
+          ok: applied,
+          state: gameStateRef.current,
+          rejected: false,
+        };
+      })
+      .catch((err) => ({
+        ok: false,
+        state: gameStateRef.current,
+        rejected: isSessionRejectedError(err),
+        error: err,
+      }))
+      .finally(() => {
+        if (refreshInFlightRef.current?.promise === promise) {
+          refreshInFlightRef.current = null;
+        }
+      });
+
+    refreshInFlightRef.current = { roomCode: expectedRoomCode, promise };
+    return promise;
   }, [applyAuthoritativeState]);
+
+  useEffect(() => {
+    const reconciler = new PhaseDeadlineReconciler({
+      getCurrentState: () => gameStateRef.current,
+      refreshState: () => refreshAuthoritativeState(),
+    });
+    deadlineReconcilerRef.current = reconciler;
+    return () => {
+      reconciler.dispose();
+      if (deadlineReconcilerRef.current === reconciler) {
+        deadlineReconcilerRef.current = null;
+      }
+    };
+  }, [refreshAuthoritativeState]);
 
   const startWakeRetryLoop = useCallback(
     (targetCode?: string) => {
@@ -300,40 +368,24 @@ function AfterHoursApp() {
     void attemptReconnect(cleanParam, { isInitialBoot: true });
   }, [attemptReconnect]);
 
-  const deadlineReconcileTimersRef = useRef<number[]>([]);
-  const clearDeadlineReconcile = useCallback(() => {
-    for (const id of deadlineReconcileTimersRef.current) {
-      window.clearTimeout(id);
-    }
-    deadlineReconcileTimersRef.current = [];
-  }, []);
-  useEffect(() => () => clearDeadlineReconcile(), [clearDeadlineReconcile]);
-
   const handlePhaseDeadlineExpired = useCallback(
-    (_deadlineAt: number, expiredPhase: ClientGameState['phase']) => {
-      clearDeadlineReconcile();
-      const attemptSync = () => {
-        const cur = gameStateRef.current;
-        if (!cur || cur.pause.isPaused || cur.phase !== expiredPhase) {
-          clearDeadlineReconcile();
-          return;
-        }
-        void refreshAuthoritativeState();
-      };
-      // Immediate check + bounded backoff retries only if server hasn't moved phase yet
-      attemptSync();
-      for (const delay of [600, 1500, 3000]) {
-        const id = window.setTimeout(attemptSync, delay);
-        deadlineReconcileTimersRef.current.push(id);
-      }
+    (deadlineAt: number, expiredPhase: ClientGameState['phase']) => {
+      const cur = gameStateRef.current;
+      if (!cur) return;
+      deadlineReconcilerRef.current?.start({
+        roomCode: cur.roomCode,
+        phase: expiredPhase,
+        deadlineAt,
+      });
     },
-    [clearDeadlineReconcile, refreshAuthoritativeState]
+    []
   );
 
   // Attach authoritative WebSocket subscription scoped strictly to active roomCode
   const activeRoomCode = gameState?.roomCode ?? null;
   useEffect(() => {
     if (!activeRoomCode) {
+      deadlineReconcilerRef.current?.stop();
       subRef.current?.close();
       subRef.current = null;
       return;
@@ -342,8 +394,7 @@ function AfterHoursApp() {
     const sub = subscribeToRoom({
       roomCode: activeRoomCode,
       onState: (next) => {
-        clearDeadlineReconcile();
-        applyAuthoritativeState(next);
+        applyAuthoritativeState(next, { expectedRoomCode: activeRoomCode });
       },
       onStatus: setConnectionStatus,
       onAuthError: () => {
@@ -362,7 +413,7 @@ function AfterHoursApp() {
     });
     subRef.current = sub;
     return () => {
-      clearDeadlineReconcile();
+      deadlineReconcilerRef.current?.stop();
       sub.close();
       subRef.current = null;
     };
@@ -370,7 +421,6 @@ function AfterHoursApp() {
     activeRoomCode,
     applyAuthoritativeState,
     attemptReconnect,
-    clearDeadlineReconcile,
     refreshAuthoritativeState,
   ]);
 
@@ -432,7 +482,11 @@ function AfterHoursApp() {
 
   const handleLeave = async () => {
     cancelWakeRetry();
+    deadlineReconcilerRef.current?.stop();
     const leavingCode = gameStateRef.current?.roomCode ?? recoveryNotice?.roomCode;
+    activeRoomCodeRef.current = null;
+    gameStateRef.current = null;
+    refreshInFlightRef.current = null;
     await gameApi.leaveRoom(leavingCode);
     subRef.current?.close();
     subRef.current = null;
@@ -456,6 +510,10 @@ function AfterHoursApp() {
 
   const handleDismissRecoveryToHome = () => {
     cancelWakeRetry();
+    deadlineReconcilerRef.current?.stop();
+    activeRoomCodeRef.current = null;
+    gameStateRef.current = null;
+    refreshInFlightRef.current = null;
     setLastRoomHint(null);
     setRecoveryNotice(null);
     setGameState(null);
@@ -468,9 +526,9 @@ function AfterHoursApp() {
 
   if (!bootChecked) {
     return (
-      <div className="min-h-[100dvh] bg-[#0A0A0C] text-[#DFD0AE] flex flex-col items-center justify-center gap-3 px-6 pt-safe pb-safe">
-        <p className="font-display text-2xl sm:text-3xl tracking-wider">AFTER HOURS</p>
-        <p className="text-xs text-[#9B968B]">Checking active session...</p>
+      <div className="min-h-[100dvh] bg-[#17191F] text-[#E8D9B7] flex flex-col items-center justify-center gap-3 px-6 pt-safe pb-safe">
+        <p className="font-pixel text-xl sm:text-2xl tracking-wider text-[#F4ECDA]">AFTER HOURS</p>
+        <p className="font-mono text-xs text-[#A9A9B1]">Checking active session...</p>
       </div>
     );
   }
@@ -478,25 +536,25 @@ function AfterHoursApp() {
   // Informative recovery screen when returning to a known room after transient error or dropped cookie
   if (!gameState && recoveryNotice) {
     return (
-      <div className="min-h-[100dvh] bg-[#0A0A0C] text-[#F0EDE6] flex items-center justify-center px-5 py-8 pt-safe pb-safe">
-        <div className="w-full max-w-md bg-[#121216] border border-[#C9A45C]/30 rounded-2xl p-6 sm:p-8 space-y-5 text-center">
-          <div className="space-y-1.5">
-            <p className="text-xs text-[#C9A45C] tracking-wide font-mono">
+      <div className="min-h-[100dvh] bg-[#17191F] text-[#E8D9B7] flex items-center justify-center px-5 py-8 pt-safe pb-safe">
+        <div className="mp-panel-brass w-full max-w-md p-6 sm:p-8 space-y-5 text-center">
+          <div className="space-y-2">
+            <p className="font-pixel text-[11px] uppercase tracking-wider text-[#D7B273]">
               {recoveryNotice.roomCode ? `ROOM ${recoveryNotice.roomCode}` : 'SESSION RECOVERY'}
             </p>
-            <h1 className="font-display text-3xl text-[#F0EDE6]">
+            <h1 className="font-display text-3xl text-[#F4ECDA]">
               {recoveryNotice.expired ? 'Session Could Not Restore' : 'Reconnecting to Your Room'}
             </h1>
-            <p className="text-sm text-[#9B968B] leading-relaxed">{recoveryNotice.message}</p>
+            <p className="text-sm text-[#A9A9B1] leading-relaxed">{recoveryNotice.message}</p>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
             <button
               type="button"
               onClick={() => void handleManualRetry()}
-              className="flex-1 min-h-[48px] px-5 py-3 rounded-lg bg-[#C9A45C] text-[#0A0A0C] font-semibold text-sm flex items-center justify-center gap-2 hover:bg-[#DFD0AE] transition-colors"
+              className="flex-1 min-h-[48px] px-5 py-3 mp-btn-bevel border-2 border-[#D7B273] bg-[#B58A4A] text-[#101217] font-semibold text-sm flex items-center justify-center gap-2 hover:bg-[#D7B273]"
             >
-              <RefreshCw className={`w-4 h-4 ${recoveryNotice.retrying ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${recoveryNotice.retrying ? 'animate-spin' : ''}`} aria-hidden="true" />
               <span>{recoveryNotice.retrying ? 'Retry Now' : 'Retry Connection'}</span>
             </button>
             <button
@@ -511,9 +569,9 @@ function AfterHoursApp() {
                   handleDismissRecoveryToHome();
                 }
               }}
-              className="flex-1 min-h-[48px] px-5 py-3 rounded-lg border border-white/15 text-[#CFCAC0] text-sm font-medium flex items-center justify-center gap-2 hover:text-[#F0EDE6] hover:border-white/30 transition-colors"
+              className="flex-1 min-h-[48px] px-5 py-3 mp-btn-bevel border-2 border-[#555666] bg-[#34343D] text-[#E8D9B7] text-sm font-medium flex items-center justify-center gap-2 hover:border-[#B58A4A] hover:text-[#F4ECDA]"
             >
-              <Home className="w-4 h-4" />
+              <Home className="w-4 h-4" aria-hidden="true" />
               <span>
                 {recoveryNotice.roomCode && recoveryNotice.expired ? 'Rejoin Room' : 'Return Home'}
               </span>
@@ -526,20 +584,20 @@ function AfterHoursApp() {
 
   if (gameState) {
     const recoveryBanner = recoveryNotice ? (
-      <div className="sticky top-0 z-50 px-4 py-2.5 pt-safe bg-[#1C1710] border-b border-[#C9A45C]/40 flex flex-wrap items-center justify-between gap-2 text-xs text-[#DFD0AE]">
-        <span className="min-w-0 truncate">{recoveryNotice.message}</span>
+      <div className="sticky top-0 z-50 px-4 py-2.5 pt-safe bg-[#2E271E] border-b-2 border-[#B58A4A] flex flex-wrap items-center justify-between gap-2 text-xs text-[#E8D9B7]">
+        <span className="min-w-0 font-mono">{recoveryNotice.message}</span>
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void handleManualRetry()}
-            className="px-3 py-1.5 min-h-[34px] rounded-md bg-[#C9A45C] text-[#0A0A0C] font-semibold hover:bg-[#DFD0AE]"
+            className="px-3 py-1.5 min-h-[40px] sm:min-h-[34px] mp-btn-bevel border-2 border-[#D7B273] bg-[#B58A4A] text-[#101217] font-semibold hover:bg-[#D7B273]"
           >
             {recoveryNotice.retrying ? 'Retry Now' : 'Retry'}
           </button>
           <button
             type="button"
             onClick={() => void handleLeave()}
-            className="px-2.5 py-1.5 min-h-[34px] rounded-md border border-white/15 text-[#CFCAC0] hover:text-[#F0EDE6]"
+            className="px-2.5 py-1.5 min-h-[40px] sm:min-h-[34px] rounded-[2px] border-2 border-[#555666] bg-[#34343D] text-[#E8D9B7] hover:border-[#B58A4A]"
           >
             Leave
           </button>

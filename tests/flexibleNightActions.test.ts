@@ -235,7 +235,7 @@ export function registerFlexibleNightActionsTests(test: TestFn) {
     assert.equal(bodyguard.isAlive, true, 'Intermediate target C must not be killed');
     assert.equal(observer.isAlive, false, 'Only final Assassin target D must be killed');
     assert.equal(room.roles.get(observer.id)?.instinctCardUsed, true);
-    assert.equal(room.roles.get(bodyguard.id)?.usesRemaining, 0);
+    assert.equal(room.roles.get(bodyguard.id)?.usesRemaining, 1);
   });
 
   test('Flexible Night Actions 8-11: Deadline rejection, unsubmitted expiration no-op, and final Skip/Pass semantics', () => {
@@ -881,7 +881,7 @@ export function registerFlexibleNightActionsTests(test: TestFn) {
       true,
       'Non-skipped Detective control action must resolve normally after recovery'
     );
-    assert.equal(recoveredRoom.roles.get(bodyguard.id)?.usesRemaining, 0);
+    assert.equal(recoveredRoom.roles.get(bodyguard.id)?.usesRemaining, 1);
 
     // 7. Idempotency: repeated recovery / resolution checks must never execute stale action or duplicate results
     const detCountBefore = (recoveredRoom.privateEvents.get(detective.id) ?? []).length;
@@ -1106,11 +1106,11 @@ export function registerFlexibleNightActionsTests(test: TestFn) {
     if (!expiredSubmit.ok) assert.equal(expiredSubmit.status, 408);
     assert.equal(room.idempotencyKeys.has('k-expired-key'), false);
 
-    // Resolution executes cleanly and Bodyguard usesRemaining decrements exactly once despite concurrent duplicates
+    // Resolution executes cleanly and Bodyguard keeps usesRemaining when their ward was not attacked
     await gm.flushPendingWrites();
     gm.tick(room.phaseDeadlineAt!);
     assert.equal(room.phase, 'MORNING_ANNOUNCEMENT');
-    assert.equal(room.roles.get(bodyguard.id)?.usesRemaining, 0);
+    assert.equal(room.roles.get(bodyguard.id)?.usesRemaining, 1);
     // crew5 was targeted by Assassin after Doctor skipped -> crew5 died, crew4 survived
     assert.equal(room.players.get(crew5.id)!.isAlive, false);
     assert.equal(room.players.get(crew4.id)!.isAlive, true);

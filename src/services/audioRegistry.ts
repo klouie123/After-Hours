@@ -380,3 +380,35 @@ export const AUDIO_ASSET_MANIFEST: Record<string, AudioAssetEntry> = {
     'Host-ended or draw conclusion.'
   ),
 };
+
+/**
+ * Authoritative set of verified AI Charon recordings deployed in public/audio-ai/.
+ * Missing lines stay silent with synchronized text captions.
+ */
+export const AI_READY_AUDIO_KEYS: Record<NarratorLanguage, ReadonlySet<string>> = {
+  en: new Set([
+    'lobby_welcome',
+    'night_intro_0',
+    'night_intro_1',
+    'night_intro_2',
+    'night_whisper_0',
+    'night_whisper_1',
+    'night_whisper_2',
+    'night_whisper_3',
+    'role_assignment',
+    'role_briefing',
+  ]),
+  fil: new Set([
+    'lobby_welcome',
+    'night_intro_0',
+    'night_intro_1',
+    'night_intro_2',
+    'night_whisper_0',
+    'night_whisper_1',
+    'night_whisper_2',
+    'night_whisper_3',
+    'role_assignment',
+    'role_briefing',
+  ]),
+};
+

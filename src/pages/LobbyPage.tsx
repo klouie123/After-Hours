@@ -1,11 +1,116 @@
 import { useEffect, useState } from 'react';
-import { Copy, Check, LogOut, Play, Settings, MessageSquare, Users, RefreshCw, Bot, UserPlus } from 'lucide-react';
-import type { BotProfile, ChatChannel, ClientGameState, RoomSettings } from '../../shared/types.ts';
+import {
+  Copy,
+  Check,
+  LogOut,
+  Play,
+  Settings,
+  Info,
+  MessageSquare,
+  Users,
+  RefreshCw,
+  Bot,
+  UserPlus,
+  AlertCircle,
+} from 'lucide-react';
+import type { BotProfile, ChatChannel, ClientGameState, RoleId, RoomSettings } from '../../shared/types.ts';
 import type { ConnectionStatus } from '../services/realtime.ts';
 import { audioEngine } from '../services/audio.ts';
+import {
+  getBalancedRoleCounts,
+  ROLE_REGISTRY,
+  summarizeRoleComposition,
+} from '../../game/roles/roleRegistry.ts';
 import { PlayerListPanel } from '../components/player/PlayerListPanel.tsx';
 import { HostSettingsPanel } from '../components/lobby/HostSettingsDrawer.tsx';
 import { ChatPanel } from '../components/chat/ChatPanel.tsx';
+import { PixelButton, PixelDivider, PixelNotice, PixelPanel, StatusTag } from '../components/ui/PixelUI.tsx';
+
+function GuestRoomInfoCard({
+  settings,
+  playerCount,
+}: {
+  settings: RoomSettings;
+  playerCount: number;
+}) {
+  const effectiveCount = Math.max(settings.minPlayers, Math.min(settings.maxPlayers, playerCount));
+  const previewCounts = getBalancedRoleCounts(effectiveCount);
+  const summary = summarizeRoleComposition(previewCounts);
+
+  return (
+    <PixelPanel tone="slate" className="p-4 sm:p-5 space-y-4">
+      <div className="space-y-1">
+        <p className="font-pixel text-[11px] uppercase tracking-wider text-[#D7B273]">
+          Room Information
+        </p>
+        <h3 className="font-display text-2xl text-[#F4ECDA]">Match Overview</h3>
+        <p className="text-xs text-[#A9A9B1] leading-relaxed">
+          Managed by the room host. Roles balance automatically from seated guests on start.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-3 gap-2 text-xs">
+        <div className="p-2.5 rounded-[2px] bg-[#17191F] border border-[#464652]">
+          <p className="font-pixel text-[9px] uppercase text-[#A9A9B1]">Players</p>
+          <p className="font-mono text-sm text-[#F4ECDA] tabular-nums mt-0.5">
+            {settings.minPlayers}–{settings.maxPlayers}
+          </p>
+        </div>
+        <div className="p-2.5 rounded-[2px] bg-[#17191F] border border-[#464652]">
+          <p className="font-pixel text-[9px] uppercase text-[#A9A9B1]">Discussion</p>
+          <p className="font-mono text-sm text-[#D7B273] tabular-nums mt-0.5">
+            {settings.discussionDurationSec}s
+          </p>
+        </div>
+        <div className="p-2.5 rounded-[2px] bg-[#17191F] border border-[#464652]">
+          <p className="font-pixel text-[9px] uppercase text-[#A9A9B1]">Night</p>
+          <p className="font-mono text-sm text-[#D7B273] tabular-nums mt-0.5">
+            {settings.nightActionDurationSec}s
+          </p>
+        </div>
+      </div>
+
+      <div className="p-3 bg-[#17191F] border border-[#464652] rounded-[2px] space-y-1.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[#E8D9B7]">
+          <span className="font-mono tabular-nums">
+            Role Mix ({effectiveCount} guests)
+          </span>
+          <span className="font-mono text-[11px] text-[#D7B273] tabular-nums">
+            {summary.crew} Crew · {summary.imposter} Imposter{summary.imposter === 1 ? '' : 's'}
+            {summary.independent > 0 ? ` · ${summary.independent} Indep` : ''}
+          </span>
+        </div>
+        <p className="text-[#A9A9B1] leading-relaxed">
+          {Object.entries(previewCounts)
+            .filter(([, count]) => (count ?? 0) > 0)
+            .map(([roleId, count]) => `${count}× ${ROLE_REGISTRY[roleId as RoleId]?.name ?? roleId}`)
+            .join(' · ')}
+        </p>
+      </div>
+
+      <PixelDivider />
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+        {[
+          { label: 'Reveal role on elimination', val: settings.revealRoleOnElimination },
+          { label: 'Tie votes spare all', val: settings.tieEliminatesNobody },
+          { label: 'Private Imposter chat', val: settings.imposterChatEnabled },
+          { label: 'Crew Instinct Cards', val: settings.allowInstinctCards },
+        ].map((rule) => (
+          <div
+            key={rule.label}
+            className="flex items-center justify-between gap-2 px-3 py-2 rounded-[2px] bg-[#17191F] border border-[#464652]"
+          >
+            <span className="text-[#E8D9B7]">{rule.label}</span>
+            <StatusTag tone={rule.val ? 'success' : 'muted'} className="shrink-0">
+              {rule.val ? 'On' : 'Off'}
+            </StatusTag>
+          </div>
+        ))}
+      </div>
+    </PixelPanel>
+  );
+}
 
 export function LobbyPage({
   state,
@@ -61,12 +166,18 @@ export function LobbyPage({
   }, [state.narrator.id]);
 
   const isHost = Boolean(state.self?.isHost);
+  const neededToStart = Math.max(0, state.settings.minPlayers - state.players.length);
   const canStart =
     isHost &&
     state.players.length >= state.settings.minPlayers &&
     state.players.length <= state.settings.maxPlayers;
 
-  const shareUrl = `${window.location.origin}/?room=${state.roomCode}`;
+  const seatedPct = Math.min(
+    100,
+    Math.round((state.players.length / Math.max(1, state.settings.minPlayers)) * 100)
+  );
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const shareUrl = `${origin}/?room=${state.roomCode}`;
 
   const copyText = async (text: string, which: 'code' | 'link') => {
     try {
@@ -95,17 +206,29 @@ export function LobbyPage({
     }
   };
 
+  const mobileTabs = isHost
+    ? ([
+        { id: 'players' as const, label: `Guests (${state.players.length})`, icon: Users },
+        { id: 'settings' as const, label: 'Host Settings', icon: Settings },
+        { id: 'chat' as const, label: 'Chat', icon: MessageSquare },
+      ] as const)
+    : ([
+        { id: 'players' as const, label: `Guests (${state.players.length})`, icon: Users },
+        { id: 'settings' as const, label: 'Room Info', icon: Info },
+        { id: 'chat' as const, label: 'Chat', icon: MessageSquare },
+      ] as const);
+
   return (
-    <div className="min-h-[100dvh] bg-[#0A0A0C] text-[#F0EDE6] flex flex-col pb-safe">
+    <div className="h-[100dvh] md:h-auto md:min-h-[100dvh] overflow-hidden md:overflow-visible bg-[#17191F] text-[#E8D9B7] flex flex-col pb-safe">
       {/* Compact Sticky Header with Safe Area */}
-      <header className="sticky top-0 z-30 pt-safe px-safe md:px-6 lg:px-8 bg-[#0A0A0C]/92 backdrop-blur-md border-b border-white/8">
-        <div className="h-14 md:h-16 max-w-7xl mx-auto flex items-center justify-between gap-3">
+      <header className="shrink-0 md:sticky top-0 z-30 pt-safe px-safe md:px-6 lg:px-8 bg-[#101217]/95 border-b-2 border-[#3C3D48]">
+        <div className="h-12 md:h-16 max-w-7xl mx-auto flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-            <span className="font-display text-lg md:text-2xl tracking-wider whitespace-nowrap shrink-0">
+            <span className="font-pixel text-xs sm:text-sm md:text-base font-bold tracking-wider text-[#E8D9B7] whitespace-nowrap shrink-0">
               AFTER HOURS
             </span>
-            <span className="text-[#6F6B63]" aria-hidden="true">·</span>
-            <span className="font-mono text-xs md:text-sm tracking-[0.18em] text-[#C9A45C] whitespace-nowrap">
+            <span className="text-[#94949F]" aria-hidden="true">/</span>
+            <span className="font-mono text-xs sm:text-sm font-semibold tracking-[0.18em] text-[#D7B273] whitespace-nowrap">
               {state.roomCode}
             </span>
           </div>
@@ -115,236 +238,333 @@ export function LobbyPage({
               <button
                 type="button"
                 onClick={() => onRetryConnection?.()}
-                className="min-h-[34px] px-2.5 rounded-md border border-[#E06C7C]/40 text-[11px] text-[#E06C7C] flex items-center gap-1 capitalize hover:bg-[#E06C7C]/10 whitespace-nowrap"
+                className="min-h-[40px] sm:min-h-[38px] px-2.5 rounded-[2px] border-2 border-[#8F353B] bg-[#3B2226] text-xs font-mono text-[#EE8C93] flex items-center gap-1.5 capitalize hover:bg-[#4c2b30] whitespace-nowrap"
               >
-                <RefreshCw className={`w-3 h-3 ${connectionStatus === 'reconnecting' ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${connectionStatus === 'reconnecting' ? 'animate-spin' : ''}`} aria-hidden="true" />
                 <span className="hidden sm:inline">{connectionStatus}</span>
               </button>
             ) : (
-              <span className="hidden sm:inline text-xs text-[#9B968B] capitalize">
-                {connectionStatus}
-              </span>
+              <StatusTag tone="success" className="hidden sm:inline-flex">
+                Connected
+              </StatusTag>
             )}
-            <button
-              type="button"
-              onClick={onLeave}
-              className="min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-lg text-xs text-[#9B968B] hover:text-[#F0EDE6] flex items-center gap-1.5 transition-colors whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5" />
+            <PixelButton variant="ghost" size="sm" onClick={onLeave} className="whitespace-nowrap">
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Leave</span>
-            </button>
+            </PixelButton>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-safe md:px-6 lg:px-8 py-5 md:py-8 space-y-6">
-        {/* Room invitation banner */}
-        <section className="flex flex-col md:flex-row md:items-end justify-between gap-5 pb-5 border-b border-white/10">
-          <div className="space-y-1.5 min-w-0">
-            <p className="text-xs text-[#C9A45C] tracking-wide tabular-nums">
-              Lobby · {state.players.length} of {state.settings.maxPlayers} guests seated
-            </p>
-            <h1 className="font-display text-3xl sm:text-4xl lg:text-5xl text-[#F0EDE6] leading-tight">
-              Room {state.roomCode}
-            </h1>
-            <p className="text-xs md:text-sm text-[#9B968B]">
-              Start anytime between{' '}
-              <span className="text-[#CFCAC0] tabular-nums">{state.settings.minPlayers}</span> and{' '}
-              <span className="text-[#CFCAC0] tabular-nums">{state.settings.maxPlayers}</span>{' '}
-              players — roles auto-balance from the actual seated count when the match begins.
-            </p>
-          </div>
+      <main className="flex-1 min-h-0 flex flex-col md:block max-w-7xl w-full mx-auto px-safe md:px-6 lg:px-8 py-2.5 md:py-7 gap-2.5 md:space-y-5 overflow-hidden md:overflow-visible">
+        {/* Compact Room Invitation & Primary CTA Banner */}
+        <PixelPanel tone="brass" className="shrink-0 p-3 sm:p-4 md:p-6 space-y-2.5 md:space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-2.5 md:gap-5">
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="font-pixel text-[10px] md:text-[11px] uppercase tracking-wider text-[#D7B273]">
+                    {isHost ? 'Host Lobby' : 'Waiting Lobby'}
+                  </span>
+                  <span className="text-[#94949F]" aria-hidden="true">·</span>
+                  <span className="font-mono text-xs text-[#E8D9B7] tabular-nums">
+                    {state.players.length}/{state.settings.maxPlayers} seated
+                  </span>
+                  {neededToStart > 0 ? (
+                    <StatusTag tone="brass">Need {neededToStart} more</StatusTag>
+                  ) : (
+                    <StatusTag tone="success">Ready to start</StatusTag>
+                  )}
+                </div>
+              </div>
 
-          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
-            <button
-              type="button"
-              onClick={() => copyText(state.roomCode, 'code')}
-              className="min-h-[44px] px-3.5 sm:px-4 py-2 rounded-lg bg-[#18181D] border border-white/10 text-xs font-medium text-[#F0EDE6] flex items-center gap-2 hover:border-[#C9A45C]/40 transition-colors whitespace-nowrap"
-            >
-              {copiedCode ? <Check className="w-3.5 h-3.5 text-[#C9A45C]" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copiedCode ? 'Code Copied' : 'Copy Code'}</span>
-            </button>
+              <h1 className="hidden md:block font-display text-4xl lg:text-5xl text-[#F4ECDA] leading-tight">
+                Room <span className="font-mono tracking-[0.12em] text-[#D7B273]">{state.roomCode}</span>
+              </h1>
 
-            <button
-              type="button"
-              onClick={() => copyText(shareUrl, 'link')}
-              className="min-h-[44px] px-3.5 sm:px-4 py-2 rounded-lg bg-[#18181D] border border-white/10 text-xs font-medium text-[#F0EDE6] flex items-center gap-2 hover:border-[#C9A45C]/40 transition-colors whitespace-nowrap"
-            >
-              {copiedLink ? <Check className="w-3.5 h-3.5 text-[#C9A45C]" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copiedLink ? 'Link Copied' : 'Invite Link'}</span>
-            </button>
+              <p className="hidden md:block text-sm text-[#A9A9B1] leading-relaxed max-w-2xl">
+                Start anytime between{' '}
+                <span className="font-mono text-[#F4ECDA] tabular-nums">{state.settings.minPlayers}</span> and{' '}
+                <span className="font-mono text-[#F4ECDA] tabular-nums">{state.settings.maxPlayers}</span>{' '}
+                players — roles auto-balance from the actual seated count when the match begins.
+              </p>
 
-            {!state.isDisplayMode && !isHost && state.self && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => handleAction(() => onToggleReady(!state.self!.isReady))}
-                className={`min-h-[44px] px-5 py-2 rounded-lg font-semibold text-xs transition-colors whitespace-nowrap ${
-                  state.self.isReady
-                    ? 'bg-[#202027] text-[#DFD0AE] border border-[#C9A45C]/40'
-                    : 'bg-[#C9A45C] text-[#0A0A0C] hover:bg-[#DFD0AE]'
-                }`}
+              {/* Stepped guest-readiness bar */}
+              <div className="pt-0.5 max-w-sm space-y-1">
+                <div className="flex items-center justify-between font-mono text-[10px] md:text-[11px] text-[#A9A9B1] tabular-nums">
+                  <span>Seated toward minimum</span>
+                  <span>
+                    {Math.min(state.players.length, state.settings.minPlayers)} / {state.settings.minPlayers}
+                  </span>
+                </div>
+                <div
+                  className="h-2 bg-[#17191F] border border-[#464652] rounded-[2px] overflow-hidden"
+                  role="progressbar"
+                  aria-valuenow={state.players.length}
+                  aria-valuemin={0}
+                  aria-valuemax={state.settings.minPlayers}
+                  aria-label="Seated players toward minimum"
+                >
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      neededToStart === 0 ? 'bg-[#5F9E78]' : 'bg-[#B58A4A]'
+                    }`}
+                    style={{ width: `${seatedPct}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2.5 shrink-0">
+              <PixelButton
+                variant="secondary"
+                size="sm"
+                onClick={() => copyText(state.roomCode, 'code')}
+                className="whitespace-nowrap md:min-h-[44px] md:px-4"
               >
-                {state.self.isReady ? 'Ready' : 'Mark Ready'}
-              </button>
-            )}
+                {copiedCode ? (
+                  <Check className="w-3.5 h-3.5 text-[#8ED0A6]" aria-hidden="true" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-[#D7B273]" aria-hidden="true" />
+                )}
+                <span>{copiedCode ? 'Copied' : 'Code'}</span>
+              </PixelButton>
 
-            {isHost && (
-              <button
-                type="button"
-                disabled={!canStart || busy}
-                onClick={() => handleAction(onStartGame)}
-                className="min-h-[44px] px-5 sm:px-6 py-2 rounded-lg bg-[#C9A45C] text-[#0A0A0C] font-semibold text-xs flex items-center gap-2 hover:bg-[#DFD0AE] disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+              <PixelButton
+                variant="secondary"
+                size="sm"
+                onClick={() => copyText(shareUrl, 'link')}
+                className="whitespace-nowrap md:min-h-[44px] md:px-4"
               >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                <span>Start Match</span>
-              </button>
-            )}
+                {copiedLink ? (
+                  <Check className="w-3.5 h-3.5 text-[#8ED0A6]" aria-hidden="true" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-[#D7B273]" aria-hidden="true" />
+                )}
+                <span>{copiedLink ? 'Link Copied' : 'Invite'}</span>
+              </PixelButton>
+
+              {!state.isDisplayMode && !isHost && state.self && (
+                <PixelButton
+                  variant={state.self.isReady ? 'secondary' : 'primary'}
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => handleAction(() => onToggleReady(!state.self!.isReady))}
+                  className="whitespace-nowrap ml-auto md:ml-0 md:min-h-[44px] md:px-5"
+                >
+                  {state.self.isReady ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[#8ED0A6]" aria-hidden="true" />
+                      <span>Ready</span>
+                    </>
+                  ) : (
+                    <span>Mark Ready</span>
+                  )}
+                </PixelButton>
+              )}
+
+              {isHost && (
+                <PixelButton
+                  variant="primary"
+                  size="sm"
+                  disabled={!canStart || busy}
+                  onClick={() => handleAction(onStartGame)}
+                  className="whitespace-nowrap ml-auto md:ml-0 md:min-h-[44px] md:px-5"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                  <span>Start Match</span>
+                </PixelButton>
+              )}
+            </div>
           </div>
-        </section>
+        </PixelPanel>
 
         {error && (
-          <div className="px-4 py-3 rounded-xl bg-[#8B2635]/20 border border-[#8B2635]/50 text-xs text-[#F0EDE6]">
-            {error}
+          <div className="shrink-0">
+            <PixelNotice tone="error" icon={<AlertCircle className="w-4 h-4 text-[#EE8C93]" aria-hidden="true" />}>
+              {error}
+            </PixelNotice>
           </div>
         )}
 
-        {/* Mobile segmented navigation (full-width scrollable to prevent 320px overflow) */}
-        <div className="flex md:hidden items-center gap-1 p-1 bg-[#18181D] rounded-xl w-full overflow-x-auto">
-          {[
-            { id: 'players' as const, label: `Guests (${state.players.length})`, icon: Users },
-            { id: 'settings' as const, label: 'Settings', icon: Settings },
-            { id: 'chat' as const, label: 'Chat', icon: MessageSquare },
-          ].map((item) => {
+        {/* Mobile segmented navigation (strictly scoped by Host vs Guest permission!) */}
+        <div
+          className="flex md:hidden shrink-0 items-center gap-1 p-1 bg-[#101217] border-2 border-[#464652] rounded-[2px] w-full overflow-x-auto"
+          role="tablist"
+          aria-label="Lobby sections"
+        >
+          {mobileTabs.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
+                role="tab"
+                aria-selected={active}
                 onClick={() => setTab(item.id)}
-                className={`flex-1 flex items-center justify-center gap-1.5 px-3 py-2 min-h-[42px] text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                  active ? 'bg-[#C9A45C]/20 text-[#DFD0AE]' : 'text-[#9B968B]'
+                className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-2 min-h-[42px] font-pixel text-[9px] sm:text-[10px] uppercase rounded-[2px] border-2 transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'bg-[#3A3022] border-[#B58A4A] text-[#F4ECDA]'
+                    : 'border-transparent text-[#A9A9B1] hover:text-[#F4ECDA]'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span>{item.label}</span>
               </button>
             );
           })}
         </div>
 
-        {/* Balanced 2-column layout on Tablet (md) and Desktop (lg+) */}
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-5 lg:gap-7 items-start">
-          <div className={`md:col-span-7 space-y-6 min-w-0 ${tab === 'players' ? 'block' : 'hidden md:block'}`}>
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-display text-2xl text-[#F0EDE6]">Seated Guests</h2>
+        {/* Fixed-height internal-scroll workspace on mobile; preserved 2-column grid on desktop */}
+        <div className="flex-1 min-h-0 flex flex-col md:grid md:grid-cols-12 md:gap-5 lg:gap-7 md:items-start overflow-hidden md:overflow-visible">
+          <div
+            className={`md:col-span-7 min-w-0 ${
+              tab === 'players'
+                ? 'flex-1 min-h-0 flex flex-col overflow-hidden md:block md:overflow-visible md:space-y-5'
+                : 'hidden md:block md:space-y-5'
+            }`}
+          >
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden md:block md:overflow-visible space-y-2.5 md:space-y-3">
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-xl md:text-2xl text-[#F4ECDA]">Seated Guests</h2>
                 {state.isQaBotMatch && (
-                  <span className="text-xs text-[#9B968B]">
-                    QA room · excluded from archives &amp; stats
-                  </span>
+                  <StatusTag tone="brass">QA room · no archive</StatusTag>
                 )}
               </div>
 
+              {/* Host-only QA Bot Management */}
               {isHost && !state.isDisplayMode && onAddBot && onFillBotsToMin && (
-                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#18181D] border border-white/8">
+                <PixelPanel tone="deep" className="shrink-0 p-2.5 sm:p-4 flex flex-wrap items-center justify-between gap-2.5">
                   <div className="space-y-0.5 min-w-0">
-                    <div className="flex items-center gap-1.5 text-xs font-medium text-[#DFD0AE]">
-                      <Bot className="w-3.5 h-3.5 text-[#C9A45C]" aria-hidden="true" />
+                    <div className="flex items-center gap-1.5 font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
+                      <Bot className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>QA Bot Players</span>
                     </div>
-                    <p className="text-[11px] text-[#9B968B]">
+                    <p className="text-[11px] sm:text-xs text-[#A9A9B1] hidden sm:block">
                       Bot matches are QA-only and cannot be archived or counted toward player stats.
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
                     <select
                       aria-label="Default bot profile"
                       disabled={busy}
                       value={botProfile}
                       onChange={(e) => setBotProfile(e.target.value as BotProfile)}
-                      className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#121216] border border-white/10 text-xs text-[#F0EDE6] focus:border-[#C9A45C]/50 focus:outline-none disabled:opacity-50"
+                      className="min-h-[40px] sm:min-h-[38px] px-2 py-1 rounded-[2px] bg-[#17191F] border-2 border-[#464652] text-xs text-[#F4ECDA] focus:border-[#D7B273] disabled:opacity-50"
                     >
                       <option value="random">Random</option>
                       <option value="defensive">Defensive</option>
                       <option value="aggressive">Aggressive</option>
                     </select>
-                    <button
-                      type="button"
+                    <PixelButton
+                      variant="secondary"
+                      size="sm"
                       disabled={busy || state.players.length >= state.settings.maxPlayers}
                       onClick={() => handleAction(() => onAddBot(botProfile))}
-                      className="min-h-[38px] px-3 py-1.5 rounded-lg border border-white/12 text-xs text-[#F0EDE6] hover:border-[#C9A45C]/45 flex items-center gap-1.5 disabled:opacity-40 transition-colors whitespace-nowrap"
+                      className="whitespace-nowrap"
                     >
                       <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
                       <span>Add Bot</span>
-                    </button>
+                    </PixelButton>
                     {state.players.length < state.settings.minPlayers && (
-                      <button
-                        type="button"
+                      <PixelButton
+                        variant="primary"
+                        size="sm"
                         disabled={busy}
                         onClick={() => handleAction(() => onFillBotsToMin(botProfile))}
-                        className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#C9A45C]/15 border border-[#C9A45C]/35 text-xs text-[#DFD0AE] hover:bg-[#C9A45C]/25 disabled:opacity-40 transition-colors whitespace-nowrap"
+                        className="whitespace-nowrap"
                       >
                         Fill to {Math.min(state.settings.minPlayers, state.settings.maxPlayers)}
-                      </button>
+                      </PixelButton>
                     )}
                   </div>
-                </div>
+                </PixelPanel>
               )}
 
-              <PlayerListPanel
-                players={state.players}
-                self={state.self}
-                isLobby={true}
-                canTransferHost={isHost}
-                onTransferHost={(id) => handleAction(() => onTransferHost(id))}
-                canManageBots={isHost && !state.isDisplayMode}
-                onUpdateBotProfile={
-                  onUpdateBotProfile
-                    ? (id, profile) => handleAction(() => onUpdateBotProfile(id, profile))
-                    : undefined
-                }
-                onRemoveBot={
-                  onRemoveBot ? (id) => handleAction(() => onRemoveBot(id)) : undefined
-                }
-                busy={busy}
-              />
+              {/* Large player rosters (up to 20) scroll internally inside fixed shell */}
+              <div
+                data-lobby-roster-scroll="true"
+                className="flex-1 min-h-0 overflow-y-auto overscroll-contain md:max-h-[440px] pr-0.5"
+              >
+                <PlayerListPanel
+                  players={state.players}
+                  self={state.self}
+                  isLobby={true}
+                  canTransferHost={isHost}
+                  onTransferHost={(id) => handleAction(() => onTransferHost(id))}
+                  canManageBots={isHost && !state.isDisplayMode}
+                  onUpdateBotProfile={
+                    isHost && onUpdateBotProfile
+                      ? (id, profile) => handleAction(() => onUpdateBotProfile(id, profile))
+                      : undefined
+                  }
+                  onRemoveBot={
+                    isHost && onRemoveBot ? (id) => handleAction(() => onRemoveBot(id)) : undefined
+                  }
+                  busy={busy}
+                />
+              </div>
             </div>
 
+            {/* Desktop Settings / Read-Only Guest Room Info */}
             <div className="hidden md:block">
+              {isHost ? (
+                <HostSettingsPanel
+                  settings={state.settings}
+                  playerCount={state.players.length}
+                  isHost={true}
+                  onUpdate={(patch) => handleAction(() => onUpdateSettings(patch))}
+                  saving={busy}
+                />
+              ) : (
+                <GuestRoomInfoCard settings={state.settings} playerCount={state.players.length} />
+              )}
+            </div>
+          </div>
+
+          {/* Mobile Host Settings vs Read-Only Guest Room Info tab */}
+          <div
+            className={`md:hidden ${
+              tab === 'settings'
+                ? 'flex-1 min-h-0 overflow-y-auto overscroll-contain pr-0.5'
+                : 'hidden'
+            }`}
+          >
+            {isHost ? (
               <HostSettingsPanel
                 settings={state.settings}
                 playerCount={state.players.length}
-                isHost={isHost}
+                isHost={true}
                 onUpdate={(patch) => handleAction(() => onUpdateSettings(patch))}
                 saving={busy}
               />
+            ) : (
+              <GuestRoomInfoCard settings={state.settings} playerCount={state.players.length} />
+            )}
+          </div>
+
+          <div
+            className={`md:col-span-5 md:sticky md:top-[5.25rem] min-w-0 ${
+              tab === 'chat'
+                ? 'flex-1 min-h-0 flex flex-col overflow-hidden gap-2 md:block md:space-y-3'
+                : 'hidden md:block md:space-y-3'
+            }`}
+          >
+            <h2 className="hidden md:block font-display text-2xl text-[#F4ECDA]">Lobby Chat</h2>
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden md:block">
+              <ChatPanel
+                allowedChannels={state.allowedChatChannels}
+                chat={state.chat}
+                phase={state.phase}
+                self={state.self}
+                isPaused={false}
+                isDisplayMode={state.isDisplayMode}
+                onSend={onSendChat}
+                compact
+                fillHeight
+              />
             </div>
-          </div>
-
-          <div className={`md:hidden ${tab === 'settings' ? 'block' : 'hidden'}`}>
-            <HostSettingsPanel
-              settings={state.settings}
-              playerCount={state.players.length}
-              isHost={isHost}
-              onUpdate={(patch) => handleAction(() => onUpdateSettings(patch))}
-              saving={busy}
-            />
-          </div>
-
-          <div className={`md:col-span-5 md:sticky md:top-[5.25rem] space-y-3 min-w-0 ${tab === 'chat' ? 'block' : 'hidden md:block'}`}>
-            <h2 className="font-display text-2xl text-[#F0EDE6]">Lobby Chat</h2>
-            <ChatPanel
-              allowedChannels={state.allowedChatChannels}
-              chat={state.chat}
-              phase={state.phase}
-              self={state.self}
-              isPaused={false}
-              isDisplayMode={state.isDisplayMode}
-              onSend={onSendChat}
-              fillHeight
-            />
           </div>
         </div>
       </main>

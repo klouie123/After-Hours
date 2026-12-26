@@ -187,19 +187,32 @@ export class SupabasePersistenceStore implements PersistenceRepository {
 
     // 5. Upsert secret player_roles (RLS strictly default-deny!)
     if (snapshot.roles.length > 0) {
-      const roleRows = snapshot.roles.map((r) => ({
-        session_id: snapshot.sessionId,
-        player_id: r.playerId,
-        role_id: r.roleId,
-        faction: ROLE_REGISTRY[r.roleId].faction,
-        instinct_card_id: r.instinctCardId ?? null,
-        instinct_card_used: r.instinctCardUsed,
-        executioner_target_id: r.executionerTargetId ?? null,
-        uses_remaining: r.usesRemaining ?? null,
-        last_protected_target_id: r.lastProtectedTargetId ?? null,
-        last_used_night: r.lastUsedNight ?? null,
-        promoted_to_assassin: Boolean(r.promotedToAssassin),
-      }));
+      const roleRows = snapshot.roles.map((r) => {
+        const targetIds =
+          r.executionerTargetIds && r.executionerTargetIds.length > 0
+            ? r.executionerTargetIds
+            : r.executionerTargetId
+            ? [r.executionerTargetId]
+            : [];
+        const completedIds = r.executionerCompletedTargetIds ?? [];
+        const primaryTarget = r.executionerTargetId ?? targetIds[0] ?? null;
+        return {
+          session_id: snapshot.sessionId,
+          player_id: r.playerId,
+          role_id: r.roleId,
+          faction: ROLE_REGISTRY[r.roleId].faction,
+          instinct_card_id: r.instinctCardId ?? null,
+          instinct_card_used: r.instinctCardUsed,
+          executioner_target_id: primaryTarget,
+          executioner_target_ids: targetIds,
+          executioner_eliminated_target_ids: completedIds,
+          executioner_quota: r.executionerQuota ?? null,
+          uses_remaining: r.usesRemaining ?? null,
+          last_protected_target_id: r.lastProtectedTargetId ?? null,
+          last_used_night: r.lastUsedNight ?? null,
+          promoted_to_assassin: Boolean(r.promotedToAssassin),
+        };
+      });
       const { error: roleErr } = await this.client
         .from('player_roles')
         .upsert(roleRows, { onConflict: 'session_id,player_id' });
@@ -274,8 +287,19 @@ export class SupabasePersistenceStore implements PersistenceRepository {
       if (effErr) throw new Error(`Supabase player_effects insert failed: ${effErr.message}`);
     }
 
-    // 8. Upsert votes for the current day
-    if (snapshot.votes.length > 0) {
+    // 8. Persist live votes during VOTING; once EXECUTION has committed aggregate
+    // last_vote_summary above, purge raw per-voter rows for (session_id, day_number).
+    if (snapshot.phase === 'EXECUTION' && snapshot.lastVoteSummary) {
+      const purgeDay = snapshot.lastVoteSummary.dayNumber ?? snapshot.dayNumber;
+      const { error: votePurgeErr } = await this.client
+        .from('votes')
+        .delete()
+        .eq('session_id', snapshot.sessionId)
+        .eq('day_number', purgeDay);
+      if (votePurgeErr) {
+        throw new Error(`Supabase votes purge failed: ${votePurgeErr.message}`);
+      }
+    } else if (snapshot.votes.length > 0) {
       const voteRows = snapshot.votes.map((v) => ({
         session_id: snapshot.sessionId,
         day_number: snapshot.dayNumber,
@@ -540,17 +564,36 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         isQaBotMatch,
         players,
         displayTokenHashes: (dispRes.data ?? []).map((d) => String(d.token_hash)),
-        roles: (rolesRes.data ?? []).map((role) => ({
-          playerId: String(role.player_id),
-          roleId: String(role.role_id) as RoleId,
-          instinctCardId: role.instinct_card_id ?? undefined,
-          instinctCardUsed: Boolean(role.instinct_card_used),
-          executionerTargetId: role.executioner_target_id ? String(role.executioner_target_id) : undefined,
-          usesRemaining: typeof role.uses_remaining === 'number' ? role.uses_remaining : undefined,
-          lastProtectedTargetId: role.last_protected_target_id ? String(role.last_protected_target_id) : undefined,
-          lastUsedNight: typeof role.last_used_night === 'number' ? role.last_used_night : undefined,
-          promotedToAssassin: Boolean(role.promoted_to_assassin),
-        })),
+        roles: (rolesRes.data ?? []).map((role) => {
+          const targetIds = Array.isArray(role.executioner_target_ids)
+            ? role.executioner_target_ids.map(String)
+            : role.executioner_target_id
+            ? [String(role.executioner_target_id)]
+            : undefined;
+          const completedIds = Array.isArray(role.executioner_eliminated_target_ids)
+            ? role.executioner_eliminated_target_ids.map(String)
+            : undefined;
+          return {
+            playerId: String(role.player_id),
+            roleId: String(role.role_id) as RoleId,
+            instinctCardId: role.instinct_card_id ?? undefined,
+            instinctCardUsed: Boolean(role.instinct_card_used),
+            executionerTargetId: role.executioner_target_id
+              ? String(role.executioner_target_id)
+              : targetIds?.[0],
+            executionerTargetIds: targetIds,
+            executionerCompletedTargetIds: completedIds,
+            executionerQuota:
+              typeof role.executioner_quota === 'number' ? role.executioner_quota : undefined,
+            usesRemaining: typeof role.uses_remaining === 'number' ? role.uses_remaining : undefined,
+            lastProtectedTargetId: role.last_protected_target_id
+              ? String(role.last_protected_target_id)
+              : undefined,
+            lastUsedNight:
+              typeof role.last_used_night === 'number' ? role.last_used_night : undefined,
+            promotedToAssassin: Boolean(role.promoted_to_assassin),
+          };
+        }),
         pause: {
           isPaused: Boolean(sess.is_paused),
           pausedByPlayerId: sess.paused_by_player_id ? String(sess.paused_by_player_id) : null,

@@ -7,6 +7,16 @@ export interface VictoryCheckPlayer {
   name: string;
   avatar: VictorySummaryDTO['fullRoster'][number]['avatar'];
   isAlive: boolean;
+  eliminationReason?: 'night_attack' | 'day_vote' | 'bodyguard_sacrifice';
+  eliminatedDay?: number;
+}
+
+export interface ExecutionerProgressUpdate {
+  playerId: string;
+  eliminatedTargetId: string;
+  completedCount: number;
+  quota: number;
+  justWon: boolean;
 }
 
 export interface VictoryCheckResult {
@@ -15,13 +25,16 @@ export interface VictoryCheckResult {
   reason: string;
   independentWinners: VictorySummaryDTO['independentWinners'];
   jokerJustWonPlayerId?: string;
+  executionerJustWonPlayerIds?: string[];
+  executionerProgressUpdates?: ExecutionerProgressUpdate[];
 }
 
 /**
  * Evaluates Crew, Imposter, and Independent victory conditions with a strict priority order:
  * 1. Independent daytime-vote objectives (non-ending):
  *    - Joker wins immediately when voted out during the day.
- *    - Executioner wins when their assigned target is voted out during the day.
+ *    - Executioner (Option C) advances quota when an assigned mark is voted out during the day
+ *      while the Executioner remains alive, claiming independent victory upon reaching quota.
  * 2. Mutually exclusive faction match-end conditions:
  *    - Crew wins immediately if the Assassin is eliminated (even if Imposter helpers remain alive).
  *    - Crew wins if all Imposters are eliminated (aliveImposters === 0).
@@ -42,6 +55,8 @@ export function evaluateVictory(params: {
     independentWinners.some((w) => w.playerId === playerId);
 
   let jokerJustWonPlayerId: string | undefined;
+  const executionerJustWonPlayerIds: string[] = [];
+  const executionerProgressUpdates: ExecutionerProgressUpdate[] = [];
 
   if (votedOutPlayerId) {
     const votedPlayer = players.find((p) => p.id === votedOutPlayerId);
@@ -57,20 +72,50 @@ export function evaluateVictory(params: {
       });
     }
 
-    // Executioner objective check
+    // Executioner (Option C) objective check: must remain ALIVE when target is voted out
     for (const p of players) {
+      if (!p.isAlive) continue;
       const rec = roles.get(p.id);
-      if (
-        rec?.roleId === 'executioner' &&
-        rec.executionerTargetId === votedOutPlayerId &&
-        !hasWinner(p.id)
-      ) {
+      if (rec?.roleId !== 'executioner' || hasWinner(p.id)) continue;
+
+      const activeTargets =
+        rec.executionerTargetIds && rec.executionerTargetIds.length > 0
+          ? rec.executionerTargetIds
+          : rec.executionerTargetId
+          ? [rec.executionerTargetId]
+          : [];
+      const completed = rec.executionerCompletedTargetIds ?? [];
+      const quota =
+        rec.executionerQuota ??
+        (rec.executionerTargetIds && rec.executionerTargetIds.length > 0
+          ? rec.executionerTargetIds.length
+          : 1);
+
+      if (!activeTargets.includes(votedOutPlayerId) || completed.includes(votedOutPlayerId)) {
+        continue;
+      }
+
+      const nextCompletedCount = completed.length + 1;
+      const justWon = nextCompletedCount >= quota;
+      executionerProgressUpdates.push({
+        playerId: p.id,
+        eliminatedTargetId: votedOutPlayerId,
+        completedCount: nextCompletedCount,
+        quota,
+        justWon,
+      });
+
+      if (justWon) {
+        executionerJustWonPlayerIds.push(p.id);
         independentWinners.push({
           playerId: p.id,
           playerName: p.name,
           roleId: 'executioner',
           roleName: ROLE_REGISTRY.executioner.name,
-          objective: `Saw their marked target (${votedPlayer?.name ?? 'target'}) voted out.`,
+          objective:
+            quota > 1
+              ? `Saw all ${quota} marked targets condemned by daytime council votes while surviving.`
+              : `Saw their marked target (${votedPlayer?.name ?? 'target'}) voted out.`,
         });
       }
     }
@@ -138,6 +183,10 @@ export function evaluateVictory(params: {
     reason,
     independentWinners,
     jokerJustWonPlayerId,
+    executionerJustWonPlayerIds:
+      executionerJustWonPlayerIds.length > 0 ? executionerJustWonPlayerIds : undefined,
+    executionerProgressUpdates:
+      executionerProgressUpdates.length > 0 ? executionerProgressUpdates : undefined,
   };
 }
 
@@ -166,6 +215,8 @@ export function buildVictorySummary(params: {
       faction: def.faction,
       isAlive: p.isAlive,
       won,
+      ...(p.eliminationReason ? { eliminationReason: p.eliminationReason } : {}),
+      ...(p.eliminatedDay !== undefined ? { eliminatedDay: p.eliminatedDay } : {}),
     };
   });
 

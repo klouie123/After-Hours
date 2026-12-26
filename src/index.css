@@ -1,28 +1,58 @@
 @import "tailwindcss";
 
 @theme {
+  --font-pixel: "Silkscreen", "IBM Plex Mono", ui-monospace, monospace;
   --font-serif: "Cormorant Garamond", Georgia, Cambria, serif;
   --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-obsidian: #0a0a0c;
-  --color-charcoal: #121216;
-  --color-slate-card: #18181d;
-  --color-slate-elevated: #202027;
-  --color-gold: #c9a45c;
-  --color-gold-soft: #dfd0ae;
-  --color-burgundy: #8b2635;
-  --color-burgundy-bright: #b83b4d;
-  --color-ivory: #f0ede6;
-  --color-ash: #9b968b;
-  --color-muted: #6f6b63;
+  /* Midnight Pixel Design System Palette */
+  --color-mp-bg: #17191f;
+  --color-mp-bg-deep: #101217;
+  --color-mp-panel: #292a31;
+  --color-mp-surface: #34343d;
+  --color-mp-surface-hover: #3d3e48;
+  --color-mp-border: #464652;
+  --color-mp-border-strong: #636373;
+
+  --color-mp-text: #e8d9b7;
+  --color-mp-ivory: #f4ecda;
+  --color-mp-muted: #a9a9b1;
+  --color-mp-dim: #94949f;
+
+  --color-mp-brass: #b58a4a;
+  --color-mp-brass-bright: #d7b273;
+  --color-mp-brass-dim: #7c5f34;
+
+  --color-mp-crimson: #8f353b;
+  --color-mp-crimson-bright: #b0464e;
+  --color-mp-crimson-text: #ee8c93;
+
+  --color-mp-success: #5f9e78;
+  --color-mp-success-text: #8ed0a6;
+
+  --color-mp-info: #5e86b0;
+  --color-mp-info-text: #95bce5;
+
+  /* Legacy aliases mapped to Midnight Pixel tokens for continuity */
+  --color-obsidian: #17191f;
+  --color-charcoal: #1e2027;
+  --color-slate-card: #292a31;
+  --color-slate-elevated: #34343d;
+  --color-gold: #b58a4a;
+  --color-gold-soft: #e8d9b7;
+  --color-burgundy: #8f353b;
+  --color-burgundy-bright: #ee8c93;
+  --color-ivory: #f4ecda;
+  --color-ash: #a9a9b1;
+  --color-muted: #94949f;
 }
 
 @layer base {
   html,
   body {
-    background-color: #0a0a0c;
-    color: #f0ede6;
+    background-color: #17191f;
+    color: #e8d9b7;
     font-family: var(--font-sans);
     overflow-x: hidden;
   }
@@ -41,13 +71,137 @@
     font-family: var(--font-serif);
     text-wrap: balance;
   }
+
+  .font-pixel {
+    font-family: var(--font-pixel);
+    letter-spacing: 0.04em;
+  }
+
   button,
-  a {
+  a,
+  select,
+  input,
+  textarea {
     touch-action: manipulation;
+  }
+
+  /* High-visibility keyboard focus ring across all interactive controls */
+  :focus-visible {
+    outline: 2px solid #d7b273;
+    outline-offset: 2px;
+  }
+
+  /* Custom stepped range inputs */
+  input[type='range'] {
+    accent-color: #b58a4a;
   }
 }
 
-/* Cinematic card perspective & flip */
+/* Midnight Pixel stepped panel elevation (single-level tactile depth) */
+.mp-panel {
+  border-radius: 2px;
+  border: 2px solid #464652;
+  background-color: #292a31;
+  box-shadow:
+    inset 0 2px 0 rgba(232, 217, 183, 0.06),
+    inset 0 -2px 0 rgba(16, 18, 23, 0.45),
+    0 4px 0 rgba(10, 11, 15, 0.45);
+}
+
+.mp-panel-deep {
+  border-radius: 2px;
+  border: 2px solid #3c3d48;
+  background-color: #1c1e25;
+  box-shadow:
+    inset 0 2px 0 rgba(10, 11, 15, 0.45),
+    0 2px 0 rgba(10, 11, 15, 0.35);
+}
+
+.mp-panel-surface {
+  border-radius: 2px;
+  border: 2px solid #4d4e5b;
+  background-color: #34343d;
+  box-shadow:
+    inset 0 2px 0 rgba(232, 217, 183, 0.07),
+    inset 0 -2px 0 rgba(16, 18, 23, 0.4);
+}
+
+.mp-panel-brass {
+  border-radius: 2px;
+  border: 2px solid #b58a4a;
+  background-color: #292a31;
+  box-shadow:
+    inset 0 2px 0 rgba(232, 217, 183, 0.14),
+    inset 0 -2px 0 rgba(16, 18, 23, 0.55),
+    0 4px 0 rgba(10, 11, 15, 0.55);
+}
+
+.mp-panel-crimson {
+  border-radius: 2px;
+  border: 2px solid #8f353b;
+  background-color: #2b2126;
+  box-shadow:
+    inset 0 2px 0 rgba(238, 140, 147, 0.1),
+    inset 0 -2px 0 rgba(16, 18, 23, 0.55),
+    0 4px 0 rgba(10, 11, 15, 0.55);
+}
+
+.mp-panel-info {
+  border-radius: 2px;
+  border: 2px solid #5e86b0;
+  background-color: #222832;
+  box-shadow:
+    inset 0 2px 0 rgba(149, 188, 229, 0.1),
+    inset 0 -2px 0 rgba(16, 18, 23, 0.5),
+    0 4px 0 rgba(10, 11, 15, 0.45);
+}
+
+/* Tactile stepped buttons */
+.mp-btn-bevel {
+  border-radius: 2px;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -2px 0 rgba(10, 11, 15, 0.35),
+    0 2px 0 rgba(10, 11, 15, 0.5);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.mp-btn-bevel:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 1px 0 rgba(10, 11, 15, 0.5);
+}
+
+/* Crisp retro pixel rendering for pixel-art assets */
+.pixel-art {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* Subtle non-intrusive pixel dither over scene art only */
+.film-grain {
+  background-image:
+    linear-gradient(45deg, rgba(16, 18, 23, 0.16) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(16, 18, 23, 0.16) 25%, transparent 25%);
+  background-size: 4px 4px;
+}
+
+/* Subtle square notched corner accent on terminal hero/stage frames */
+.mp-frame-notch {
+  position: relative;
+}
+
+.mp-frame-notch::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  pointer-events: none;
+  border: 1px solid rgba(232, 217, 183, 0.08);
+  border-radius: 1px;
+}
+
+/* Cinematic card perspective & flip (WebKit-safe: NO overflow on .backface-hidden) */
 .perspective-card {
   perspective: 1400px;
   -webkit-perspective: 1400px;
@@ -80,16 +234,16 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: transparent;
+  background: #101217;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(201, 164, 92, 0.22);
-  border-radius: 9999px;
+  background: rgba(181, 138, 74, 0.42);
+  border-radius: 0px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(201, 164, 92, 0.4);
+  background: rgba(215, 178, 115, 0.65);
 }
 
 /* Respect reduced motion */
@@ -124,17 +278,66 @@
 /* Compact chrome on short mobile landscape screens */
 @media (orientation: landscape) and (max-height: 520px) {
   .landscape-compact-card {
-    min-height: 220px !important;
-    padding: 1rem !important;
+    min-height: 176px !important;
+    padding: 0.75rem !important;
   }
 
   .landscape-compact-role {
-    min-height: 300px !important;
+    min-height: 280px !important;
+  }
+
+  .mp-landscape-shell-grid {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 0.625rem;
+    align-items: stretch;
+  }
+
+  .mp-landscape-col {
+    min-height: 0;
+    overflow-y: auto;
   }
 }
 
-/* Subtle film grain overlay (non-blocking, compositor only) */
-.film-grain {
-  background-image: radial-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 0);
-  background-size: 24px 24px;
+/* Guarantee comfortable 44px touch hitboxes on coarse touch devices */
+@media (pointer: coarse) {
+  .mp-touch-target {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* Stage C Collectible TCG Card Layering (GPU-only shadows & transforms, zero blur) */
+.mp-tcg-card {
+  border-radius: 3px;
+  box-shadow:
+    inset 0 2px 0 rgba(244, 236, 218, 0.14),
+    inset 0 -3px 0 rgba(10, 11, 15, 0.65),
+    0 5px 0 rgba(10, 11, 15, 0.7),
+    0 8px 18px rgba(0, 0, 0, 0.35);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), border-color 140ms ease, background-color 140ms ease;
+}
+
+.mp-tcg-card:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.mp-tcg-frame {
+  border-radius: 2px;
+  box-shadow:
+    inset 0 2px 4px rgba(10, 11, 15, 0.78),
+    inset 0 -1px 0 rgba(232, 217, 183, 0.08);
+  background-image:
+    radial-gradient(circle at 50% 35%, rgba(215, 178, 115, 0.11), transparent 72%),
+    linear-gradient(180deg, rgba(23, 25, 31, 0.92), rgba(16, 18, 23, 0.98));
+}
+
+.mp-tcg-showcase {
+  min-height: clamp(128px, 22dvh, 208px);
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  .mp-tcg-showcase {
+    min-height: 112px !important;
+  }
 }
