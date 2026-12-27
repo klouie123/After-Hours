@@ -5,8 +5,9 @@ import type { User } from '@supabase/supabase-js';
 import type { ArchiveMatchSummary, PlayerStatsDTO, RoleId } from '../../shared/types.ts';
 import { ROLE_REGISTRY } from '../../game/roles/roleRegistry.ts';
 import { SceneBackdrop } from '../components/shared/SceneBackdrop.tsx';
+import { FullscreenToggleButton } from '../components/game/FullscreenToggleButton.tsx';
+import { RoleEncyclopedia } from '../components/roles/RoleEncyclopedia.tsx';
 import {
-  FactionBadge,
   PixelButton,
   PixelDivider,
   PixelNotice,
@@ -45,7 +46,6 @@ export function HomePage({
   onLoadArchive: () => Promise<void>;
   onDeleteArchive: (matchId: string) => Promise<void>;
 }) {
-  const [roleFilter, setRoleFilter] = useState<'all' | 'crew' | 'imposter' | 'independent'>('all');
   const [showArchive, setShowArchive] = useState(false);
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
@@ -110,28 +110,6 @@ export function HomePage({
     }
   };
 
-  const featuredRoles: RoleId[] = [
-    'assassin',
-    'manipulator',
-    'silencer',
-    'accomplice',
-    'detective',
-    'doctor',
-    'sheriff',
-    'bodyguard',
-    'tracker',
-    'psychic',
-    'mayor',
-    'crew_member',
-    'joker',
-    'survivor',
-    'executioner',
-  ];
-
-  const visibleRoles = featuredRoles
-    .map((id) => ROLE_REGISTRY[id])
-    .filter((r) => roleFilter === 'all' || r.faction === roleFilter);
-
   const [mobileTab, setMobileTab] = useState<'play' | 'guide' | 'roles'>('play');
 
   const openArchiveModal = () => {
@@ -172,22 +150,28 @@ export function HomePage({
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={openArchiveModal}
-              className="md:hidden min-h-[40px] px-2.5 rounded-[2px] border-2 border-[#464652] bg-[#17191F] text-[11px] font-mono text-[#E8D9B7] flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <History className="w-3.5 h-3.5 text-[#D7B273] shrink-0" aria-hidden="true" />
-              <span>{authUser ? 'Account' : 'Sign In'}</span>
-            </button>
-            <PixelButton
-              variant="primary"
-              size="sm"
-              onClick={onGoCreate}
-              className="whitespace-nowrap"
-            >
-              Create Room
-            </PixelButton>
+            <div className="md:hidden flex items-center gap-2">
+              <FullscreenToggleButton />
+              <button
+                type="button"
+                onClick={openArchiveModal}
+                aria-label={authUser ? 'Account & Archive' : 'Sign In'}
+                title={authUser ? 'Account & Archive' : 'Sign In'}
+                className="min-h-[40px] min-w-[40px] p-1.5 rounded-[2px] border-2 border-[#464652] bg-[#17191F] text-[#E8D9B7] hover:border-[#D7B273] flex items-center justify-center shrink-0 transition-colors"
+              >
+                <History className="w-4 h-4 text-[#D7B273] shrink-0" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="hidden md:flex items-center gap-3">
+              <PixelButton
+                variant="primary"
+                size="sm"
+                onClick={onGoCreate}
+                className="whitespace-nowrap"
+              >
+                Create Room
+              </PixelButton>
+            </div>
           </div>
         </div>
       </header>
@@ -351,64 +335,7 @@ export function HomePage({
           </section>
         )}
 
-        {mobileTab === 'roles' && (
-          <section
-            aria-label="Role registry"
-            className="flex-1 min-h-0 flex flex-col overflow-hidden px-safe pt-2.5 pb-2 gap-2.5"
-          >
-            <div className="shrink-0 space-y-2">
-              <div className="flex items-baseline justify-between gap-2">
-                <h2 className="font-display text-2xl text-[#F4ECDA] leading-none">
-                  15 Identities
-                </h2>
-                <span className="font-mono text-[11px] text-[#D7B273] tabular-nums">
-                  {visibleRoles.length} shown
-                </span>
-              </div>
-
-              <div
-                className="grid grid-cols-4 gap-1 p-1 bg-[#101217] border-2 border-[#464652] rounded-[2px]"
-                role="tablist"
-                aria-label="Filter mobile roles by faction"
-              >
-                {(['all', 'crew', 'imposter', 'independent'] as const).map((tab) => {
-                  const active = roleFilter === tab;
-                  const shortLabel = tab === 'independent' ? 'Indep' : tab;
-                  return (
-                    <button
-                      key={tab}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setRoleFilter(tab)}
-                      className={`px-1.5 py-2 min-h-[40px] font-pixel text-[9px] uppercase rounded-[2px] transition-colors whitespace-nowrap border-2 ${
-                        active
-                          ? 'bg-[#3A3022] border-[#B58A4A] text-[#F4ECDA]'
-                          : 'border-transparent text-[#A9A9B1] hover:text-[#F4ECDA]'
-                      }`}
-                    >
-                      {shortLabel}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-2 pr-0.5">
-              {visibleRoles.map((role) => (
-                <PixelPanel key={role.id} tone="deep" className="p-3 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="font-display text-lg text-[#F4ECDA] leading-snug truncate">
-                      {role.name}
-                    </h3>
-                    <FactionBadge faction={role.faction} />
-                  </div>
-                  <p className="text-xs text-[#A9A9B1] leading-relaxed">{role.summary}</p>
-                </PixelPanel>
-              ))}
-            </div>
-          </section>
-        )}
+        {mobileTab === 'roles' && <RoleEncyclopedia variant="mobile" />}
       </main>
 
       {/* Mobile Bottom Navigation Bar */}
@@ -542,57 +469,8 @@ export function HomePage({
           </div>
         </section>
 
-        {/* Role Dossier */}
-        <section id="roles" className="max-w-6xl mx-auto w-full px-10 py-20 border-t-2 border-dashed border-[#464652]">
-          <div className="flex flex-row items-end justify-between gap-6 mb-10">
-            <div className="space-y-2 max-w-xl">
-              <p className="font-pixel text-[11px] uppercase tracking-wider text-[#D7B273]">
-                Role Registry
-              </p>
-              <h2 className="font-display text-5xl text-[#F4ECDA] leading-tight">
-                Fifteen identities across three agendas.
-              </h2>
-            </div>
-
-            <div
-              className="flex items-center gap-1 p-1 bg-[#101217] border-2 border-[#464652] rounded-[2px] w-fit overflow-x-auto"
-              role="tablist"
-              aria-label="Filter roles by faction"
-            >
-              {(['all', 'crew', 'imposter', 'independent'] as const).map((tab) => {
-                const active = roleFilter === tab;
-                return (
-                  <button
-                    key={tab}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setRoleFilter(tab)}
-                    className={`px-3.5 py-2 min-h-[38px] font-pixel text-[11px] uppercase rounded-[2px] transition-colors whitespace-nowrap shrink-0 border-2 ${
-                      active
-                        ? 'bg-[#3A3022] border-[#B58A4A] text-[#F4ECDA]'
-                        : 'border-transparent text-[#A9A9B1] hover:text-[#F4ECDA]'
-                    }`}
-                  >
-                    {tab}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 lg:grid-cols-3 gap-5">
-            {visibleRoles.map((role) => (
-              <PixelPanel key={role.id} tone="deep" className="p-5 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="font-display text-2xl text-[#F4ECDA] leading-snug">{role.name}</h3>
-                  <FactionBadge faction={role.faction} />
-                </div>
-                <p className="text-sm text-[#A9A9B1] leading-relaxed">{role.summary}</p>
-              </PixelPanel>
-            ))}
-          </div>
-        </section>
+        {/* Role Encyclopedia */}
+        <RoleEncyclopedia variant="desktop" />
 
         {/* Privacy Promise */}
         <section id="privacy" className="max-w-6xl mx-auto w-full px-10 py-16 border-t-2 border-dashed border-[#464652]">

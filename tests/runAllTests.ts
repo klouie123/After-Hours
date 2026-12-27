@@ -21,6 +21,7 @@ import { registerStageEFeatureAndVotingTests } from './stageEFeatureAndVoting.te
 import { registerReleasePrepNarratorTests } from './releasePrepNarrator.test.ts';
 import { registerHeaderFullscreenToggleTests } from './headerFullscreenToggle.test.ts';
 import { registerQuickReliabilityFixTests } from './quickReliabilityFix.test.ts';
+import { registerRoleEncyclopediaTests } from './roleEncyclopedia.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -3039,6 +3040,7 @@ registerStageEFeatureAndVotingTests(test);
 registerReleasePrepNarratorTests(test);
 registerHeaderFullscreenToggleTests(test);
 registerQuickReliabilityFixTests(test);
+registerRoleEncyclopediaTests(test);
 
 (async () => {
   for (const item of queue) {

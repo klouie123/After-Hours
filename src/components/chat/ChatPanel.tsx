@@ -21,6 +21,7 @@ export function ChatPanel({
   onSend,
   compact = false,
   fillHeight = false,
+  sheet = false,
   activeChannel: controlledChannel,
   onActiveChannelChange,
   draft: controlledDraft,
@@ -35,6 +36,7 @@ export function ChatPanel({
   onSend: (channel: ChatChannel, body: string) => Promise<void>;
   compact?: boolean;
   fillHeight?: boolean;
+  sheet?: boolean;
   activeChannel?: ChatChannel;
   onActiveChannelChange?: (channel: ChatChannel) => void;
   draft?: string;
@@ -75,10 +77,14 @@ export function ChatPanel({
 
   const messages = chat[activeChannel] ?? [];
 
-  useEffect(() => {
+  const scrollMessagesToBottom = () => {
     const container = messagesContainerRef.current;
     if (!container) return;
     container.scrollTop = container.scrollHeight;
+  };
+
+  useEffect(() => {
+    scrollMessagesToBottom();
   }, [messages.length, activeChannel]);
 
   const canPostInChannel = (() => {
@@ -120,11 +126,13 @@ export function ChatPanel({
     <PixelPanel
       tone="deep"
       className={`flex flex-col overflow-hidden ${
-        fillHeight
-          ? 'h-[calc(100dvh-14rem)] min-h-[340px] max-h-[680px]'
+        sheet
+          ? 'flex-1 h-full min-h-0'
+          : fillHeight
+          ? 'h-[calc(100dvh-11rem)] min-h-[420px] max-h-[780px]'
           : compact
-          ? 'flex-1 min-h-[200px] max-h-[340px]'
-          : 'h-[calc(100dvh-16rem)] min-h-[320px] max-h-[540px] md:h-[480px]'
+          ? 'flex-1 min-h-[260px] max-h-[420px]'
+          : 'h-[calc(100dvh-14rem)] min-h-[360px] max-h-[620px] md:h-[520px]'
       }`}
     >
       {/* Segmented interactive channel tabs */}
@@ -231,6 +239,10 @@ export function ChatPanel({
             autoComplete="off"
             value={draft}
             disabled={!canPostInChannel || sending}
+            onFocus={() => {
+              // Wait briefly for soft keyboard resize, then keep latest messages visible inside the container only.
+              window.setTimeout(scrollMessagesToBottom, 160);
+            }}
             onChange={(e) => setDraft(e.target.value.slice(0, 400))}
             placeholder={
               canPostInChannel

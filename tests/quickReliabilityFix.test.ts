@@ -7,6 +7,7 @@ import { buildVoiceLibraryStatus } from '../src/components/narrator/CinematicNar
 import { AfterHoursGameManager } from '../server/gameManager.ts';
 import { InMemoryPersistenceStore } from '../server/persistence/inMemoryStore.ts';
 import { createDefaultSettings } from '../game/roles/roleRegistry.ts';
+import { computeVisualViewportBounds } from '../src/components/game/ChatBottomSheet.tsx';
 
 type TestFn = (name: string, fn: () => void | Promise<void>) => void;
 
@@ -78,13 +79,13 @@ export function registerQuickReliabilityFixTests(test: TestFn): void {
     assert.equal(engine.getSampleVoiceKey('en'), 'lobby_welcome');
 
     const aiSummary = engine.getAiManifestSummary();
-    assert.equal(aiSummary.readyFilesCount, 20);
-    assert.equal(aiSummary.enReadyCount, 10);
-    assert.equal(aiSummary.filReadyCount, 10);
-    assert.equal(aiSummary.pendingFilesCount, 26);
+    assert.equal(aiSummary.readyFilesCount, 33);
+    assert.equal(aiSummary.enReadyCount, 17);
+    assert.equal(aiSummary.filReadyCount, 16);
+    assert.equal(aiSummary.pendingFilesCount, 13);
 
     const aiStatus = buildVoiceLibraryStatus(aiSummary, 'en', false, 'ai');
-    assert.equal(aiStatus.headline.includes('AI Charon library: 20 / 46'), true);
+    assert.equal(aiStatus.headline.includes('AI Charon library: 33 / 46'), true);
     assert.equal(aiStatus.currentNote.includes('never substituted with Human voice'), true);
 
     // Switching back to Human immediately sees Human readiness
@@ -343,6 +344,32 @@ export function registerQuickReliabilityFixTests(test: TestFn): void {
     const gameSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/GamePage.tsx'), 'utf8');
     assert.equal(gameSrc.includes('const closeChatOverlay = useCallback('), true);
     assert.equal(gameSrc.includes('onClose={closeChatOverlay}'), true);
+
+    // Tall sheet mode & soft keyboard repositioning
+    assert.equal(sheetSrc.includes('visualViewport'), true);
+    assert.equal(sheetSrc.includes('z-[60]'), true);
+    assert.equal(sheetSrc.includes('sheet\n'), true);
+    assert.equal(chatSrc.includes("sheet\n          ? 'flex-1 h-full min-h-0'"), true);
+
+    const indexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
+    assert.equal(indexHtml.includes('interactive-widget=resizes-content'), true);
+
+    const closedMetrics = computeVisualViewportBounds({
+      innerHeight: 844,
+      viewportHeight: 844,
+      viewportOffsetTop: 0,
+    });
+    assert.deepEqual(closedMetrics, { height: 844, offsetTop: 0, keyboardOpen: false });
+
+    const openMetrics = computeVisualViewportBounds({
+      innerHeight: 844,
+      viewportHeight: 508,
+      viewportOffsetTop: 20,
+    });
+    assert.deepEqual(openMetrics, { height: 508, offsetTop: 20, keyboardOpen: true });
+
+    const fallbackMetrics = computeVisualViewportBounds({ innerHeight: 800 });
+    assert.deepEqual(fallbackMetrics, { height: 800, offsetTop: 0, keyboardOpen: false });
   });
 
   test('Quick Fix D: Dawn (MORNING_ANNOUNCEMENT) defaults to 20s, preserves server authority across pause/reconnect, and leaves other timers untouched', async () => {

@@ -32,6 +32,21 @@ const EXPECTED_AI_ARCHIVE_CHECKSUMS: Record<string, string> = {
   'archive/narrator/ai-charon/fil/night_whisper_2.mp3': 'c5019a76b0980a348e187779daa9ccc0e28b05d14ae112f729e4244bb349d809',
   'archive/narrator/ai-charon/fil/night_whisper_3.mp3': '6c99bfcd7d882abd92e000eac6572bf486fe6ea4bacec17f2a19bc6c9a2fa627',
   'archive/narrator/ai-charon/fil/role_briefing.mp3': '8dc200502392248bbc73fe8722082fc4929aec7f422500f3b00c753ddbb2ef5f',
+
+  // Phase 2 AI Charon recordings (13 new clips: 7 EN, 6 FIL)
+  'archive/narrator/ai-charon/en/night_whisper_4.mp3': 'eed4ce3c2022b0d92ff33482b9a07cf908a5e559734853103476ebbea08eddb8',
+  'archive/narrator/ai-charon/fil/night_whisper_4.mp3': '8fd9027f0264809a478c44c0505f133e2691cc68cb02a180b4206feeb1d58837',
+  'archive/narrator/ai-charon/en/morning_peaceful.mp3': '71900f9a1fca30df8f2eeef48168a34685c6b1eef3cf907028d9c41743e1285f',
+  'archive/narrator/ai-charon/fil/morning_peaceful.mp3': '7c047b58d3dc10ec917ef69d2508f784bfa0ef5e7c9ae64ec9516b6c9639bb26',
+  'archive/narrator/ai-charon/en/morning_deaths.mp3': '0d3bddd674dc9bac5768164486c53bfbca3b573116c51c7ebe4fa02f12a802e2',
+  'archive/narrator/ai-charon/fil/morning_deaths.mp3': '099611b5ba0a35359549ccdf4fa837301672c62550c79062a92ed9e8af2ce355',
+  'archive/narrator/ai-charon/en/morning_key_crew_loss.mp3': '0ca88a0f89528b7a77865822c881666e544b6b498d9335fae527f7df26099f3a',
+  'archive/narrator/ai-charon/fil/morning_key_crew_loss.mp3': 'd99d87ad5acc58a09fe0b5fd081a011660b34bbdaafbd0e9cce2e818e52af95c',
+  'archive/narrator/ai-charon/en/discussion_start.mp3': '0164a3ebb9122acb001933882c977a1108d31d13319da9d05693fab5456d57b2',
+  'archive/narrator/ai-charon/fil/discussion_start.mp3': 'a8c2ffa40391a1266f72e9a3a35daf38f4545a84d2f243a739111b46ac271641',
+  'archive/narrator/ai-charon/en/voting_start.mp3': 'a5cf5d6303de36cb87336a2e2cb6bcc2dec4776df4e7ab13e951300a2412d5eb',
+  'archive/narrator/ai-charon/fil/voting_start.mp3': '6805f91a925921d4328784a64c54bd22e67a7fdea2b61f5986cd81144c56ada0',
+  'archive/narrator/ai-charon/en/execution_tie.mp3': '97053fce38d7c092280c0865d01ffa75cc0df4c021f5a8cd15e729824174e34b',
 };
 
 export function registerReleasePrepNarratorTests(test: (name: string, fn: () => void | Promise<void>) => void): void {
@@ -164,6 +179,40 @@ export function registerReleasePrepNarratorTests(test: (name: string, fn: () => 
       engine.updatePreferences({ voiceSource: 'ai', language: 'en', voiceEnabled: true });
       engine.resetPlayedEvents();
       playedSrc = null;
+      const resEnTie = engine.playNarratorEvent({
+        id: 'ev-ai-en-tie',
+        type: 'system',
+        title: 'Title',
+        lines: ['Line'],
+        scene: 'voting_hall',
+        timestamp: 350,
+        dayNumber: 1,
+        phase: 'EXECUTION',
+        audioKey: 'execution_tie', // Ready in EN (Phase 2)
+      });
+      assert.equal(resEnTie, true);
+      assert.equal(playedSrc, '/audio-ai/en/execution_tie.mp3');
+
+      engine.updatePreferences({ voiceSource: 'ai', language: 'fil', voiceEnabled: true });
+      engine.resetPlayedEvents();
+      playedSrc = null;
+      const resFilTieMissing = engine.playNarratorEvent({
+        id: 'ev-ai-fil-tie-missing',
+        type: 'system',
+        title: 'Title',
+        lines: ['Line'],
+        scene: 'voting_hall',
+        timestamp: 375,
+        dayNumber: 1,
+        phase: 'EXECUTION',
+        audioKey: 'execution_tie', // Pending quota in FIL
+      });
+      assert.equal(resFilTieMissing, false);
+      assert.equal(playedSrc, null, 'Must not substitute EN or human audio when FIL AI file is absent');
+
+      engine.updatePreferences({ voiceSource: 'ai', language: 'en', voiceEnabled: true });
+      engine.resetPlayedEvents();
+      playedSrc = null;
       const resMissingAi = engine.playNarratorEvent({
         id: 'ev-ai-missing',
         type: 'system',
@@ -173,7 +222,7 @@ export function registerReleasePrepNarratorTests(test: (name: string, fn: () => 
         timestamp: 400,
         dayNumber: 1,
         phase: 'EXECUTION',
-        audioKey: 'execution_tie', // Not in AI ready set
+        audioKey: 'execution_none', // Pending quota in EN & FIL
       });
       assert.equal(resMissingAi, false);
       assert.equal(playedSrc, null, 'Must not play any audio when AI file is absent');
@@ -183,7 +232,7 @@ export function registerReleasePrepNarratorTests(test: (name: string, fn: () => 
     }
   });
 
-  test('Archive & Asset Integrity: all 20 AI recordings match SHA-256 and match runtime copies exactly', () => {
+  test('Archive & Asset Integrity: all 33 AI recordings match SHA-256 and match runtime copies exactly', () => {
     for (const [relPath, expectedHash] of Object.entries(EXPECTED_AI_ARCHIVE_CHECKSUMS)) {
       const fullPath = path.resolve(process.cwd(), relPath);
       assert.equal(fs.existsSync(fullPath), true, `Missing archive file: ${relPath}`);

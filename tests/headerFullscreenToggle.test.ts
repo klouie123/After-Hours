@@ -11,6 +11,7 @@ import {
 } from '../src/hooks/useFullscreen.ts';
 import { FullscreenToggleButton } from '../src/components/game/FullscreenToggleButton.tsx';
 import { CompactGameHeader } from '../src/components/game/CompactGameHeader.tsx';
+import { HomePage } from '../src/pages/HomePage.tsx';
 
 function createMockFullscreenDocument(options?: {
   fullscreenEnabled?: boolean;
@@ -298,4 +299,29 @@ export function registerHeaderFullscreenToggleTests(
     assert.equal(hookSrc.includes('orientation.lock'), false);
     assert.equal(gamePageSrc.includes('requestFullscreen'), false);
   });
+
+  test('Fullscreen Toggle 7: renders mobile-only fullscreen toggle button inside HomePage header', () => {
+    const homeMarkup = renderToStaticMarkup(
+      React.createElement(HomePage, {
+        onGoCreate: () => {},
+        onGoJoin: () => {},
+        onGoDisplay: () => {},
+        authUser: null,
+        authConfigured: false,
+        onSignInGoogle: async () => {},
+        onSignInEmail: async () => {},
+        onSignUpEmail: async () => {},
+        onSignOut: async () => {},
+        archive: [],
+        stats: null,
+        archiveLoading: false,
+        onLoadArchive: async () => {},
+        onDeleteArchive: async () => {},
+      })
+    );
+
+    assert.equal(homeMarkup.includes('data-fullscreen-toggle="true"'), true);
+    assert.equal(homeMarkup.includes('md:hidden'), true);
+  });
 }
+
