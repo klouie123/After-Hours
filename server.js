@@ -4972,7 +4972,30 @@ var SupabasePersistenceStore = class {
         };
       });
       const { error: roleErr } = await this.client.from("player_roles").upsert(roleRows, { onConflict: "session_id,player_id" });
-      if (roleErr) throw new Error(`Supabase player_roles upsert failed: ${roleErr.message}`);
+      if (roleErr) {
+        if (roleErr.message.includes("executioner_eliminated_target_ids") || roleErr.message.includes("executioner_target_ids") || roleErr.message.includes("executioner_quota") || roleErr.message.includes("schema cache")) {
+          console.warn("[Persistence] player_roles upsert encountered missing executioner columns; retrying with legacy schema subset:", roleErr.message);
+          const legacyRoleRows = snapshot.roles.map((r) => ({
+            session_id: snapshot.sessionId,
+            player_id: r.playerId,
+            role_id: r.roleId,
+            faction: ROLE_REGISTRY[r.roleId].faction,
+            instinct_card_id: r.instinctCardId ?? null,
+            instinct_card_used: r.instinctCardUsed,
+            executioner_target_id: r.executionerTargetId ?? r.executionerTargetIds?.[0] ?? null,
+            uses_remaining: r.usesRemaining ?? null,
+            last_protected_target_id: r.lastProtectedTargetId ?? null,
+            last_used_night: r.lastUsedNight ?? null,
+            promoted_to_assassin: Boolean(r.promotedToAssassin)
+          }));
+          const { error: legacyRoleErr } = await this.client.from("player_roles").upsert(legacyRoleRows, { onConflict: "session_id,player_id" });
+          if (legacyRoleErr) {
+            throw new Error(`Supabase player_roles upsert failed: ${legacyRoleErr.message}`);
+          }
+        } else {
+          throw new Error(`Supabase player_roles upsert failed: ${roleErr.message}`);
+        }
+      }
     }
     if (snapshot.phase === "LOBBY") {
       await Promise.all([

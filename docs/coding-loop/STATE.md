@@ -23,6 +23,7 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **AI Narrator Completion Fix (NARRATOR-COMPLETE-2)** | Generation of 12 new AI Charon recordings (20 total: 10 EN, 10 FIL), bit-for-bit archive & runtime mirror, `AI_READY_AUDIO_KEYS` registration, quota pause documented at `night_whisper_4` | **COMPLETE (verified with limitations)** | **20/46 Ready, 26 Pending Quota** |
 | **Header Fullscreen Toggle** | Single fullscreen toggle button in `CompactGameHeader` using `useFullscreen` hook & Fullscreen API (`fullscreenchange` synced) + 6 tests | **COMPLETE (verified)** | Baseline in workspace |
 | **Quick Reliability Fix** | Vercel `/audio-ai/` rewrite & 8 missing runtime copies, audio engine volume/AbortError/readiness hardening, seamless crossfaded ambience & disconnect cleanup, `ChatBottomSheet` focus-trap fix & container-only scroll, Dawn `morningDurationSec: 12 → 20` + 6 tests | **COMPLETE (verified locally)** | Live Vercel & device QA pending |
+| **Supabase Persistence Schema Mismatch Fix** | Additive migration `005_persistence_schema_safeguard.sql`, graceful fallback in `SupabasePersistenceStore` for missing Executioner columns/stale PostgREST schema cache, +1 test suite | **COMPLETE (verified)** | Ready for Supabase SQL Editor & Render deploy |
 
 ---
 
@@ -30,19 +31,17 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 - **Runtime:** Google AI Studio Build (React 19 + Vite + Express + `ws` + TypeScript).
 - **Local Git state (`VERIFIED`):** `.git/` directory is **absent** in this container; `git diff` and git commits are unavailable. Coordination relies on `docs/coding-loop/FILE_OWNERSHIP.md` and checksums.
 - **Subagent execution:** Google AI Studio Build executes specialist agents (`AGENT 00`–`10`) sequentially under strict file ownership rather than background worktree threads.
-- **Hosting architecture:** Split Vercel (`dist/`) + Render/Railway single instance (`node server.js`) + Supabase PostgreSQL (`supabase/migrations/001`–`004`).
+- **Hosting architecture:** Split Vercel (`dist/`) + Render/Railway single instance (`node server.js`) + Supabase PostgreSQL (`supabase/migrations/001`–`005`).
 
 ---
 
-## Last Verified Snapshot (`Quick Reliability Fix` Gate)
+## Last Verified Snapshot (`Supabase Persistence Schema Fix` Gate)
 Verified via local execution:
-- `npm test` (`tsx tests/runAllTests.ts`): **All 139 test suites passed**.
+- `npm test` (`tsx tests/runAllTests.ts`): **All 140 test suites passed**.
 - `npm run lint` (`tsc --noEmit`): **0 errors**.
-- `compile_applet` + `npm run build`: **Succeeded (`dist/` 1.06s, `server.js` 256.0kb)**.
-- `32/32` protected MP3 human audio SHA-256 baseline (`16` EN, `16` FIL): intact and identical in `dist/audio/`.
-- `20/20` preserved AI Charon audio SHA-256 baseline (`10` EN, `10` FIL): verified, mirrored in `public/audio-ai/`, and identical in `dist/audio-ai/`.
-- `26/46` AI recordings pending free-tier daily quota reset: documented in `AI_NARRATOR_COMPLETION_AUDIT.md`.
-- Live Vercel `/audio-ai/` serving & Android Chrome / iOS Safari physical device testing: **Pending live verification** (see `docs/quick-reliability-fix/QUICK_FIX_REPORT.md`).
+- `compile_applet` + `npm run build`: **Succeeded (`dist/` + `server.js` 257.4kb)**.
+- `32/32` protected MP3 human audio SHA-256 baseline (`16` EN, `16` FIL): intact.
+- `20/20` preserved AI Charon audio SHA-256 baseline (`10` EN, `10` FIL): verified and mirrored in `public/audio-ai/`.
 
 ---
 

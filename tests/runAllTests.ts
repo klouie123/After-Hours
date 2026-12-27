@@ -842,6 +842,21 @@ test('Deployment audit: non-partial SQL unique indexes, player_actions role_id r
   }
 });
 
+test('Supabase Persistence Executioner schema safeguard & Migration 005 verification', () => {
+  const mig005 = fs.readFileSync('supabase/migrations/005_persistence_schema_safeguard.sql', 'utf8');
+  assert.equal(mig005.includes('executioner_target_ids'), true);
+  assert.equal(mig005.includes('executioner_eliminated_target_ids'), true);
+  assert.equal(mig005.includes('executioner_quota'), true);
+  assert.equal(mig005.includes("notify pgrst, 'reload schema'"), true);
+
+  const supaStoreSrc = fs.readFileSync('server/persistence/supabaseStore.ts', 'utf8');
+  assert.equal(supaStoreSrc.includes('executioner_eliminated_target_ids: completedIds'), true);
+  assert.equal(supaStoreSrc.includes('executioner_target_ids: targetIds'), true);
+  assert.equal(supaStoreSrc.includes('executioner_quota'), true);
+  assert.equal(supaStoreSrc.includes('executioner_eliminated_target_ids'), true);
+  assert.equal(supaStoreSrc.includes('retrying with legacy schema subset'), true);
+});
+
 test('Multi-room persistence & crash recovery isolates 3 concurrent rooms with zero cross-room leakage', async () => {
   const store = new InMemoryPersistenceStore();
   const baseTime = 5_000_000;
