@@ -172,3 +172,29 @@
 | Bundle & Library Isolation | `grep` on `dist/assets/*.js` & runtime static scan | **Verified** | `VERIFIED` | Zero 3D placeholder views in `index-*.js`; zero `three`/`@react-three/*`/`@babylonjs/*` imports anywhere |
 | Protected Audio & Dist Sync | `diff -rq public/audio dist/audio` & `diff -rq archive/narrator/ai-charon dist/audio-ai` | **Intact** | `VERIFIED` | `32/32` human MP3s + `33/33` AI Charon MP3s match bit-for-bit in `dist/` |
 | Live Browser & Production QA | Real mobile devices, Vercel, Render, Supabase | **NOT RUN** | `UNKNOWN` | Headless workspace only; pending human deployment & device verification |
+
+---
+
+## Stage 3 Three.js Engine & Procedural Gothic Manor Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 159 test suites passed** | `VERIFIED` | `154` prior suites + `5` Stage 3 suites (`tests/stage3ThreeEngine.test.ts`), plus updated Stage 2 `three` boundary assertions |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) + `lint_applet` | **0 errors** | `VERIFIED` | Clean strict check across `src/3d/`, `src/components/three/`, 3D pages, engine, and tests |
+| Applet & Production Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.35s`, `server.js` `259.4kb`) | `VERIFIED` | `GothicManorCanvas-h5dik4WG.js` (`584.41 kB`), `Lobby3DPage-D-hamCg2.js` (`10.48 kB`), `Game3DPage-DCJqI1iB.js` (`9.37 kB`) split asynchronously |
+| 2D Entry Bundle Isolation | `grep` on `dist/assets/index-*.js` & `GothicManorCanvas-*.js` | **Verified** | `VERIFIED` | `0` Three.js / `GothicManorChamber` / `RoomEnvironment` symbols in `index-DgTGo__-.js`; all `three` imports scoped exclusively to `src/3d/` |
+| Protected Audio & Dist Sync | `diff -rq public/audio dist/audio` & `diff -rq archive/narrator/ai-charon dist/audio-ai` | **Intact** | `VERIFIED` | `32/32` human MP3s + `33/33` AI Charon MP3s bit-for-bit identical in `dist/` |
+| Live Browser WebGL & Device FPS | Real browser WebGL canvas render & iOS/Android GPU check | **NOT RUN** | `UNKNOWN` | No interactive GPU browser or physical device attached in container |
+
+---
+
+## Stage 4 3D Gameplay HUD Parity & Interaction Integration Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 165 test suites passed** | `VERIFIED` | `159` prior suites + `6` Stage 4 suites (`tests/stage4ThreeGameplayHud.test.ts`), covering 3D lobby/host/guest/bot parity, role concealment, night actions, secret voting, anonymous tallies, pause permissions, victory/archive, Display Mode isolation, and 6–20 player scale |
+| TypeScript & Applet Lint | `npm run lint` (`tsc --noEmit`) + `lint_applet` | **0 errors** | `VERIFIED` | Clean strict check across `src/`, `server/`, `game/`, `shared/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.32s`, `server.js` `259.4kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-DMbjtH6Y.js` (`23.39 kB`), `Game3DPage-DlPpQSlF.js` (`39.05 kB`), `GothicManorCanvas-D-w3Xdx8.js` (`584.42 kB`) |
+| 2D Entry Bundle & Page Isolation | `dist/assets/index-BwyGGndg.js` symbol audit & source inspection | **Verified** | `VERIFIED` | `0` `WebGLRenderer` / `PerspectiveCamera` matches in `index-BwyGGndg.js`; `LobbyPage.tsx`, `GamePage.tsx`, `server/*`, and `game/*` untouched |
+| Protected Audio & Dist Sync | `diff -rq public/audio dist/audio` & `diff -rq archive/narrator/ai-charon dist/audio-ai` | **Intact** | `VERIFIED` | `32/32` human MP3s + `33/33` AI Charon MP3s bit-for-bit identical in `dist/` |
+| Live Browser WebGL / Mobile Touch QA | Real Chromium/Safari WebGL drag/HUD/keyboard QA | **NOT RUN** | `UNKNOWN` | No interactive GPU browser or physical mobile device attached in container |

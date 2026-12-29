@@ -13,11 +13,13 @@ export function PauseOverlay({
   onResume,
   onSendChat,
   resuming,
+  transparentScene = false,
 }: {
   state: ClientGameState;
   onResume: () => Promise<void>;
   onSendChat: (channel: ChatChannel, body: string) => Promise<void>;
   resuming: boolean;
+  transparentScene?: boolean;
 }) {
   const [panelTab, setPanelTab] = useState<'chat' | 'players'>('chat');
   const { pause, players } = state;
@@ -28,9 +30,11 @@ export function PauseOverlay({
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.25 }}
-      className="relative overflow-hidden rounded-[2px] border-2 border-[#B58A4A] bg-[#17191F] shadow-[0_6px_0_rgba(10,11,15,0.65)]"
+      className={`relative overflow-hidden rounded-[2px] border-2 border-[#B58A4A] ${
+        transparentScene ? 'bg-[#17191F]/80' : 'bg-[#17191F]'
+      } shadow-[0_6px_0_rgba(10,11,15,0.65)]`}
     >
-      <SceneBackdrop scene="paused_hour" overlayStrength="heavy" />
+      {!transparentScene && <SceneBackdrop scene="paused_hour" overlayStrength="heavy" />}
 
       <div className="relative z-10 p-3.5 sm:p-6 md:p-8 space-y-3.5 sm:space-y-6">
         <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-3.5 sm:gap-5">

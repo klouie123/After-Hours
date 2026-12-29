@@ -17,6 +17,7 @@ export function GameViewportShell({
   desktopSidebarSlot,
   bottomDock,
   overlays,
+  transparentCanvas = false,
 }: {
   header: ReactNode;
   errorBanner?: ReactNode;
@@ -34,9 +35,14 @@ export function GameViewportShell({
   desktopSidebarSlot: ReactNode;
   bottomDock: ReactNode;
   overlays?: ReactNode;
+  transparentCanvas?: boolean;
 }) {
   return (
-    <div className="h-[100dvh] md:h-auto md:min-h-[100dvh] overflow-hidden md:overflow-visible bg-[#17191F] text-[#E8D9B7] flex flex-col">
+    <div
+      className={`h-[100dvh] md:h-auto md:min-h-[100dvh] overflow-hidden md:overflow-visible ${
+        transparentCanvas ? 'relative z-10 bg-transparent' : 'bg-[#17191F]'
+      } text-[#E8D9B7] flex flex-col`}
+    >
       {header}
 
       {/* MOBILE (< md): Fixed viewport-filling portrait-first game workspace */}

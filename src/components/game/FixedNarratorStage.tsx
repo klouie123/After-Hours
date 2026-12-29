@@ -13,6 +13,7 @@ export function FixedNarratorStage({
   onToggleCaptions,
   phaseLabel,
   dayNumber,
+  transparentScene = false,
 }: {
   event: PublicNarratorEvent;
   remainingMs: number | null;
@@ -25,10 +26,12 @@ export function FixedNarratorStage({
   onToggleCaptions: () => void;
   phaseLabel: string;
   dayNumber: number;
+  transparentScene?: boolean;
 }) {
   return (
     <CinematicNarrator
       fixedLayout
+      transparentScene={transparentScene}
       event={event}
       remainingMs={remainingMs}
       isPaused={isPaused}

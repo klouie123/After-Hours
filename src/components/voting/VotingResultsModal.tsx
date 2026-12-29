@@ -7,10 +7,12 @@ export function VotingResultsModal({
   open,
   voteStatus,
   onClose,
+  disableBackdropBlur = false,
 }: {
   open: boolean;
   voteStatus: VoteStatusDTO | null;
   onClose?: () => void;
+  disableBackdropBlur?: boolean;
 }) {
   if (!open || !voteStatus?.tallySummary) return null;
 
@@ -22,7 +24,9 @@ export function VotingResultsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#0A0B0F]/80 backdrop-blur-[2px] flex items-center justify-center p-4 pb-safe animate-fade-in"
+      className={`fixed inset-0 z-50 ${
+        disableBackdropBlur ? 'bg-[#0A0B0F]/86' : 'bg-[#0A0B0F]/80 backdrop-blur-[2px]'
+      } flex items-center justify-center p-4 pb-safe animate-fade-in`}
       role="dialog"
       aria-modal="true"
       aria-label="Voting Results Verdict"

@@ -88,6 +88,7 @@ export function CinematicNarrator({
   compact = false,
   fixedLayout = false,
   isDisplayMode = false,
+  transparentScene = false,
   phaseLabel,
   dayNumber,
 }: {
@@ -103,6 +104,7 @@ export function CinematicNarrator({
   compact?: boolean;
   fixedLayout?: boolean;
   isDisplayMode?: boolean;
+  transparentScene?: boolean;
   phaseLabel: string;
   dayNumber: number;
 }) {
@@ -419,7 +421,9 @@ export function CinematicNarrator({
 
   return (
     <section
-      className={`relative overflow-hidden rounded-[2px] border-2 border-[#464652] bg-[#17191F] shadow-[0_6px_0_rgba(10,11,15,0.55)] mp-frame-notch ${
+      className={`relative overflow-hidden rounded-[2px] border-2 border-[#464652] ${
+        transparentScene ? 'bg-[#17191F]/76' : 'bg-[#17191F]'
+      } shadow-[0_6px_0_rgba(10,11,15,0.55)] mp-frame-notch ${
         isDisplayMode
           ? 'min-h-[60dvh] lg:min-h-[70dvh] flex flex-col justify-between p-5 sm:p-10 md:p-14 landscape-compact-card'
           : fixedLayout
@@ -429,7 +433,9 @@ export function CinematicNarrator({
           : 'min-h-[260px] sm:min-h-[310px] md:min-h-[340px] flex flex-col justify-between p-4 sm:p-7 md:p-8 landscape-compact-card'
       }`}
     >
-      <SceneBackdrop scene={event.scene} overlayStrength={isDisplayMode ? 'soft' : 'medium'} />
+      {!transparentScene && (
+        <SceneBackdrop scene={event.scene} overlayStrength={isDisplayMode ? 'soft' : 'medium'} />
+      )}
 
       {/* Terminal metadata header */}
       <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">

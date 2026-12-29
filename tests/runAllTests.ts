@@ -23,6 +23,8 @@ import { registerHeaderFullscreenToggleTests } from './headerFullscreenToggle.te
 import { registerQuickReliabilityFixTests } from './quickReliabilityFix.test.ts';
 import { registerRoleEncyclopediaTests } from './roleEncyclopedia.test.ts';
 import { registerStage2DualModeTests } from './stage2DualMode.test.ts';
+import { registerStage3ThreeEngineTests } from './stage3ThreeEngine.test.ts';
+import { registerStage4ThreeGameplayHudTests } from './stage4ThreeGameplayHud.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -3043,6 +3045,8 @@ registerHeaderFullscreenToggleTests(test);
 registerQuickReliabilityFixTests(test);
 registerRoleEncyclopediaTests(test);
 registerStage2DualModeTests(test);
+registerStage3ThreeEngineTests(test);
+registerStage4ThreeGameplayHudTests(test);
 
 (async () => {
   for (const item of queue) {

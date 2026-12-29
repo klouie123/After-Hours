@@ -670,7 +670,7 @@ export function registerStage2DualModeTests(test: TestFn): void {
     assert.equal(create3dHtml.includes('Open Private Room'), true);
   });
 
-  test('Stage 2 (13): Lobby3DPage and Game3DPage placeholders clearly communicate Stage 3-4 status and leak ZERO private data', () => {
+  test('Stage 2 (13): Lobby3DPage and Game3DPage preserve 3D mode lock, role concealment, and zero-secret Display Mode', () => {
     const lobbyState = make3DClientState();
     const lobby3dHtml = renderToStaticMarkup(
       React.createElement(Lobby3DPage, {
@@ -685,16 +685,21 @@ export function registerStage2DualModeTests(test: TestFn): void {
       })
     );
     assert.equal(lobby3dHtml.includes('data-game-mode="3d"'), true);
-    assert.equal(lobby3dHtml.includes('3D Manor Lobby Not Yet Rendered'), true);
+    assert.equal(lobby3dHtml.includes('3D Manor Council Lobby'), true);
     assert.equal(lobby3dHtml.includes('M3D999'), true);
     assert.equal(lobby3dHtml.includes('Testing 3D lobby chat.'), true);
 
-    // Even if privateRole, activePrompt, privateEvents, and secret chat are attached on state,
-    // Game3DPage must NEVER render any secret identity, night prompt, or imposter/ghost message.
+    // Even when full match gameplay state is present in Game3DPage, the role card starts concealed
+    // (never leaking privateRole into DOM before explicit reveal), publicDisplay hides ALL private fields,
+    // and unauthorized ghost chat never appears when 'ghost' is outside allowedChatChannels.
     const matchState = make3DClientState({
       phase: 'NIGHT_ACTIONS',
       dayNumber: 1,
       phaseDeadlineAt: 75_000,
+      settings: {
+        ...makeSettings('3d'),
+        narratorTextSpeed: 'instant',
+      },
       narrator: {
         id: 'nar-night',
         type: 'phase_change',
@@ -759,7 +764,7 @@ export function registerStage2DualModeTests(test: TestFn): void {
             senderId: 'p-1',
             senderName: 'Guest 1',
             senderAvatar: 'lantern',
-            body: 'SECRET_PUBLIC_CHAT_LEAK_CHECK',
+            body: 'PUBLIC_CHAT_STAGE4_ACTIVE',
             timestamp: 50_000,
             isSystem: false,
           },
@@ -771,7 +776,7 @@ export function registerStage2DualModeTests(test: TestFn): void {
             senderId: 'p-1',
             senderName: 'Guest 1',
             senderAvatar: 'lantern',
-            body: 'SECRET_IMPOSTER_CHAT_BODY',
+            body: 'AUTHORIZED_IMPOSTER_CHAT_BODY',
             timestamp: 50_000,
             isSystem: false,
           },
@@ -809,21 +814,27 @@ export function registerStage2DualModeTests(test: TestFn): void {
       })
     );
     assert.equal(game3dHtml.includes('data-game-mode="3d"'), true);
-    assert.equal(game3dHtml.includes('3D Match Renderer Pending (Stage 3–4)'), true);
     assert.equal(game3dHtml.includes('Midnight Falls'), true);
     assert.equal(game3dHtml.includes('The manor corridors fall silent.'), true);
+    assert.equal(game3dHtml.includes('PUBLIC_CHAT_STAGE4_ACTIVE'), true);
+    assert.equal(game3dHtml.includes('SECRET_PROMPT_TITLE'), true);
+    assert.equal(game3dHtml.includes('SECRET_EVENT_BODY'), true);
+    // Role identity remains concealed from initial DOM (default sideTab='chat', PrivateRoleCard collapsed)
     assert.equal(game3dHtml.includes('SECRET_ASSASSIN_ROLE'), false);
     assert.equal(game3dHtml.includes('SECRET_ROLE_DESCRIPTION'), false);
-    assert.equal(game3dHtml.includes('SECRET_PROMPT_TITLE'), false);
-    assert.equal(game3dHtml.includes('SECRET_EVENT_BODY'), false);
-    assert.equal(game3dHtml.includes('SECRET_IMPOSTER_CHAT_BODY'), false);
+    // Unauthorized Ghost chat never leaks to living players
     assert.equal(game3dHtml.includes('SECRET_GHOST_CHAT_BODY'), false);
-    assert.equal(game3dHtml.includes('SECRET_PUBLIC_CHAT_LEAK_CHECK'), false);
 
-    // Display mode badge & exit action render cleanly
+    // Display mode badge & exit action render cleanly with ZERO private data even if defensively passed
     const display3dHtml = renderToStaticMarkup(
       React.createElement(Game3DPage, {
-        state: make3DClientState({ phase: 'DISCUSSION', dayNumber: 1, isDisplayMode: true, self: null }),
+        state: {
+          ...matchState,
+          phase: 'DISCUSSION',
+          dayNumber: 1,
+          isDisplayMode: true,
+          self: null,
+        },
         connectionStatus: 'connected',
         onPause: async () => {},
         onResume: async () => {},
@@ -840,10 +851,15 @@ export function registerStage2DualModeTests(test: TestFn): void {
     );
     assert.equal(display3dHtml.includes('Shared Display'), true);
     assert.equal(display3dHtml.includes('Exit Display'), true);
+    assert.equal(display3dHtml.includes('SECRET_ASSASSIN_ROLE'), false);
+    assert.equal(display3dHtml.includes('SECRET_PROMPT_TITLE'), false);
+    assert.equal(display3dHtml.includes('SECRET_EVENT_BODY'), false);
+    assert.equal(display3dHtml.includes('AUTHORIZED_IMPOSTER_CHAT_BODY'), false);
+    assert.equal(display3dHtml.includes('SECRET_GHOST_CHAT_BODY'), false);
     assert.equal(display3dHtml.includes('Pause Match'), false);
   });
 
-  test('Stage 2 (14): App.tsx lazy-loads 3D placeholders, preserves 2D routing, and zero 3D libraries exist in Stage 2', () => {
+  test('Stage 2 (14): App.tsx lazy-loads 3D pages, preserves 2D routing, and isolates Three.js strictly to src/3d/', () => {
     const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
     assert.equal(appSrc.includes("import { LobbyPage } from './pages/LobbyPage.tsx'"), true);
     assert.equal(appSrc.includes("import { GamePage } from './pages/GamePage.tsx'"), true);
@@ -853,7 +869,7 @@ export function registerStage2DualModeTests(test: TestFn): void {
     assert.equal(appSrc.includes('Mode3DLoadingShell'), true);
 
     const pkgSrc = fs.readFileSync('package.json', 'utf8');
-    assert.equal(/"three"\s*:/.test(pkgSrc), false);
+    assert.equal(/"three"\s*:/.test(pkgSrc), true);
     assert.equal(pkgSrc.includes('@react-three/fiber'), false);
     assert.equal(pkgSrc.includes('@babylonjs/core'), false);
 
@@ -871,11 +887,19 @@ export function registerStage2DualModeTests(test: TestFn): void {
     for (const rootDir of runtimeDirs) {
       for (const file of walk(rootDir)) {
         const content = fs.readFileSync(file, 'utf8');
+        const normalized = file.replace(/\\/g, '/');
         assert.equal(
-          /from\s+['"](three|@react-three\/|@babylonjs\/)/.test(content),
+          /from\s+['"](@react-three\/|@babylonjs\/)/.test(content),
           false,
-          `${file} must not import 3D rendering libraries in Stage 2`
+          `${file} must not import forbidden 3D wrappers`
         );
+        if (!normalized.startsWith('src/3d/')) {
+          assert.equal(
+            /from\s+['"]three(\/[^'"]*)?['"]/.test(content),
+            false,
+            `${file} must not import three outside src/3d/`
+          );
+        }
       }
     }
   });

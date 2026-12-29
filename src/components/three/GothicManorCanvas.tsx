@@ -1,0 +1,57 @@
+import { useEffect, useRef, useState } from 'react';
+import { ManorEngine } from '../../3d/manorEngine.ts';
+import type { ManorEngineStatusInfo, ManorSceneInput } from '../../3d/types.ts';
+
+export function GothicManorCanvas({
+  sceneInput,
+  onStatusChange,
+}: {
+  sceneInput: ManorSceneInput;
+  onStatusChange?: (info: ManorEngineStatusInfo) => void;
+}) {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<ManorEngine | null>(null);
+  const initialInputRef = useRef<ManorSceneInput>(sceneInput);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+
+  const [statusInfo, setStatusInfo] = useState<ManorEngineStatusInfo>({ status: 'idle' });
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    const engine = new ManorEngine({
+      container,
+      initialInput: initialInputRef.current,
+      onStatusChange: (info) => {
+        setStatusInfo(info);
+        onStatusChangeRef.current?.(info);
+      },
+    });
+
+    engineRef.current = engine;
+    engine.start();
+
+    return () => {
+      engineRef.current = null;
+      engine.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    engineRef.current?.updateScene(sceneInput);
+  }, [sceneInput]);
+
+  return (
+    <div
+      ref={mountRef}
+      role="img"
+      aria-label="Stylized 3D gothic manor council chamber"
+      data-3d-canvas-host="true"
+      data-3d-status={statusInfo.status}
+      data-3d-quality={statusInfo.qualityTier ?? 'none'}
+      className="fixed inset-0 z-0 pointer-events-none select-none overflow-hidden bg-[#0d0f15]"
+    />
+  );
+}

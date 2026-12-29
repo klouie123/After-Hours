@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { AlertTriangle, Pause, RefreshCw, SkipForward } from 'lucide-react';
 import type { ConnectionStatus } from '../../services/realtime.ts';
 import { formatDuration } from '../shared/CountdownTimer.tsx';
@@ -19,6 +20,7 @@ export function CompactGameHeader({
   advancing,
   onAdvance,
   fullscreenStateOverride,
+  modeBadge,
 }: {
   phaseLabel: string;
   dayNumber: number;
@@ -34,6 +36,7 @@ export function CompactGameHeader({
   advancing: boolean;
   onAdvance: () => void;
   fullscreenStateOverride?: Partial<UseFullscreenState>;
+  modeBadge?: ReactNode;
 }) {
   const isLowTime = !isPaused && remainingMs !== null && remainingMs > 0 && remainingMs <= 10_000;
 
@@ -56,6 +59,7 @@ export function CompactGameHeader({
           <span className="font-mono text-xs tracking-[0.16em] text-[#A9A9B1] hidden md:inline shrink-0">
             {roomCode}
           </span>
+          {modeBadge}
         </div>
 
         {/* Right: Single-source timer badge (mobile), connection status, Pause, Host Next */}

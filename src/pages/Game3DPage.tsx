@@ -1,35 +1,78 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Info,
+  AlertCircle,
+  AlertTriangle,
+  Bell,
+  Bookmark,
+  Check,
+  EyeOff,
   LogOut,
-  Pause,
-  Play,
+  MessageSquare,
   RefreshCw,
   RotateCcw,
-  Square,
+  Skull,
+  StopCircle,
+  Trophy,
+  Users,
+  X,
 } from 'lucide-react';
-import type {
-  ChatChannel,
-  ClientGameState,
-  GamePhase,
-} from '../../shared/types.ts';
+import type { ChatChannel, ClientGameState, GamePhase, TextSpeed } from '../../shared/types.ts';
 import type { ConnectionStatus } from '../services/realtime.ts';
-import { formatDuration, useServerCountdown } from '../components/shared/CountdownTimer.tsx';
-import { PixelButton, PixelNotice, PixelPanel, StatusTag } from '../components/ui/PixelUI.tsx';
+import { audioEngine } from '../services/audio.ts';
+import { buildPublicManorSceneInput } from '../3d/sceneInput.ts';
+import type { ManorEngineStatusInfo } from '../3d/types.ts';
+import { GothicManorCanvas } from '../components/three/GothicManorCanvas.tsx';
+import { CinematicNarrator } from '../components/narrator/CinematicNarrator.tsx';
+import { PrivateRoleCard } from '../components/roles/PrivateRoleCard.tsx';
+import { NightActionPanel } from '../components/player/NightActionPanel.tsx';
+import { VotingPanel } from '../components/voting/VotingPanel.tsx';
+import { VotingResultsModal } from '../components/voting/VotingResultsModal.tsx';
+import { ChatPanel } from '../components/chat/ChatPanel.tsx';
+import { PauseOverlay } from '../components/pause/PauseOverlay.tsx';
+import { PlayerListPanel } from '../components/player/PlayerListPanel.tsx';
+import { useServerCountdown } from '../components/shared/CountdownTimer.tsx';
+import { GameViewportShell } from '../components/game/GameViewportShell.tsx';
+import { CompactGameHeader } from '../components/game/CompactGameHeader.tsx';
+import { BottomGameDock, type MobileDockFocus } from '../components/game/BottomGameDock.tsx';
+import { FixedNarratorStage } from '../components/game/FixedNarratorStage.tsx';
+import { PlayerRosterStage } from '../components/game/PlayerRosterStage.tsx';
+import { PlayerDetailOverlay } from '../components/game/PlayerDetailOverlay.tsx';
+import { ChatBottomSheet } from '../components/game/ChatBottomSheet.tsx';
+import { PrivateRoleOverlay } from '../components/game/PrivateRoleOverlay.tsx';
+import { SkillDeck, buildSkillDeckCards } from '../components/game/SkillDeck.tsx';
+import type { SkillCardModel } from '../components/game/SkillCard.tsx';
+import { ActionConfirmDock } from '../components/game/ActionConfirmDock.tsx';
+import { DragOverlayGhost } from '../components/game/DragOverlayGhost.tsx';
+import { TargetSelectionOverlay } from '../components/game/TargetSelectionOverlay.tsx';
+import {
+  NoticeOverlayLayer,
+  type OverlayNoticeItem,
+} from '../components/game/NoticeOverlayLayer.tsx';
+import { deriveRoleUxState } from '../components/game/roleUx.ts';
+import { useCardDrag } from '../hooks/useCardDrag.ts';
+import {
+  FactionBadge,
+  PixelButton,
+  PixelNotice,
+  PixelPanel,
+  StatusTag,
+} from '../components/ui/PixelUI.tsx';
+
+type SidePanelTab = 'chat' | 'players' | 'role';
 
 const PHASE_LABELS: Record<GamePhase, string> = {
-  LOBBY: 'Gathering Lobby',
-  ROLE_ASSIGNMENT: 'Dealing Roles',
+  LOBBY: 'Lobby',
+  ROLE_ASSIGNMENT: 'Identity Assignment',
   ROLE_BRIEFING: 'Role Briefing',
   NIGHT_INTRO: 'Nightfall',
-  NIGHT_ACTIONS: 'Silent Night',
+  NIGHT_ACTIONS: 'Night',
   NIGHT_RESOLUTION: 'Resolving Night',
-  MORNING_ANNOUNCEMENT: 'Dawn Report',
+  MORNING_ANNOUNCEMENT: 'Dawn',
   DISCUSSION: 'Discussion',
-  VOTING: 'Secret Vote',
+  VOTING: 'Voting',
   EXECUTION: 'Verdict',
-  VICTORY_CHECK: 'Checking Fate',
-  GAME_OVER: 'Final Curtain',
+  VICTORY_CHECK: 'Evaluating',
+  GAME_OVER: 'Match Concluded',
 };
 
 export function Game3DPage({
@@ -39,14 +82,22 @@ export function Game3DPage({
   onPhaseDeadlineExpired,
   onPause,
   onResume,
+  onSubmitAction,
+  onVote,
+  onBriefingReady,
+  onSendChat,
+  onAdvance,
   onRestart,
   onEndMatch,
+  onTransferHost,
   onLeave,
+  onSaveArchive,
+  isSignedIn = false,
 }: {
   state: ClientGameState;
   connectionStatus: ConnectionStatus;
   onRetryConnection?: () => Promise<void>;
-  onPhaseDeadlineExpired?: (deadlineAt: number, expiredPhase: ClientGameState['phase']) => void;
+  onPhaseDeadlineExpired?: (deadlineAt: number, phase: GamePhase) => void;
   onPause: () => Promise<void>;
   onResume: () => Promise<void>;
   onSubmitAction: (
@@ -56,185 +107,1484 @@ export function Game3DPage({
     skip?: boolean
   ) => Promise<void>;
   onVote: (targetId: string | null) => Promise<void>;
-  onBriefingReady: () => Promise<void>;
+  onBriefingReady?: () => Promise<void>;
   onSendChat: (channel: ChatChannel, body: string) => Promise<void>;
   onAdvance: () => Promise<void>;
   onRestart: () => Promise<void>;
   onEndMatch: () => Promise<void>;
-  onTransferHost: (targetPlayerId: string) => Promise<void>;
+  onTransferHost: (playerId: string) => Promise<void>;
   onLeave: () => Promise<void>;
   onSaveArchive?: () => Promise<boolean>;
   isSignedIn?: boolean;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [mobileFocus, setMobileFocus] = useState<MobileDockFocus>('story');
+  const [roleOverlayOpen, setRoleOverlayOpen] = useState(false);
+  const [chatOverlayOpen, setChatOverlayOpen] = useState(false);
+  const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null);
+  const [mobileChatChannel, setMobileChatChannel] = useState<ChatChannel>(
+    state.allowedChatChannels[0] ?? 'public'
+  );
+  const [mobileChatDraft, setMobileChatDraft] = useState('');
+  const [sideTab, setSideTab] = useState<SidePanelTab>('chat');
+  const [isRoleRevealed, setIsRoleRevealed] = useState(false);
+  const [textSpeed, setTextSpeed] = useState<TextSpeed>(state.settings.narratorTextSpeed);
+  const [muted, setMuted] = useState(!state.settings.audioEnabled);
+  const [captionsEnabled, setCaptionsEnabled] = useState(state.settings.captionsEnabled);
+  const [busyScopes, setBusyScopes] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
+  const [archivedSaved, setArchivedSaved] = useState(false);
+  const [rendererStatus, setRendererStatus] = useState<ManorEngineStatusInfo>({ status: 'idle' });
+
+  const [armedCardKey, setArmedCardKey] = useState<string | null>(null);
+  const [stagedNightTargetId, setStagedNightTargetId] = useState<string | null>(
+    state.activePrompt?.submittedTargetId ?? null
+  );
+  const [mobileTipMessage, setMobileTipMessage] = useState<string>(
+    state.activePrompt?.submittedMessage ?? ''
+  );
+  const [pendingSkipConfirm, setPendingSkipConfirm] = useState(false);
+  const [stagedVoteTargetId, setStagedVoteTargetId] = useState<string | null>(
+    state.voteStatus?.myVoteTargetId ?? null
+  );
+  const [pendingAbstainConfirm, setPendingAbstainConfirm] = useState(false);
+  const [mobileFeedbackMessage, setMobileFeedbackMessage] = useState<string | null>(null);
+  const [privateNotesOpen, setPrivateNotesOpen] = useState(false);
+  const [targetOverlayOpen, setTargetOverlayOpen] = useState(false);
+  const [dismissedNoticeIds, setDismissedNoticeIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+
+  const sceneInput = useMemo(() => buildPublicManorSceneInput(state), [
+    state.roomCode,
+    state.phase,
+    state.dayNumber,
+    state.pause.isPaused,
+    state.isDisplayMode,
+    state.players,
+  ]);
+
+  const showWebglFallback =
+    rendererStatus.status === 'unavailable' || rendererStatus.status === 'context_lost';
+
+  const totalAllowedMessages = state.allowedChatChannels.reduce(
+    (sum, ch) => sum + (state.chat[ch]?.length ?? 0),
+    0
+  );
+  const [seenChatCount, setSeenChatCount] = useState(totalAllowedMessages);
+
+  const prevPhaseRef = useRef<GamePhase>(state.phase);
+  const prevPausedRef = useRef<boolean>(state.pause.isPaused);
+  const prevPromptIdRef = useRef<string | null>(state.activePrompt?.promptId ?? null);
+  const seededHistoryRef = useRef(false);
+
+  useEffect(() => {
+    if (chatOverlayOpen) {
+      setSeenChatCount(totalAllowedMessages);
+    }
+  }, [chatOverlayOpen, totalAllowedMessages]);
+
+  const unreadChatCount = chatOverlayOpen ? 0 : Math.max(0, totalAllowedMessages - seenChatCount);
+
+  useEffect(() => {
+    if (seededHistoryRef.current) return;
+    seededHistoryRef.current = true;
+    const prior = state.narratorHistory.filter((ev) => ev.id !== state.narrator.id);
+    audioEngine.seedPlayedEvents(prior);
+  }, [state.narratorHistory, state.narrator.id]);
 
   const remainingMs = useServerCountdown(
     state.phaseDeadlineAt,
     state.serverTime,
     state.pause.isPaused,
     state.pause.pausedRemainingMs,
-    false,
-    (deadlineAt) => onPhaseDeadlineExpired?.(deadlineAt, state.phase)
+    state.phase === 'NIGHT_ACTIONS' || state.phase === 'DISCUSSION',
+    (expiredAt) => {
+      onPhaseDeadlineExpired?.(expiredAt, state.phase);
+    }
   );
 
-  const isHost = Boolean(!state.isDisplayMode && state.self?.isHost);
-  const aliveCount = state.players.filter((p) => p.isAlive).length;
-  const canPause = !state.isDisplayMode && state.phase !== 'GAME_OVER' && !state.pause.isPaused;
-  const canResume = !state.isDisplayMode && state.pause.isPaused && state.pause.canResume;
+  useEffect(() => {
+    audioEngine.setMuted(muted);
+  }, [muted]);
 
-  const runAction = async (fn: () => Promise<void>) => {
-    setBusy(true);
+  useEffect(() => {
+    const unlockOnce = () => {
+      audioEngine.unlock();
+    };
+    window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+    return () => window.removeEventListener('pointerdown', unlockOnce);
+  }, []);
+
+  useEffect(() => {
+    audioEngine.applyPhaseAtmosphere(state.phase, state.pause.isPaused);
+  }, [state.phase, state.pause.isPaused]);
+
+  useEffect(() => {
+    if (prevPausedRef.current !== state.pause.isPaused) {
+      prevPausedRef.current = state.pause.isPaused;
+      audioEngine.playPauseCue();
+    } else if (prevPhaseRef.current !== state.phase) {
+      prevPhaseRef.current = state.phase;
+      if (state.phase === 'GAME_OVER' || state.phase === 'MORNING_ANNOUNCEMENT') {
+        audioEngine.playRevealChord();
+      } else if (state.phase === 'EXECUTION') {
+        audioEngine.playExecutionImpact();
+      } else {
+        audioEngine.playNeutralTransition();
+      }
+      if (state.phase === 'VOTING' || state.phase === 'ROLE_BRIEFING') {
+        const activeEl = document.activeElement;
+        const isTyping =
+          activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
+        if (!isTyping) {
+          setIsRoleRevealed(false);
+          setRoleOverlayOpen(false);
+          setChatOverlayOpen(false);
+          setSelectedPlayerId(null);
+          setMobileFocus('story');
+        }
+      }
+    }
+  }, [state.phase, state.pause.isPaused]);
+
+  useEffect(() => {
+    const nextPromptId = state.activePrompt && !state.activePrompt.submitted
+      ? state.activePrompt.promptId
+      : null;
+    if (nextPromptId && nextPromptId !== prevPromptIdRef.current) {
+      const activeEl = document.activeElement;
+      const isTyping =
+        activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
+      if (!isTyping) {
+        setRoleOverlayOpen(false);
+        setChatOverlayOpen(false);
+        setSelectedPlayerId(null);
+        setMobileFocus('story');
+      }
+    }
+    prevPromptIdRef.current = nextPromptId;
+  }, [state.activePrompt]);
+
+  useEffect(() => {
+    setStagedNightTargetId(state.activePrompt?.submittedTargetId ?? null);
+    setMobileTipMessage(state.activePrompt?.submittedMessage ?? '');
+    setPendingSkipConfirm(false);
+    setMobileFeedbackMessage(null);
+    if (!state.activePrompt || state.activePrompt.skipped) {
+      setArmedCardKey((prev) => (prev?.startsWith('night:') ? null : prev));
+    }
+  }, [
+    state.activePrompt?.promptId,
+    state.activePrompt?.submittedTargetId,
+    state.activePrompt?.submittedMessage,
+    state.activePrompt?.skipped,
+  ]);
+
+  useEffect(() => {
+    setStagedVoteTargetId(state.voteStatus?.myVoteTargetId ?? null);
+    setPendingAbstainConfirm(false);
+    if (!state.voteStatus?.votingOpen || state.voteStatus?.hasVoted) {
+      setArmedCardKey((prev) => (prev?.startsWith('vote:') ? null : prev));
+    }
+  }, [
+    state.voteStatus?.votingOpen,
+    state.voteStatus?.hasVoted,
+    state.voteStatus?.myVoteTargetId,
+  ]);
+
+  useEffect(() => {
+    setDismissedNoticeIds(new Set());
+  }, [state.phase, state.dayNumber, state.activePrompt?.promptId]);
+
+  useEffect(() => {
+    if (state.pause.isPaused) {
+      setPendingSkipConfirm(false);
+      setPendingAbstainConfirm(false);
+      setArmedCardKey(null);
+      setTargetOverlayOpen(false);
+    }
+  }, [state.pause.isPaused, state.phase]);
+
+  const closeRoleOverlay = () => {
+    setIsRoleRevealed(false);
+    setRoleOverlayOpen(false);
+  };
+
+  const closeChatOverlay = useCallback(() => {
+    setChatOverlayOpen(false);
+  }, []);
+
+  const selectMobileStory = () => {
+    closeRoleOverlay();
+    setChatOverlayOpen(false);
+    setSelectedPlayerId(null);
+    setMobileFocus('story');
+  };
+
+  const selectMobilePlayers = () => {
+    closeRoleOverlay();
+    setChatOverlayOpen(false);
+    setSelectedPlayerId(null);
+    setMobileFocus((prev) => (prev === 'players' ? 'story' : 'players'));
+  };
+
+  const toggleRoleOverlay = () => {
+    setChatOverlayOpen(false);
+    setSelectedPlayerId(null);
+    setRoleOverlayOpen((prev) => {
+      if (prev) setIsRoleRevealed(false);
+      return !prev;
+    });
+  };
+
+  const toggleChatOverlay = () => {
+    closeRoleOverlay();
+    setSelectedPlayerId(null);
+    setChatOverlayOpen((prev) => !prev);
+  };
+
+  const switchSideTab = (next: SidePanelTab) => {
+    if (next !== 'role') setIsRoleRevealed(false);
+    setSideTab(next);
+  };
+
+  const openRoleView = () => {
+    setChatOverlayOpen(false);
+    setSelectedPlayerId(null);
+    setRoleOverlayOpen(true);
+    setSideTab('role');
+  };
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) setIsRoleRevealed(false);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  const isHost = Boolean(!state.isDisplayMode && state.self?.isHost);
+  const canPause = !state.isDisplayMode && state.phase !== 'GAME_OVER' && !state.pause.isPaused;
+  const canAdvance = Boolean(
+    isHost &&
+      !state.pause.isPaused &&
+      (state.phase === 'DISCUSSION' ||
+        state.phase === 'ROLE_ASSIGNMENT' ||
+        state.phase === 'MORNING_ANNOUNCEMENT')
+  );
+  const aliveCount = state.players.filter((p) => p.isAlive).length;
+
+  const inFlightActionsRef = useRef<Set<string>>(new Set());
+  const isBusy = (scope: string): boolean => busyScopes.has(scope);
+  const runAction = async (scope: string, fn: () => Promise<void>): Promise<boolean> => {
+    if (inFlightActionsRef.current.has(scope)) return false;
+    inFlightActionsRef.current.add(scope);
+    setBusyScopes(new Set(inFlightActionsRef.current));
     setError(null);
     try {
       await fn();
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to complete action.');
+      return false;
     } finally {
-      setBusy(false);
+      inFlightActionsRef.current.delete(scope);
+      setBusyScopes(new Set(inFlightActionsRef.current));
     }
   };
 
-  return (
-    <div
-      data-game-mode="3d"
-      data-3d-placeholder="game"
-      className="min-h-[100dvh] bg-[#17191F] text-[#E8D9B7] flex flex-col"
-    >
-      <header className="shrink-0 bg-[#101217]/95 border-b-2 border-[#3C3D48] pt-safe px-safe md:px-8">
-        <div className="h-14 max-w-6xl mx-auto flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="font-pixel text-xs sm:text-sm font-bold tracking-wider text-[#F4ECDA] whitespace-nowrap">
-              AFTER HOURS
-            </span>
-            <span className="text-[#94949F]" aria-hidden="true">/</span>
-            <span className="font-mono text-xs sm:text-sm font-semibold tracking-[0.18em] text-[#D7B273] whitespace-nowrap">
-              {state.roomCode}
-            </span>
-            <StatusTag tone="brass">3D Preview Shell</StatusTag>
-            {state.isDisplayMode && <StatusTag tone="info">Shared Display</StatusTag>}
-          </div>
+  // --- Shared Display Mode (TV / Laptop / Tablet — strictly public, live 3D chamber!) ---
+  if (state.isDisplayMode) {
+    return (
+      <div
+        data-game-mode="3d"
+        data-3d-stage="4"
+        className="relative min-h-[100dvh] bg-transparent text-[#E8D9B7] flex flex-col"
+      >
+        <GothicManorCanvas sceneInput={sceneInput} onStatusChange={setRendererStatus} />
 
-          <div className="flex items-center gap-2 shrink-0">
-            {remainingMs !== null && (
-              <span className="font-mono text-xs font-semibold tabular-nums px-2 py-1 rounded-[2px] bg-[#17191F] border border-[#464652] text-[#F4ECDA]">
-                {state.pause.isPaused ? `${formatDuration(remainingMs)} held` : formatDuration(remainingMs)}
+        <div className="relative z-10 flex-1 flex flex-col pt-safe pb-safe px-safe py-4 md:p-8 lg:p-10 gap-5">
+          <header className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b-2 border-[#3C3D48] bg-[#101217]/75 px-3 py-2.5 rounded-[2px]">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+              <span className="font-pixel text-sm sm:text-base font-bold tracking-wider whitespace-nowrap">
+                AFTER HOURS
               </span>
-            )}
-            {connectionStatus !== 'connected' && (
-              <button
-                type="button"
-                onClick={() => void onRetryConnection?.()}
-                className="min-h-[38px] px-2.5 rounded-[2px] border-2 border-[#8F353B] bg-[#3B2226] text-xs font-mono text-[#EE8C93] flex items-center gap-1 capitalize"
-              >
-                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>{connectionStatus}</span>
-              </button>
-            )}
-            <PixelButton variant="ghost" size="sm" onClick={() => void onLeave()}>
-              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{state.isDisplayMode ? 'Exit Display' : 'Leave'}</span>
-            </PixelButton>
-          </div>
-        </div>
-      </header>
-
-      <main className="flex-1 max-w-5xl w-full mx-auto px-safe md:px-8 py-6 space-y-5">
-        {error && <PixelNotice tone="error">{error}</PixelNotice>}
-
-        <PixelPanel tone="brass" className="p-5 sm:p-7 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="font-pixel text-[10px] sm:text-[11px] uppercase tracking-wider text-[#D7B273]">
-              Day {state.dayNumber} · {PHASE_LABELS[state.phase]}
-            </p>
-            <span className="font-mono text-xs text-[#A9A9B1] tabular-nums">
-              {aliveCount} living · {state.players.length} total
-            </span>
-          </div>
-
-          <h1 className="font-display text-2xl sm:text-4xl text-[#F4ECDA]">
-            3D Match Renderer Pending (Stage 3–4)
-          </h1>
-
-          <p className="text-sm text-[#A9A9B1] leading-relaxed">
-            This session is running authoritatively in 3D mode with strict server privacy preserved. Interactive 3D scene rendering, role card overlays, silent night ability targeting, voting ballots, and in-match chat HUD overlays are not yet implemented in this Stage 2 placeholder.
-          </p>
-
-          <PixelNotice tone="info" icon={<Info className="w-4 h-4 shrink-0" aria-hidden="true" />}>
-            No secret role identities, night targets, or private chats are rendered in this placeholder shell.
-          </PixelNotice>
-
-          <div className="p-4 rounded-[2px] bg-[#17191F] border border-[#464652] space-y-1.5">
-            <p className="font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
-              Public Narrator Feed · {state.narrator.title}
-            </p>
-            {state.narrator.lines.map((line, idx) => (
-              <p key={idx} className="text-sm text-[#E8D9B7] leading-relaxed">
-                {line}
-              </p>
-            ))}
-          </div>
-
-          {state.phase === 'GAME_OVER' && state.victory && (
-            <div className="p-4 rounded-[2px] bg-[#202229] border border-[#B58A4A] space-y-1">
-              <p className="font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
-                Match Outcome · {state.victory.winningFaction.toUpperCase()}
-              </p>
-              <p className="text-sm text-[#F4ECDA]">{state.victory.reason}</p>
+              <span className="text-[#94949F]" aria-hidden="true">/</span>
+              <span className="font-mono text-xs sm:text-sm font-semibold tracking-[0.18em] text-[#D7B273]">
+                {state.roomCode}
+              </span>
+              <StatusTag tone="brass">3D Manor</StatusTag>
+              <StatusTag tone="info">Shared Display</StatusTag>
             </div>
+            <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 text-xs text-[#A9A9B1]">
+              {connectionStatus !== 'connected' && (
+                <button
+                  type="button"
+                  onClick={() => void onRetryConnection?.()}
+                  className="min-h-[38px] px-2.5 rounded-[2px] border-2 border-[#8F353B] bg-[#3B2226] text-[#EE8C93] flex items-center gap-1 capitalize hover:bg-[#4c2b30]"
+                >
+                  <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                  <span>{connectionStatus}</span>
+                </button>
+              )}
+              <StatusTag tone="neutral" className="tabular-nums">
+                {aliveCount} living · {state.players.length} total
+              </StatusTag>
+              <PixelButton variant="secondary" size="sm" onClick={() => void onLeave()} className="whitespace-nowrap">
+                Exit Display
+              </PixelButton>
+            </div>
+          </header>
+
+          {showWebglFallback && (
+            <PixelNotice
+              tone="brass"
+              icon={<AlertTriangle className="w-4 h-4 shrink-0 text-[#D7B273]" aria-hidden="true" />}
+            >
+              3D scene unavailable ({rendererStatus.reason ?? 'WebGL unavailable'}). Public narration and phase status remain active.
+            </PixelNotice>
           )}
 
-          <div className="flex flex-wrap items-center gap-2.5 pt-2">
-            {canPause && (
-              <PixelButton
-                variant="secondary"
-                size="md"
-                disabled={busy}
-                onClick={() => void runAction(onPause)}
-              >
-                <Pause className="w-4 h-4" aria-hidden="true" />
-                <span>Pause Match</span>
-              </PixelButton>
+          <main className="flex-1 flex flex-col justify-center max-w-6xl w-full mx-auto">
+            {state.pause.isPaused ? (
+              <PauseOverlay
+                state={state}
+                onResume={async () => {}}
+                onSendChat={async () => {}}
+                resuming={false}
+                transparentScene={true}
+              />
+            ) : (
+              <CinematicNarrator
+                event={state.narrator}
+                remainingMs={remainingMs}
+                isPaused={state.pause.isPaused}
+                textSpeed={textSpeed}
+                onChangeTextSpeed={setTextSpeed}
+                muted={muted}
+                onToggleMute={() => setMuted((m) => !m)}
+                captionsEnabled={captionsEnabled}
+                onToggleCaptions={() => setCaptionsEnabled((c) => !c)}
+                isDisplayMode={true}
+                transparentScene={true}
+                phaseLabel={PHASE_LABELS[state.phase]}
+                dayNumber={state.dayNumber}
+              />
             )}
+          </main>
+        </div>
+      </div>
+    );
+  }
 
-            {canResume && (
-              <PixelButton
-                variant="primary"
-                size="md"
-                disabled={busy}
-                onClick={() => void runAction(onResume)}
-              >
-                <Play className="w-4 h-4" aria-hidden="true" />
-                <span>Resume Match</span>
-              </PixelButton>
-            )}
+  const isLivingImposter = Boolean(
+    !state.isDisplayMode &&
+      state.self?.isAlive &&
+      state.privateRole?.faction === 'imposter'
+  );
+  const selfImposterRoleName = isLivingImposter ? state.privateRole?.roleName : undefined;
+  const selfImposterFaction = isLivingImposter ? state.privateRole?.faction : undefined;
+  const fellowImposters =
+    isLivingImposter && Array.isArray(state.privateRole?.fellowImposters)
+      ? state.privateRole.fellowImposters
+      : undefined;
 
-            {isHost && state.phase !== 'GAME_OVER' && (
-              <PixelButton
-                variant="danger"
-                size="md"
-                disabled={busy}
-                onClick={() => void runAction(onEndMatch)}
-              >
-                <Square className="w-4 h-4" aria-hidden="true" />
-                <span>End Match</span>
-              </PixelButton>
-            )}
+  const activePromptNode = state.activePrompt
+    ? (() => {
+        const activePrompt = state.activePrompt;
+        return (
+          <NightActionPanel
+            key={activePrompt.promptId}
+            prompt={activePrompt}
+            serverTime={state.serverTime}
+            isPaused={state.pause.isPaused}
+            sharedRemainingMs={remainingMs}
+            submitting={isBusy('nightAction')}
+            onSubmit={(targetId, message, skip) =>
+              runAction('nightAction', () =>
+                onSubmitAction(activePrompt.promptId, targetId, message, skip)
+              )
+            }
+          />
+        );
+      })()
+    : null;
 
-            {isHost && (
-              <PixelButton
-                variant="secondary"
-                size="md"
-                disabled={busy}
-                onClick={() => void runAction(onRestart)}
-              >
-                <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                <span>Return to 3D Lobby</span>
-              </PixelButton>
-            )}
+  const votingNode =
+    state.voteStatus && (state.phase === 'VOTING' || state.phase === 'EXECUTION')
+      ? (() => {
+          const voteStatus = state.voteStatus;
+          return (
+            <VotingPanel
+              players={state.players}
+              self={state.self}
+              voteStatus={voteStatus}
+              remainingMs={remainingMs}
+              isPaused={state.pause.isPaused}
+              submitting={isBusy('vote')}
+              onVote={(targetId) => runAction('vote', () => onVote(targetId))}
+              imposterAllies={
+                !state.isDisplayMode &&
+                state.self?.isAlive &&
+                state.privateRole?.faction === 'imposter' &&
+                state.privateRole.fellowImposters
+                  ? state.privateRole.fellowImposters.map((ally) => ({
+                      id: ally.id,
+                      roleName: ally.roleName,
+                    }))
+                  : undefined
+              }
+            />
+          );
+        })()
+      : null;
+
+  const roleBriefingSection = (includeInlineDesktopCard: boolean) => {
+    if (state.phase !== 'ROLE_BRIEFING' || !state.privateRole) return null;
+    const eligibleHumans = state.players.filter((p) => p.isAlive && !p.isBot);
+    const readyCount = eligibleHumans.filter((p) => p.briefingReady || p.isReady).length;
+    const myReady = Boolean(state.self?.briefingReady || state.self?.isReady);
+    return (
+      <section className="space-y-3 sm:space-y-4">
+        <PixelPanel tone="brass" className="p-3.5 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 bg-[#292A31]/88">
+          <div className="space-y-1 min-w-0">
+            <p className="font-pixel text-[11px] uppercase tracking-wider text-[#D7B273] tabular-nums">
+              Private Role Briefing · {readyCount} of {eligibleHumans.length} ready
+            </p>
+            <p className="text-xs sm:text-sm text-[#E8D9B7] leading-relaxed">
+              Review your role, ability, and objective carefully. The first night starts once every guest confirms ready.
+            </p>
           </div>
+          {state.self?.isAlive && (
+            <PixelButton
+              variant={myReady ? 'secondary' : 'primary'}
+              size="lg"
+              disabled={myReady || isBusy('briefingReady')}
+              onClick={() => {
+                audioEngine.unlock();
+                if (onBriefingReady) {
+                  void runAction('briefingReady', onBriefingReady);
+                }
+              }}
+              className="whitespace-nowrap shrink-0"
+            >
+              {myReady ? (
+                <>
+                  <Check className="w-4 h-4 text-[#8ED0A6]" aria-hidden="true" />
+                  <span>Ready — Waiting for Others</span>
+                </>
+              ) : isBusy('briefingReady') ? (
+                <span>Confirming...</span>
+              ) : (
+                <span>I&apos;m Ready</span>
+              )}
+            </PixelButton>
+          )}
         </PixelPanel>
-      </main>
+
+        {includeInlineDesktopCard ? (
+          <>
+            <div className="hidden md:block">
+              <PrivateRoleCard
+                role={state.privateRole}
+                revealed={true}
+                onToggleReveal={setIsRoleRevealed}
+                inlineMode={true}
+              />
+            </div>
+            <div className="md:hidden">
+              <PrivateRoleCard
+                role={state.privateRole}
+                revealed={isRoleRevealed}
+                onToggleReveal={setIsRoleRevealed}
+              />
+            </div>
+          </>
+        ) : (
+          <div className="flex flex-col gap-2">
+            <PixelButton variant="secondary" size="md" fullWidth onClick={openRoleView}>
+              Open Sealed Role Card
+            </PixelButton>
+          </div>
+        )}
+      </section>
+    );
+  };
+
+  const roleAssignmentNotice =
+    state.phase === 'ROLE_ASSIGNMENT' ? (
+      <PixelPanel tone="brass" className="p-3.5 sm:p-5 bg-[#292A31]/88">
+        <div className="space-y-1">
+          <p className="text-sm font-semibold text-[#F4ECDA]">Your identity has been sealed</p>
+          <p className="text-xs text-[#A9A9B1]">
+            Role Briefing begins momentarily. Check My Role in the panel or the Role dock privately anytime.
+          </p>
+        </div>
+      </PixelPanel>
+    ) : null;
+
+  const privateEventsSection =
+    state.privateEvents.length > 0 ? (
+      <section className="space-y-2.5 pt-0.5">
+        <div className="flex items-center gap-2 font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
+          <Bell className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span>Private Notes · Visible only to you</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
+          {[...state.privateEvents].reverse().slice(0, 6).map((ev) => (
+            <PixelPanel key={ev.id} tone="deep" className="p-3 sm:p-4 space-y-1 bg-[#17191F]/88">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-[#F4ECDA]">{ev.title}</span>
+                <span className="font-mono text-[#D7B273] shrink-0">Night {ev.nightNumber}</span>
+              </div>
+              <p className="text-xs sm:text-sm text-[#E8D9B7] leading-relaxed">{ev.message}</p>
+            </PixelPanel>
+          ))}
+        </div>
+      </section>
+    ) : null;
+
+  const pauseViewNode = state.pause.isPaused ? (
+    <PauseOverlay
+      state={state}
+      onResume={async () => {
+        await runAction('resume', onResume);
+      }}
+      onSendChat={onSendChat}
+      resuming={isBusy('resume')}
+      transparentScene={true}
+    />
+  ) : null;
+
+  const victoryViewNode =
+    state.phase === 'GAME_OVER' && state.victory ? (
+      <section className="relative overflow-hidden rounded-[2px] border-2 border-[#B58A4A] bg-[#17191F]/82 p-4 sm:p-8 lg:p-10 space-y-5 sm:space-y-6 shadow-[0_6px_0_rgba(10,11,15,0.65)]">
+        <div className="relative z-10 space-y-3 max-w-2xl">
+          <StatusTag tone="brass" icon={<Trophy className="w-3 h-3 shrink-0" aria-hidden="true" />}>
+            Match Concluded · {state.victory.totalDays} Days
+          </StatusTag>
+          <h1 className="font-display text-3xl sm:text-5xl lg:text-6xl text-[#F4ECDA] leading-tight">
+            {state.victory.winningFaction === 'crew'
+              ? 'Crew Victory'
+              : state.victory.winningFaction === 'imposter'
+              ? 'Imposter Victory'
+              : 'Match Ended'}
+          </h1>
+          <p className="text-sm md:text-base text-[#E8D9B7] leading-relaxed">
+            {state.victory.reason}
+          </p>
+        </div>
+
+        {state.victory.independentWinners.length > 0 && (
+          <div className="relative z-10 pt-4 border-t-2 border-dashed border-[#B58A4A]/50 space-y-2.5">
+            <p className="font-pixel text-[11px] uppercase tracking-wider text-[#D7B273]">
+              Independent Objectives Fulfilled
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {state.victory.independentWinners.map((w) => (
+                <PixelPanel key={w.playerId} tone="brass" className="p-3.5 bg-[#292A31]/92">
+                  <p className="text-sm font-semibold text-[#F4ECDA]">
+                    {w.playerName} · {w.roleName}
+                  </p>
+                  <p className="text-xs text-[#A9A9B1] mt-1">{w.objective}</p>
+                </PixelPanel>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="relative z-10 pt-4 border-t-2 border-dashed border-[#464652] space-y-3">
+          <p className="font-pixel text-[11px] uppercase tracking-wider text-[#E8D9B7]">
+            Full Roster Revealed
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
+            {state.victory.fullRoster.map((entry) => (
+              <div
+                key={entry.playerId}
+                className={`px-3.5 py-3 rounded-[2px] border-2 flex items-center justify-between gap-2 ${
+                  entry.won
+                    ? 'bg-[#213329]/90 border-[#5F9E78]'
+                    : 'bg-[#292A31]/92 border-[#464652]'
+                }`}
+              >
+                <div className="min-w-0 space-y-1">
+                  <p className="text-sm font-semibold text-[#F4ECDA] truncate">{entry.playerName}</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs text-[#E8D9B7] truncate">{entry.roleName}</span>
+                    <FactionBadge faction={entry.faction} />
+                  </div>
+                </div>
+                <StatusTag tone={entry.won ? 'success' : 'muted'} className="shrink-0">
+                  {entry.won ? 'Won' : 'Lost'}
+                </StatusTag>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="relative z-10 flex flex-wrap items-center gap-3 pt-2">
+          {isHost && (
+            <PixelButton
+              variant="primary"
+              size="lg"
+              disabled={isBusy('restart')}
+              onClick={() => void runAction('restart', onRestart)}
+              className="whitespace-nowrap"
+            >
+              <RotateCcw className="w-4 h-4" aria-hidden="true" />
+              <span>Return to 3D Lobby</span>
+            </PixelButton>
+          )}
+
+          {isSignedIn && state.isQaBotMatch ? (
+            <StatusTag tone="brass">QA bot match · excluded from archives</StatusTag>
+          ) : isSignedIn && onSaveArchive ? (
+            <PixelButton
+              variant="secondary"
+              size="lg"
+              disabled={archivedSaved || isBusy('archive')}
+              onClick={() => {
+                void runAction('archive', async () => {
+                  const ok = await onSaveArchive();
+                  if (ok) setArchivedSaved(true);
+                });
+              }}
+              className="whitespace-nowrap"
+            >
+              {archivedSaved ? (
+                <Check className="w-4 h-4 text-[#8ED0A6]" aria-hidden="true" />
+              ) : (
+                <Bookmark className="w-4 h-4 text-[#D7B273]" aria-hidden="true" />
+              )}
+              <span>{archivedSaved ? 'Saved to Archive' : 'Save to Archive'}</span>
+            </PixelButton>
+          ) : null}
+
+          <PixelButton variant="ghost" size="lg" onClick={() => void onLeave()} className="whitespace-nowrap">
+            <LogOut className="w-4 h-4" aria-hidden="true" />
+            <span>Leave Room</span>
+          </PixelButton>
+        </div>
+      </section>
+    ) : null;
+
+  const storyStage = (
+    <div className="space-y-5">
+      {showWebglFallback && (
+        <PixelNotice
+          tone="brass"
+          icon={<AlertTriangle className="w-4 h-4 shrink-0 text-[#D7B273]" aria-hidden="true" />}
+        >
+          3D scene unavailable ({rendererStatus.reason ?? 'WebGL unavailable'}). Full gameplay HUD, prompts, voting, and chat remain active.
+        </PixelNotice>
+      )}
+
+      {state.self && !state.self.isAlive && state.phase !== 'GAME_OVER' && (
+        <PixelNotice tone="info" icon={<Skull className="w-4 h-4 text-[#95BCE5]" aria-hidden="true" />}>
+          You have been eliminated and are now observing. Ghost chat is open in Chat.
+        </PixelNotice>
+      )}
+
+      {pauseViewNode ?? victoryViewNode ?? (
+        <>
+          <CinematicNarrator
+            event={state.narrator}
+            remainingMs={remainingMs}
+            isPaused={state.pause.isPaused}
+            textSpeed={textSpeed}
+            onChangeTextSpeed={setTextSpeed}
+            muted={muted}
+            onToggleMute={() => setMuted((m) => !m)}
+            captionsEnabled={captionsEnabled}
+            onToggleCaptions={() => setCaptionsEnabled((c) => !c)}
+            transparentScene={true}
+            phaseLabel={PHASE_LABELS[state.phase]}
+            dayNumber={state.dayNumber}
+          />
+          {activePromptNode}
+          {votingNode}
+          {roleBriefingSection(true)}
+          {roleAssignmentNotice}
+          {privateEventsSection}
+        </>
+      )}
+    </div>
+  );
+
+  const isNightTargetPrompt = Boolean(
+    state.phase === 'NIGHT_ACTIONS' &&
+      state.activePrompt &&
+      !state.activePrompt.skipped &&
+      state.activePrompt.requiresTarget &&
+      !state.pause.isPaused
+  );
+  const isActiveMobileVote = Boolean(
+    state.phase === 'VOTING' &&
+      state.self?.isAlive &&
+      state.voteStatus?.votingOpen &&
+      !state.voteStatus.hasVoted &&
+      !state.self?.votingAbandoned &&
+      !state.pause.isPaused
+  );
+  const mobileTargetingActive = isNightTargetPrompt || isActiveMobileVote;
+
+  const mobileEligibleTargetIds = useMemo(() => {
+    if (isNightTargetPrompt && state.activePrompt) {
+      return new Set(state.activePrompt.eligibleTargets.map((t) => t.id));
+    }
+    if (isActiveMobileVote) {
+      return new Set(
+        state.players
+          .filter((p) => p.isAlive && p.id !== state.self?.id)
+          .map((p) => p.id)
+      );
+    }
+    return undefined;
+  }, [
+    isNightTargetPrompt,
+    isActiveMobileVote,
+    state.activePrompt,
+    state.players,
+    state.self?.id,
+  ]);
+
+  const roleUx = useMemo(() => deriveRoleUxState(state), [state]);
+
+  const ineligibleReasonById = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!mobileEligibleTargetIds) return map;
+    for (const p of state.players) {
+      if (mobileEligibleTargetIds.has(p.id)) continue;
+      const restriction = roleUx.getTargetRestriction(p, mobileEligibleTargetIds);
+      map.set(p.id, restriction.reason ?? `${p.name} cannot be targeted right now.`);
+    }
+    return map;
+  }, [mobileEligibleTargetIds, state.players, roleUx]);
+
+  const dragEnabled = Boolean(
+    mobileTargetingActive &&
+      mobileFocus === 'story' &&
+      !roleOverlayOpen &&
+      !chatOverlayOpen &&
+      !privateNotesOpen &&
+      !pauseViewNode &&
+      !victoryViewNode
+  );
+
+  const { dragState, startCardPointerDown, consumeSuppressedClick } = useCardDrag({
+    enabled: dragEnabled,
+    eligibleTargetIds: mobileEligibleTargetIds ?? new Set<string>(),
+    onStageTarget: (targetId, cardKey) => {
+      setMobileFeedbackMessage(null);
+      setPendingSkipConfirm(false);
+      setPendingAbstainConfirm(false);
+      setArmedCardKey(cardKey);
+      if (isActiveMobileVote || cardKey === 'vote:ballot') {
+        setStagedVoteTargetId(targetId);
+      } else {
+        setStagedNightTargetId(targetId);
+      }
+    },
+    onInvalidDrop: (hoveredTargetId) => {
+      if (hoveredTargetId) {
+        setMobileFeedbackMessage(
+          ineligibleReasonById.get(hoveredTargetId) ?? 'That guest cannot be selected.'
+        );
+      } else {
+        setMobileFeedbackMessage('Dropped outside targets — previous choice kept.');
+      }
+    },
+  });
+
+  useEffect(() => {
+    if (dragState?.isDragging && mobileTargetingActive && !targetOverlayOpen) {
+      setTargetOverlayOpen(true);
+    }
+  }, [dragState?.isDragging, mobileTargetingActive, targetOverlayOpen]);
+
+  useEffect(() => {
+    if (
+      targetOverlayOpen &&
+      (!mobileTargetingActive ||
+        mobileFocus !== 'story' ||
+        roleOverlayOpen ||
+        chatOverlayOpen ||
+        privateNotesOpen ||
+        state.pause.isPaused ||
+        state.phase === 'GAME_OVER')
+    ) {
+      setTargetOverlayOpen(false);
+    }
+  }, [
+    targetOverlayOpen,
+    mobileTargetingActive,
+    mobileFocus,
+    roleOverlayOpen,
+    chatOverlayOpen,
+    privateNotesOpen,
+    state.pause.isPaused,
+    state.phase,
+  ]);
+
+  const mobileConfirmedTargetId =
+    state.phase === 'NIGHT_ACTIONS' &&
+    state.activePrompt?.submitted &&
+    !state.activePrompt.skipped
+      ? (state.activePrompt.submittedTargetId ?? null)
+      : state.voteStatus?.hasVoted
+      ? (state.voteStatus.myVoteTargetId ?? null)
+      : null;
+
+  const mobileSelectedTargetId = isActiveMobileVote
+    ? stagedVoteTargetId
+    : isNightTargetPrompt
+    ? stagedNightTargetId
+    : null;
+
+  const mobileStagedTargetName = mobileSelectedTargetId
+    ? state.players.find((p) => p.id === mobileSelectedTargetId)?.name ?? null
+    : null;
+
+  const hoveredDragPlayerName = dragState?.hoveredTargetId
+    ? state.players.find((p) => p.id === dragState.hoveredTargetId)?.name ?? null
+    : null;
+
+  const nightAllyWarning = useMemo(() => {
+    if (
+      state.phase !== 'NIGHT_ACTIONS' ||
+      !roleUx.isSilencerPrompt ||
+      !stagedNightTargetId ||
+      !mobileEligibleTargetIds?.has(stagedNightTargetId)
+    ) {
+      return null;
+    }
+    const targetPlayer = state.players.find((p) => p.id === stagedNightTargetId);
+    if (!targetPlayer) return null;
+    return roleUx.getTargetRestriction(targetPlayer, mobileEligibleTargetIds).warning ?? null;
+  }, [state.phase, state.players, roleUx, stagedNightTargetId, mobileEligibleTargetIds]);
+
+  const handleCloseTargetOverlay = () => {
+    setTargetOverlayOpen(false);
+    setArmedCardKey(null);
+    setMobileFeedbackMessage(null);
+    setStagedNightTargetId(state.activePrompt?.submittedTargetId ?? null);
+    setStagedVoteTargetId(state.voteStatus?.myVoteTargetId ?? null);
+  };
+
+  const handlePressSkillCard = (card: SkillCardModel) => {
+    if (consumeSuppressedClick()) return;
+    setMobileFeedbackMessage(null);
+    if (card.kind === 'skip') {
+      setPendingAbstainConfirm(false);
+      setPendingSkipConfirm((prev) => !prev);
+      setArmedCardKey(null);
+      return;
+    }
+    if (card.kind === 'abstain') {
+      setPendingSkipConfirm(false);
+      setPendingAbstainConfirm((prev) => !prev);
+      setArmedCardKey(null);
+      return;
+    }
+    if (card.kind === 'ready') {
+      audioEngine.unlock();
+      if (onBriefingReady) {
+        void runAction('briefingReady', onBriefingReady);
+      }
+      return;
+    }
+    if (card.kind === 'role') {
+      openRoleView();
+      return;
+    }
+    if (card.kind === 'notes') {
+      setPrivateNotesOpen(true);
+      return;
+    }
+    if (card.kind === 'primary') {
+      setPendingSkipConfirm(false);
+      setPendingAbstainConfirm(false);
+      if (card.requiresTarget) {
+        setArmedCardKey(card.key);
+        setTargetOverlayOpen(true);
+        return;
+      }
+      setArmedCardKey((prev) => (prev === card.key ? null : card.key));
+    }
+  };
+
+  const rawOverlayNotices: OverlayNoticeItem[] = [];
+  if (state.self && !state.self.isAlive && state.phase !== 'GAME_OVER') {
+    rawOverlayNotices.push({
+      id: `eliminated:${state.phase}`,
+      tone: 'info',
+      text: 'Eliminated — Ghost chat is open in Chat.',
+      dismissible: true,
+    });
+  }
+  if (state.phase === 'ROLE_BRIEFING' && state.privateRole) {
+    const eligibleHumans = state.players.filter((p) => p.isAlive && !p.isBot);
+    const readyCount = eligibleHumans.filter((p) => p.briefingReady || p.isReady).length;
+    rawOverlayNotices.push({
+      id: `briefing:${state.dayNumber}`,
+      tone: 'brass',
+      text: `Role Briefing · ${readyCount} of ${eligibleHumans.length} ready — inspect role card and confirm below.`,
+      dismissible: true,
+    });
+  } else if (state.phase === 'ROLE_ASSIGNMENT') {
+    rawOverlayNotices.push({
+      id: 'assignment',
+      tone: 'brass',
+      text: 'Identity sealed — Briefing opens momentarily (Role dock stays ready).',
+      dismissible: true,
+    });
+  }
+  if (mobileFeedbackMessage) {
+    rawOverlayNotices.push({
+      id: `feedback:${mobileFeedbackMessage}`,
+      tone: 'crimson',
+      text: mobileFeedbackMessage,
+      dismissible: true,
+    });
+  } else if (
+    roleUx.restrictionNotice &&
+    (roleUx.nightOneTruceActive ||
+      roleUx.sheriffRechargingTonight ||
+      Boolean(roleUx.doctorBlockedTargetName && state.phase === 'NIGHT_ACTIONS') ||
+      (state.phase === 'NIGHT_ACTIONS' && roleUx.statusBadge === 'Waiting Target'))
+  ) {
+    rawOverlayNotices.push({
+      id: `role-ux:${state.phase}:${state.dayNumber}`,
+      tone: roleUx.nightOneTruceActive ? 'crimson' : 'brass',
+      text: roleUx.restrictionNotice,
+      dismissible: true,
+    });
+  }
+
+  const visibleOverlayNotices = rawOverlayNotices.filter(
+    (n) => !dismissedNoticeIds.has(n.id)
+  );
+
+  const mobileNoticeOverlaySlot =
+    visibleOverlayNotices.length > 0 ? (
+      <NoticeOverlayLayer
+        notices={visibleOverlayNotices}
+        onDismiss={(id) => {
+          setDismissedNoticeIds((prev) => {
+            const next = new Set(prev);
+            next.add(id);
+            return next;
+          });
+        }}
+      />
+    ) : undefined;
+
+  const fullScreenMobileNode = pauseViewNode ?? victoryViewNode;
+
+  const showMobileInteractiveDeck =
+    !fullScreenMobileNode && state.phase !== 'LOBBY' && state.phase !== 'VICTORY_CHECK';
+
+  const mobileDeckCards = showMobileInteractiveDeck
+    ? buildSkillDeckCards(state, {
+        armedCardKey,
+        stagedTargetName: mobileStagedTargetName,
+        pendingSkipConfirm,
+        pendingAbstainConfirm,
+      })
+    : [];
+
+  const overlayActiveCard =
+    mobileDeckCards.find((c) => c.requiresTarget && !c.disabled) ?? null;
+
+  const mobileSkillDeckSlot = showMobileInteractiveDeck ? (
+    <SkillDeck
+      state={state}
+      armedCardKey={armedCardKey}
+      stagedTargetName={mobileStagedTargetName}
+      pendingSkipConfirm={pendingSkipConfirm}
+      pendingAbstainConfirm={pendingAbstainConfirm}
+      draggingCardKey={dragState?.isDragging ? dragState.cardKey : null}
+      layout="showcase"
+      onPressCard={handlePressSkillCard}
+      onCardPointerDown={(card, e) => startCardPointerDown(card.key, card.title, e)}
+    />
+  ) : undefined;
+
+  const mobileConfirmDockSlot =
+    showMobileInteractiveDeck &&
+    Boolean(
+      (state.phase === 'NIGHT_ACTIONS' && state.activePrompt) ||
+        (state.voteStatus && (state.phase === 'VOTING' || state.phase === 'EXECUTION')) ||
+        mobileFeedbackMessage
+    ) ? (
+      <ActionConfirmDock
+        prompt={state.phase === 'NIGHT_ACTIONS' ? state.activePrompt : null}
+        stagedTargetId={stagedNightTargetId}
+        tipMessage={mobileTipMessage}
+        onChangeTipMessage={setMobileTipMessage}
+        pendingSkipConfirm={pendingSkipConfirm}
+        onRequestSkipConfirm={() => setPendingSkipConfirm(true)}
+        onCancelSkipConfirm={() => setPendingSkipConfirm(false)}
+        onConfirmNightAction={async (targetId, message) => {
+          const prompt = state.activePrompt;
+          if (!prompt) return false;
+          const ok = await runAction('nightAction', () =>
+            onSubmitAction(prompt.promptId, targetId, message, false)
+          );
+          if (ok) {
+            setArmedCardKey(null);
+            setMobileFeedbackMessage(null);
+            setTargetOverlayOpen(false);
+          }
+          return ok;
+        }}
+        onConfirmSkipTonight={async () => {
+          const prompt = state.activePrompt;
+          if (!prompt) return false;
+          const ok = await runAction('nightAction', () =>
+            onSubmitAction(prompt.promptId, null, undefined, true)
+          );
+          if (ok) {
+            setPendingSkipConfirm(false);
+            setArmedCardKey(null);
+            setMobileFeedbackMessage(null);
+            setTargetOverlayOpen(false);
+          }
+          return ok;
+        }}
+        voteStatus={
+          state.phase === 'VOTING' || state.phase === 'EXECUTION' ? state.voteStatus : null
+        }
+        self={state.self}
+        players={state.players}
+        stagedVoteTargetId={stagedVoteTargetId}
+        pendingAbstainConfirm={pendingAbstainConfirm}
+        onRequestAbstainConfirm={() => setPendingAbstainConfirm(true)}
+        onCancelAbstainConfirm={() => setPendingAbstainConfirm(false)}
+        onConfirmVote={async (targetId) => {
+          const ok = await runAction('vote', () => onVote(targetId));
+          if (ok) {
+            setPendingAbstainConfirm(false);
+            setArmedCardKey(null);
+            setMobileFeedbackMessage(null);
+            setTargetOverlayOpen(false);
+            if (targetId === null) setStagedVoteTargetId(null);
+          }
+          return ok;
+        }}
+        imposterAllies={fellowImposters?.map((ally) => ({
+          id: ally.id,
+          roleName: ally.roleName,
+        }))}
+        nightAllyWarning={nightAllyWarning}
+        remainingMs={remainingMs}
+        isPaused={state.pause.isPaused}
+        submitting={isBusy('nightAction') || isBusy('vote')}
+        feedbackMessage={mobileFeedbackMessage}
+      />
+    ) : undefined;
+
+  const rolePanelContent = (
+    <div className="flex flex-col items-center">
+      {state.privateRole ? (
+        <PrivateRoleCard
+          role={state.privateRole}
+          revealed={isRoleRevealed}
+          onToggleReveal={setIsRoleRevealed}
+        />
+      ) : (
+        <PixelPanel tone="slate" className="w-full p-8 text-center bg-[#292A31]/88">
+          <p className="text-sm text-[#A9A9B1]">No secret role is assigned yet.</p>
+        </PixelPanel>
+      )}
+    </div>
+  );
+
+  const playersPanelContent = (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-display text-2xl text-[#F4ECDA] tabular-nums">
+          Guests ({aliveCount}/{state.players.length})
+        </h2>
+        <div className="flex items-center gap-2">
+          {isHost && state.phase !== 'GAME_OVER' && (
+            <PixelButton
+              variant="danger"
+              size="sm"
+              disabled={isBusy('endMatch')}
+              onClick={() => void runAction('endMatch', onEndMatch)}
+              className="whitespace-nowrap"
+            >
+              <StopCircle className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>End Match</span>
+            </PixelButton>
+          )}
+          <PixelButton
+            variant="ghost"
+            size="sm"
+            onClick={() => void onLeave()}
+            className="whitespace-nowrap"
+          >
+            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Leave</span>
+          </PixelButton>
+        </div>
+      </div>
+
+      <PlayerListPanel
+        players={state.players}
+        self={state.self}
+        isLobby={false}
+        canTransferHost={isHost}
+        onTransferHost={async (id) => {
+          await runAction('transferHost', () => onTransferHost(id));
+        }}
+        selfRoleName={selfImposterRoleName}
+        selfFaction={selfImposterFaction}
+        fellowImposters={fellowImposters}
+      />
+    </div>
+  );
+
+  const selectedPlayer = selectedPlayerId
+    ? state.players.find((p) => p.id === selectedPlayerId) ?? null
+    : null;
+  const selectedAllyInfo =
+    selectedPlayer && fellowImposters
+      ? fellowImposters.find((a) => a.id === selectedPlayer.id)
+      : undefined;
+
+  const actionWaiting = Boolean(
+    (state.activePrompt && !state.activePrompt.submitted) ||
+      (state.phase === 'VOTING' &&
+        state.self?.isAlive &&
+        state.voteStatus?.votingOpen &&
+        !state.voteStatus.hasVoted) ||
+      (state.phase === 'ROLE_BRIEFING' &&
+        state.self?.isAlive &&
+        !(state.self.briefingReady || state.self.isReady))
+  );
+
+  return (
+    <div data-game-mode="3d" data-3d-stage="4" className="relative min-h-[100dvh] bg-transparent">
+      <GothicManorCanvas sceneInput={sceneInput} onStatusChange={setRendererStatus} />
+
+      <GameViewportShell
+        transparentCanvas={true}
+        header={
+          <CompactGameHeader
+            phaseLabel={PHASE_LABELS[state.phase]}
+            dayNumber={state.dayNumber}
+            roomCode={state.roomCode}
+            modeBadge={
+              <StatusTag tone="brass" className="hidden sm:inline-flex">
+                3D Manor
+              </StatusTag>
+            }
+            remainingMs={remainingMs}
+            isPaused={state.pause.isPaused}
+            connectionStatus={connectionStatus}
+            onRetryConnection={onRetryConnection}
+            canPause={canPause}
+            pausing={isBusy('pause')}
+            onPause={() => void runAction('pause', onPause)}
+            canAdvance={canAdvance}
+            advancing={isBusy('advance')}
+            onAdvance={() => void runAction('advance', onAdvance)}
+          />
+        }
+        errorBanner={
+          error ? (
+            <PixelNotice tone="error" icon={<AlertCircle className="w-4 h-4 text-[#EE8C93]" aria-hidden="true" />}>
+              {error}
+            </PixelNotice>
+          ) : undefined
+        }
+        mobileNarratorSlot={
+          <FixedNarratorStage
+            event={state.narrator}
+            remainingMs={remainingMs}
+            isPaused={state.pause.isPaused}
+            textSpeed={textSpeed}
+            onChangeTextSpeed={setTextSpeed}
+            muted={muted}
+            onToggleMute={() => setMuted((m) => !m)}
+            captionsEnabled={captionsEnabled}
+            onToggleCaptions={() => setCaptionsEnabled((c) => !c)}
+            transparentScene={true}
+            phaseLabel={PHASE_LABELS[state.phase]}
+            dayNumber={state.dayNumber}
+          />
+        }
+        mobileRosterSlot={undefined}
+        mobileStageActionSlot={undefined}
+        mobileNoticeOverlaySlot={mobileNoticeOverlaySlot}
+        mobileSkillDeckSlot={mobileSkillDeckSlot}
+        mobileConfirmDockSlot={mobileConfirmDockSlot}
+        mobileFullScreenSlot={fullScreenMobileNode}
+        mobileFullRosterSlot={
+          <div className="space-y-2.5">
+            {showWebglFallback && (
+              <PixelNotice
+                tone="brass"
+                icon={<AlertTriangle className="w-4 h-4 shrink-0 text-[#D7B273]" aria-hidden="true" />}
+              >
+                3D scene unavailable ({rendererStatus.reason ?? 'WebGL unavailable'}). Match controls continue normally.
+              </PixelNotice>
+            )}
+            <PlayerRosterStage
+              players={state.players}
+              self={state.self}
+              isDisplayMode={state.isDisplayMode}
+              selfRoleName={selfImposterRoleName}
+              selfFaction={selfImposterFaction}
+              fellowImposters={fellowImposters}
+              mode="expanded"
+              isHost={isHost}
+              showEndMatch={isHost && state.phase !== 'GAME_OVER'}
+              endingMatch={isBusy('endMatch')}
+              onEndMatch={() => void runAction('endMatch', onEndMatch)}
+              onSelectPlayer={(p) => setSelectedPlayerId(p.id)}
+            />
+          </div>
+        }
+        mobileFocus={mobileFocus}
+        hasFullScreenContent={Boolean(fullScreenMobileNode)}
+        desktopMainSlot={storyStage}
+        desktopSidebarSlot={
+          <>
+            <div
+              className="grid grid-cols-3 gap-1 p-1 bg-[#101217]/90 border-2 border-[#464652] rounded-[2px]"
+              role="tablist"
+              aria-label="Game side panel"
+            >
+              {[
+                { id: 'chat' as const, label: 'Chat', icon: MessageSquare },
+                { id: 'players' as const, label: `Guests (${aliveCount})`, icon: Users },
+                { id: 'role' as const, label: 'My Role', icon: EyeOff },
+              ].map((item) => {
+                const Icon = item.icon;
+                const active = sideTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => switchSideTab(item.id)}
+                    className={`min-h-[40px] px-2 py-2 rounded-[2px] border-2 font-pixel text-[10px] uppercase flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-[#3A3022] border-[#B58A4A] text-[#F4ECDA]'
+                        : 'border-transparent text-[#A9A9B1] hover:text-[#F4ECDA]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {sideTab === 'chat' && (
+              <ChatPanel
+                allowedChannels={state.allowedChatChannels}
+                chat={state.chat}
+                phase={state.phase}
+                self={state.self}
+                isPaused={state.pause.isPaused}
+                isDisplayMode={state.isDisplayMode}
+                onSend={onSendChat}
+                fillHeight
+              />
+            )}
+
+            {sideTab === 'players' && (
+              <div className="max-h-[calc(100dvh-11rem)] overflow-y-auto pr-0.5">
+                {playersPanelContent}
+              </div>
+            )}
+
+            {sideTab === 'role' && (
+              <div className="max-h-[calc(100dvh-11rem)] overflow-y-auto pb-2">
+                {rolePanelContent}
+              </div>
+            )}
+          </>
+        }
+        bottomDock={
+          <BottomGameDock
+            activeFocus={mobileFocus}
+            roleOpen={roleOverlayOpen}
+            chatOpen={chatOverlayOpen}
+            hasRole={Boolean(state.privateRole)}
+            actionWaiting={actionWaiting}
+            unreadChatCount={unreadChatCount}
+            aliveCount={aliveCount}
+            onSelectStory={selectMobileStory}
+            onToggleRole={toggleRoleOverlay}
+            onSelectPlayers={selectMobilePlayers}
+            onToggleChat={toggleChatOverlay}
+          />
+        }
+        overlays={
+          <>
+            <VotingResultsModal
+              open={state.phase === 'EXECUTION'}
+              voteStatus={state.voteStatus}
+              disableBackdropBlur={true}
+            />
+
+            <PrivateRoleOverlay
+              open={roleOverlayOpen}
+              role={state.privateRole}
+              revealed={isRoleRevealed}
+              onToggleReveal={setIsRoleRevealed}
+              onClose={closeRoleOverlay}
+            />
+
+            <ChatBottomSheet
+              open={chatOverlayOpen}
+              onClose={closeChatOverlay}
+              allowedChannels={state.allowedChatChannels}
+              chat={state.chat}
+              phase={state.phase}
+              self={state.self}
+              isPaused={state.pause.isPaused}
+              isDisplayMode={state.isDisplayMode}
+              onSend={onSendChat}
+              activeChannel={mobileChatChannel}
+              onActiveChannelChange={setMobileChatChannel}
+              draft={mobileChatDraft}
+              onDraftChange={setMobileChatDraft}
+            />
+
+            <PlayerDetailOverlay
+              player={selectedPlayer}
+              self={state.self}
+              roomCode={state.roomCode}
+              isDisplayMode={state.isDisplayMode}
+              canTransferHost={isHost}
+              transferring={isBusy('transferHost')}
+              onTransferHost={async (id) => {
+                await runAction('transferHost', () => onTransferHost(id));
+              }}
+              selfRoleName={selfImposterRoleName}
+              allyInfo={selectedAllyInfo}
+              onClose={() => setSelectedPlayerId(null)}
+            />
+
+            {privateNotesOpen && (
+              <div
+                className="md:hidden fixed inset-0 z-50 bg-[#0A0B0F]/86 flex items-end sm:items-center justify-center p-3 pb-safe"
+                role="dialog"
+                aria-modal="true"
+                aria-label="Private notes"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) setPrivateNotesOpen(false);
+                }}
+              >
+                <PixelPanel tone="brass" className="w-full max-w-md max-h-[75dvh] flex flex-col p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b-2 border-[#464652]">
+                    <div className="flex items-center gap-2 font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
+                      <Bell className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Private Notes · Visible only to you</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPrivateNotesOpen(false)}
+                      aria-label="Close private notes"
+                      className="w-9 h-9 rounded-[2px] border-2 border-[#464652] bg-[#17191F] text-[#E8D9B7] flex items-center justify-center"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div className="overflow-y-auto overscroll-contain space-y-2 pr-0.5">
+                    {[...state.privateEvents].reverse().map((ev) => (
+                      <PixelPanel key={ev.id} tone="deep" className="p-3 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-[#F4ECDA]">{ev.title}</span>
+                          <span className="font-mono text-[#D7B273] shrink-0">Night {ev.nightNumber}</span>
+                        </div>
+                        <p className="text-xs text-[#E8D9B7] leading-relaxed">{ev.message}</p>
+                      </PixelPanel>
+                    ))}
+                  </div>
+                </PixelPanel>
+              </div>
+            )}
+
+            <TargetSelectionOverlay
+              open={targetOverlayOpen}
+              state={state}
+              activeCard={overlayActiveCard}
+              prompt={state.phase === 'NIGHT_ACTIONS' ? state.activePrompt : null}
+              voteStatus={state.phase === 'VOTING' ? state.voteStatus : null}
+              eligibleTargetIds={mobileEligibleTargetIds ?? new Set<string>()}
+              stagedTargetId={mobileSelectedTargetId}
+              confirmedTargetId={mobileConfirmedTargetId}
+              tipMessage={mobileTipMessage}
+              onChangeTipMessage={setMobileTipMessage}
+              dragState={dragState}
+              remainingMs={remainingMs}
+              isPaused={state.pause.isPaused}
+              submitting={isBusy('nightAction') || isBusy('vote')}
+              feedbackMessage={mobileFeedbackMessage}
+              onSelectTarget={(targetId) => {
+                setMobileFeedbackMessage(null);
+                setPendingSkipConfirm(false);
+                setPendingAbstainConfirm(false);
+                if (isActiveMobileVote) {
+                  setStagedVoteTargetId(targetId);
+                } else {
+                  setStagedNightTargetId(targetId);
+                }
+              }}
+              onCardPointerDown={(card, e) => startCardPointerDown(card.key, card.title, e)}
+              onConfirmNightAction={async (targetId, message) => {
+                const prompt = state.activePrompt;
+                if (!prompt) return false;
+                const ok = await runAction('nightAction', () =>
+                  onSubmitAction(prompt.promptId, targetId, message, false)
+                );
+                if (ok) {
+                  setArmedCardKey(null);
+                  setMobileFeedbackMessage(null);
+                }
+                return ok;
+              }}
+              onConfirmSkipTonight={async () => {
+                const prompt = state.activePrompt;
+                if (!prompt) return false;
+                const ok = await runAction('nightAction', () =>
+                  onSubmitAction(prompt.promptId, null, undefined, true)
+                );
+                if (ok) {
+                  setPendingSkipConfirm(false);
+                  setArmedCardKey(null);
+                  setMobileFeedbackMessage(null);
+                }
+                return ok;
+              }}
+              onConfirmVote={async (targetId) => {
+                const ok = await runAction('vote', () => onVote(targetId));
+                if (ok) {
+                  setPendingAbstainConfirm(false);
+                  setArmedCardKey(null);
+                  setMobileFeedbackMessage(null);
+                  if (targetId === null) setStagedVoteTargetId(null);
+                }
+                return ok;
+              }}
+              onInvalidTargetTap={(_player, reason) => {
+                setMobileFeedbackMessage(reason ?? 'That guest cannot be selected.');
+              }}
+              onClose={handleCloseTargetOverlay}
+            />
+
+            <DragOverlayGhost dragState={dragState} hoveredPlayerName={hoveredDragPlayerName} />
+          </>
+        }
+      />
     </div>
   );
 }
