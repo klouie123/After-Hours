@@ -1,10 +1,12 @@
-import type {
-  InstinctCardDefinition,
-  InstinctCardId,
-  PresetKey,
-  RoleDefinition,
-  RoleId,
-  RoomSettings,
+import {
+  normalizeGameMode,
+  type GameMode,
+  type InstinctCardDefinition,
+  type InstinctCardId,
+  type PresetKey,
+  type RoleDefinition,
+  type RoleId,
+  type RoomSettings,
 } from '../../shared/types.ts';
 
 export const ROLE_REGISTRY: Record<RoleId, RoleDefinition> = {
@@ -698,7 +700,7 @@ export function summarizeRoleComposition(roleCounts: Partial<Record<RoleId, numb
 
 export function createDefaultSettings(
   preset: PresetKey = 6,
-  bounds?: { minPlayers?: number; maxPlayers?: number }
+  bounds?: { minPlayers?: number; maxPlayers?: number; gameMode?: GameMode }
 ): RoomSettings {
   const minPlayers = Math.max(
     SUPPORTED_MIN_PLAYERS,
@@ -711,6 +713,7 @@ export function createDefaultSettings(
   const balanced = getBalancedRoleCounts(minPlayers);
   const enabledRoles = Object.keys(balanced) as RoleId[];
   return {
+    gameMode: normalizeGameMode(bounds?.gameMode),
     minPlayers,
     maxPlayers,
     preset,

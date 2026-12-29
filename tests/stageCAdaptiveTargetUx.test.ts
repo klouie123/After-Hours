@@ -24,6 +24,7 @@ import { deriveRoleUxState } from '../src/components/game/roleUx.ts';
 
 function makeSettings(): RoomSettings {
   return {
+    gameMode: '2d',
     minPlayers: 6,
     maxPlayers: 20,
     preset: 10,

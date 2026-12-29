@@ -1,19 +1,20 @@
 import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import type {
-  AvatarId,
-  BotProfile,
-  ChatChannel,
-  ChatMessageDTO,
-  Faction,
-  GamePhase,
-  InstinctCardId,
-  PrivateEvent,
-  PublicNarratorEvent,
-  RoleId,
-  RoomSettings,
-  VictorySummaryDTO,
-  VoteStatusDTO,
+import {
+  normalizeGameMode,
+  type AvatarId,
+  type BotProfile,
+  type ChatChannel,
+  type ChatMessageDTO,
+  type Faction,
+  type GamePhase,
+  type InstinctCardId,
+  type PrivateEvent,
+  type PublicNarratorEvent,
+  type RoleId,
+  type RoomSettings,
+  type VictorySummaryDTO,
+  type VoteStatusDTO,
 } from '../../shared/types.ts';
 import { ROLE_REGISTRY } from '../../game/roles/roleRegistry.ts';
 import {
@@ -489,6 +490,7 @@ export class SupabasePersistenceStore implements PersistenceRepository {
       const cleanSettings: Record<string, unknown> = { ...rawSettings };
       delete cleanSettings.qa_bots;
       delete cleanSettings.qa_bot_match;
+      cleanSettings.gameMode = normalizeGameMode(rawSettings.gameMode);
 
       const players: PersistedPlayer[] = (playersRes.data ?? []).map((p) => {
         const pid = String(p.id);

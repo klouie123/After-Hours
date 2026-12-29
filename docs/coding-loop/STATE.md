@@ -25,6 +25,8 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Quick Reliability Fix** | Vercel `/audio-ai/` rewrite & 8 missing runtime copies, audio engine volume/AbortError/readiness hardening, seamless crossfaded ambience & disconnect cleanup, `ChatBottomSheet` focus-trap fix & container-only scroll, Dawn `morningDurationSec: 12 → 20` + 6 tests | **COMPLETE (verified locally)** | Live Vercel & device QA pending |
 | **Supabase Persistence Schema Mismatch Fix** | Additive migration `005_persistence_schema_safeguard.sql`, graceful fallback in `SupabasePersistenceStore` for missing Executioner columns/stale PostgREST schema cache, +1 test suite | **COMPLETE (verified)** | Ready for Supabase SQL Editor & Render deploy |
 | **AI Narrator Phase 2 (Charon TTS)** | Generated 13 new AI Charon MP3s (7 EN, 6 FIL) → **33/46** verified (17 EN, 16 FIL); registered in `AI_READY_AUDIO_KEYS`, mirrored bit-for-bit to `public/audio-ai/`, paused safely on Free-Tier quota at `fil/execution_tie` | **PARTIAL (quota paused)** | **33/46 Ready, 13 Pending Quota** |
+| **Dual-Mode 2D/3D — Stage 1 Architecture Audit** | Read-only architecture audit under `docs/dual-mode-architecture/STAGE1_DUAL_MODE_2D_3D_ARCHITECTURE_AUDIT.md` | **COMPLETE (approved)** | Unlocked Stage 2 |
+| **Dual-Mode 2D/3D — Stage 2 Contract, Entry Flow & Mode-Locked Plumbing** | `GameMode = '2d' \| '3d'`, server validation & post-creation immutability, defensive `'2d'` legacy hydration, Mobile/Desktop 2D/3D lobby selection, lazy `Lobby3DPage`/`Game3DPage` Stage 2 placeholders, `LobbyPage`/`GamePage` untouched, +7 test suites | **COMPLETE (verified · Stage 3 locked)** | **HARD STOP — Awaiting Stage 3 Approval** |
 
 ---
 
@@ -36,13 +38,13 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 
 ---
 
-## Last Verified Snapshot (`AI Narrator Phase 2` Gate)
+## Last Verified Snapshot (`Stage 2 Dual-Mode Plumbing` Gate)
 Verified via local execution:
-- `npm test` (`tsx tests/runAllTests.ts`): **All 147 test suites passed** (re-running after Phase 2 registration).
-- `npm run lint` (`tsc --noEmit`): **0 errors**.
-- `compile_applet` + `npm run build -- --bypass-lock`: **Succeeded**.
-- `32/32` protected MP3 human audio baseline (`16` EN, `16` FIL): intact.
-- `33/33` preserved AI Charon audio SHA-256 baseline (`17` EN, `16` FIL): verified and mirrored in `public/audio-ai/` (`13` pending quota).
+- `npm test` (`tsx tests/runAllTests.ts`): **All 154 test suites passed** (`147` baseline + `7` Stage 2 suites in `tests/stage2DualMode.test.ts`).
+- `npm run lint` (`tsc --noEmit`) + `lint_applet`: **0 errors**.
+- `compile_applet` + `npm run build`: **Succeeded** (`dist/` `1.15s`, `Game3DPage-CbPimxY7.js` `8.60 kB` + `Lobby3DPage-Cuw6VzUq.js` `9.79 kB` code-split separately; `server.js` `259.4kb`).
+- `32/32` protected MP3 human audio baseline (`16` EN, `16` FIL): intact and identical in `dist/audio`.
+- `33/33` preserved AI Charon audio SHA-256 baseline (`17` EN, `16` FIL): verified and mirrored in `public/audio-ai/` & `dist/audio-ai/` (`13` pending quota).
 
 ---
 

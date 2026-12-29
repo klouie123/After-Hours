@@ -1,22 +1,24 @@
 import crypto from 'node:crypto';
-import type {
-  AvatarId,
-  BotProfile,
-  CandidateVoteResultDTO,
-  ChatChannel,
-  ChatMessageDTO,
-  ClientGameState,
-  Faction,
-  GamePhase,
-  PrivateActionPrompt,
-  PrivateEvent,
-  PrivateRolePayload,
-  PublicNarratorEvent,
-  PublicPlayer,
-  RoleId,
-  RoomSettings,
-  VictorySummaryDTO,
-  VoteStatusDTO,
+import {
+  normalizeGameMode,
+  type AvatarId,
+  type BotProfile,
+  type CandidateVoteResultDTO,
+  type ChatChannel,
+  type ChatMessageDTO,
+  type ClientGameState,
+  type Faction,
+  type GameMode,
+  type GamePhase,
+  type PrivateActionPrompt,
+  type PrivateEvent,
+  type PrivateRolePayload,
+  type PublicNarratorEvent,
+  type PublicPlayer,
+  type RoleId,
+  type RoomSettings,
+  type VictorySummaryDTO,
+  type VoteStatusDTO,
 } from '../shared/types.ts';
 import { buildBotObservation } from './bots/botObservation.ts';
 import { decideBotAction, drawBotThinkDelayMs } from './bots/botEngine.ts';
@@ -401,6 +403,14 @@ export class AfterHoursGameManager {
       })
       .map((a) => ({ ...a }));
 
+    const defaultSettings = createDefaultSettings();
+    const rawSettings = (snapshot.settings ?? {}) as Partial<RoomSettings>;
+    const hydratedSettings: RoomSettings = {
+      ...defaultSettings,
+      ...rawSettings,
+      gameMode: normalizeGameMode(rawSettings.gameMode),
+    };
+
     return {
       id: snapshot.id,
       sessionId: snapshot.sessionId,
@@ -413,7 +423,7 @@ export class AfterHoursGameManager {
       phaseStartedAt: snapshot.phaseStartedAt,
       phaseDeadlineAt: snapshot.phaseDeadlineAt,
       cameFromMorning: snapshot.cameFromMorning,
-      settings: snapshot.settings,
+      settings: hydratedSettings,
       players,
       displayTokenHashes: new Set(snapshot.displayTokenHashes),
       roles,
@@ -714,6 +724,7 @@ export class AfterHoursGameManager {
     preset?: 6 | 8 | 10 | 12 | 15 | 20;
     minPlayers?: number;
     maxPlayers?: number;
+    gameMode?: GameMode;
     now?: number;
   }): { room: ServerRoom; host: ServerPlayer; sessionToken: string } {
     const now = params.now ?? Date.now();
@@ -746,6 +757,7 @@ export class AfterHoursGameManager {
     const settings = createDefaultSettings(params.preset ?? 6, {
       minPlayers: params.minPlayers,
       maxPlayers: params.maxPlayers,
+      gameMode: normalizeGameMode(params.gameMode),
     });
     const room: ServerRoom = {
       id: roomId,
@@ -920,7 +932,8 @@ export class AfterHoursGameManager {
       return { ok: false, status: 400, error: 'Settings can only be updated in the lobby.' };
     }
 
-    const next: RoomSettings = { ...room.settings };
+    const lockedGameMode = normalizeGameMode(room.settings?.gameMode);
+    const next: RoomSettings = { ...room.settings, gameMode: lockedGameMode };
     if (patch.preset && ROLE_PRESETS[patch.preset]) {
       next.preset = patch.preset;
     }
@@ -1014,6 +1027,8 @@ export class AfterHoursGameManager {
     }
     if (typeof patch.captionsEnabled === 'boolean') next.captionsEnabled = patch.captionsEnabled;
 
+    // Room mode is immutable post-creation (never overwritten by settings patches)
+    next.gameMode = lockedGameMode;
     room.settings = next;
     this.emit(room);
     return { ok: true };
@@ -3232,7 +3247,10 @@ export class AfterHoursGameManager {
       phaseStartedAt: room.phaseStartedAt,
       phaseDeadlineAt: room.pause.isPaused ? null : room.phaseDeadlineAt,
       isDisplayMode,
-      settings: room.settings,
+      settings: {
+        ...room.settings,
+        gameMode: normalizeGameMode(room.settings?.gameMode),
+      },
       players,
       self,
       pause: pauseDTO,

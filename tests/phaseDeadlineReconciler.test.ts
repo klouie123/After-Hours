@@ -112,6 +112,7 @@ function makeClientState(overrides?: Partial<{
     voteStatus: null,
     victory: null,
     settings: {
+      gameMode: '2d',
       minPlayers: 6,
       maxPlayers: 10,
       preset: 6,

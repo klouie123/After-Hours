@@ -1,6 +1,11 @@
 import { useState } from 'react';
 import { ArrowLeft, AlertCircle, SlidersHorizontal, User } from 'lucide-react';
-import { AVATAR_OPTIONS, type AvatarId } from '../../shared/types.ts';
+import {
+  AVATAR_OPTIONS,
+  normalizeGameMode,
+  type AvatarId,
+  type GameMode,
+} from '../../shared/types.ts';
 import {
   getBalancedRoleCounts,
   summarizeRoleComposition,
@@ -9,22 +14,26 @@ import {
 } from '../../game/roles/roleRegistry.ts';
 import { AvatarGlyph } from '../components/shared/AvatarGlyph.tsx';
 import { SceneBackdrop } from '../components/shared/SceneBackdrop.tsx';
-import { PixelButton, PixelNotice, PixelPanel } from '../components/ui/PixelUI.tsx';
+import { PixelButton, PixelNotice, PixelPanel, StatusTag } from '../components/ui/PixelUI.tsx';
 
 export function CreateRoomPage({
+  initialMode = '2d',
   onBack,
   onCreate,
 }: {
+  initialMode?: GameMode;
   onBack: () => void;
   onCreate: (params: {
     hostName: string;
     hostAvatar: AvatarId;
     minPlayers: number;
     maxPlayers: number;
+    gameMode: GameMode;
   }) => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [avatar, setAvatar] = useState<AvatarId>('lantern');
+  const [gameMode, setGameMode] = useState<GameMode>(() => normalizeGameMode(initialMode));
   const [minPlayers, setMinPlayers] = useState<number>(SUPPORTED_MIN_PLAYERS);
   const [maxPlayers, setMaxPlayers] = useState<number>(SUPPORTED_MAX_PLAYERS);
   const [mobileSection, setMobileSection] = useState<'identity' | 'range'>('identity');
@@ -77,6 +86,7 @@ export function CreateRoomPage({
         hostAvatar: avatar,
         minPlayers,
         maxPlayers,
+        gameMode,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create room.');
@@ -104,20 +114,51 @@ export function CreateRoomPage({
             <span>Back</span>
           </button>
 
-          <span className="md:hidden font-mono text-[11px] text-[#D7B273] tabular-nums">
-            {minPlayers}–{maxPlayers} Guests
-          </span>
+          <div className="flex items-center gap-2">
+            <StatusTag tone={gameMode === '3d' ? 'info' : 'brass'}>
+              {gameMode === '3d' ? '3D Preview' : '2D Classic'}
+            </StatusTag>
+            <span className="md:hidden font-mono text-[11px] text-[#D7B273] tabular-nums">
+              {minPlayers}–{maxPlayers} Guests
+            </span>
+          </div>
         </div>
 
-        <div className="shrink-0 space-y-1 pb-3 md:pb-5">
-          <p className="font-pixel text-[10px] md:text-[11px] uppercase tracking-wider text-[#D7B273]">
-            Host Setup
-          </p>
+        <div className="shrink-0 space-y-1 pb-2.5 md:pb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-pixel text-[10px] md:text-[11px] uppercase tracking-wider text-[#D7B273]">
+              Host Setup
+            </p>
+            <div
+              className="inline-flex items-center gap-1 p-0.5 bg-[#101217] border border-[#464652] rounded-[2px]"
+              role="group"
+              aria-label="Room display mode"
+            >
+              {(['2d', '3d'] as const).map((modeOption) => {
+                const active = gameMode === modeOption;
+                return (
+                  <button
+                    key={modeOption}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setGameMode(modeOption)}
+                    className={`min-h-[30px] px-2.5 font-mono text-[11px] rounded-[2px] whitespace-nowrap transition-colors ${
+                      active
+                        ? 'bg-[#B58A4A] text-[#101217] font-semibold'
+                        : 'text-[#A9A9B1] hover:text-[#F4ECDA]'
+                    }`}
+                  >
+                    {modeOption === '2d' ? '2D Lobby' : '3D Lobby'}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           <h1 className="font-display text-2xl sm:text-3xl md:text-4xl text-[#F4ECDA] leading-tight">
             Create Private Room
           </h1>
           <p className="text-xs sm:text-sm text-[#A9A9B1] leading-snug">
-            As host, you still play the match with your own random secret identity.
+            As host, you still play the match with your own random secret identity. Room mode locks on creation.
           </p>
         </div>
 

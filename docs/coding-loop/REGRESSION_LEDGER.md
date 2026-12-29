@@ -159,3 +159,16 @@
 | Human Audio Baseline & Dist Sync | SHA-256 + `diff -rq public/audio dist/audio` | **32/32 MP3 files intact, identical in `dist/audio`** | `VERIFIED` | 16 EN + 16 FIL untouched |
 | AI Audio Archive & Dist Sync | SHA-256 + `diff -rq archive/narrator/ai-charon dist/audio-ai` | **20/20 MP3 files intact, identical in `public/audio-ai` & `dist/audio-ai`** | `VERIFIED` | Restored 8 missing runtime mirror copies verbatim |
 | Live Vercel & Physical Devices | Live `/audio-ai/` HTTP check + Android/iOS QA | **NOT RUN** | `UNKNOWN` | Local-only environment; listed in `QUICK_FIX_REPORT.md` |
+
+---
+
+## Stage 2 Dual-Mode Architecture Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 154 test suites passed** | `VERIFIED` | `147` prior suites + `7` Stage 2 suites (`tests/stage2DualMode.test.ts`, including live Express server API checks) |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) + `lint_applet` | **0 errors** | `VERIFIED` | Clean strict check across client, server, engine, and tests |
+| Applet & Production Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.15s`, `server.js` `259.4kb`) | `VERIFIED` | `Game3DPage-CbPimxY7.js` (`8.60 kB`) and `Lobby3DPage-Cuw6VzUq.js` (`9.79 kB`) code-split as separate lazy chunks |
+| Bundle & Library Isolation | `grep` on `dist/assets/*.js` & runtime static scan | **Verified** | `VERIFIED` | Zero 3D placeholder views in `index-*.js`; zero `three`/`@react-three/*`/`@babylonjs/*` imports anywhere |
+| Protected Audio & Dist Sync | `diff -rq public/audio dist/audio` & `diff -rq archive/narrator/ai-charon dist/audio-ai` | **Intact** | `VERIFIED` | `32/32` human MP3s + `33/33` AI Charon MP3s match bit-for-bit in `dist/` |
+| Live Browser & Production QA | Real mobile devices, Vercel, Render, Supabase | **NOT RUN** | `UNKNOWN` | Headless workspace only; pending human deployment & device verification |

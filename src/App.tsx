@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Home } from 'lucide-react';
 import type { User } from '@supabase/supabase-js';
-import type {
-  ArchiveMatchSummary,
-  AvatarId,
-  ChatChannel,
-  ClientGameState,
-  PlayerStatsDTO,
-  RoomSettings,
+import {
+  normalizeGameMode,
+  type ArchiveMatchSummary,
+  type AvatarId,
+  type ChatChannel,
+  type ClientGameState,
+  type GameMode,
+  type PlayerStatsDTO,
+  type RoomSettings,
 } from '../shared/types.ts';
 import { ErrorBoundary } from './components/shared/ErrorBoundary.tsx';
 import { HomePage } from './pages/HomePage.tsx';
@@ -15,6 +17,9 @@ import { CreateRoomPage } from './pages/CreateRoomPage.tsx';
 import { JoinRoomPage } from './pages/JoinRoomPage.tsx';
 import { LobbyPage } from './pages/LobbyPage.tsx';
 import { GamePage } from './pages/GamePage.tsx';
+
+const LazyLobby3DPage = lazy(() => import('./pages/Lobby3DPage.tsx'));
+const LazyGame3DPage = lazy(() => import('./pages/Game3DPage.tsx'));
 import {
   gameApi,
   getLastRoomHint,
@@ -61,8 +66,31 @@ interface RecoveryNotice {
   elapsedSec?: number;
 }
 
+function Mode3DLoadingShell({
+  roomCode,
+  onLeave,
+}: {
+  roomCode: string;
+  onLeave: () => Promise<void>;
+}) {
+  return (
+    <div className="min-h-[100dvh] bg-[#17191F] text-[#E8D9B7] flex flex-col items-center justify-center gap-4 px-6 pt-safe pb-safe text-center">
+      <p className="font-pixel text-xl sm:text-2xl tracking-wider text-[#F4ECDA]">AFTER HOURS</p>
+      <p className="font-mono text-xs text-[#D7B273]">Loading 3D room {roomCode}...</p>
+      <button
+        type="button"
+        onClick={() => void onLeave()}
+        className="min-h-[40px] px-4 py-2 rounded-[2px] border-2 border-[#555666] bg-[#34343D] text-xs text-[#E8D9B7] hover:border-[#B58A4A]"
+      >
+        Leave Room
+      </button>
+    </div>
+  );
+}
+
 function AfterHoursApp() {
   const [screen, setScreen] = useState<Screen>('home');
+  const [createMode, setCreateMode] = useState<GameMode>('2d');
   const [initialRoomCode, setInitialRoomCode] = useState('');
   const [gameState, setGameState] = useState<ClientGameState | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
@@ -461,8 +489,12 @@ function AfterHoursApp() {
     hostAvatar: AvatarId;
     minPlayers: number;
     maxPlayers: number;
+    gameMode?: GameMode;
   }) => {
-    const res = await gameApi.createRoom(params);
+    const res = await gameApi.createRoom({
+      ...params,
+      gameMode: normalizeGameMode(params.gameMode),
+    });
     applyAuthoritativeState(res.state);
   };
 
@@ -605,132 +637,159 @@ function AfterHoursApp() {
       </div>
     ) : null;
 
+    const activeGameMode = normalizeGameMode(gameState.settings?.gameMode);
+
     if (gameState.phase === 'LOBBY') {
+      const lobbyProps = {
+        state: gameState,
+        connectionStatus,
+        onRetryConnection: handleManualRetry,
+        onToggleReady: async (ready: boolean) => {
+          const res = await gameApi.setReady(ready);
+          applyAuthoritativeState(res.state);
+        },
+        onUpdateSettings: async (patch: Partial<RoomSettings>) => {
+          const res = await gameApi.updateSettings(patch);
+          applyAuthoritativeState(res.state);
+        },
+        onTransferHost: async (targetPlayerId: string) => {
+          const res = await gameApi.transferHost(targetPlayerId);
+          applyAuthoritativeState(res.state);
+        },
+        onStartGame: async () => {
+          const res = await gameApi.startGame();
+          applyAuthoritativeState(res.state);
+        },
+        onSendChat: (channel: ChatChannel, body: string) => gameApi.sendChat(channel, body),
+        onLeave: handleLeave,
+        onAddBot: async (profile: 'random' | 'defensive' | 'aggressive') => {
+          const res = await gameApi.addBots(profile, 1);
+          applyAuthoritativeState(res.state);
+        },
+        onFillBotsToMin: async (profile: 'random' | 'defensive' | 'aggressive') => {
+          const res = await gameApi.fillBotsToMin(profile);
+          applyAuthoritativeState(res.state);
+        },
+        onUpdateBotProfile: async (playerId: string, profile: 'random' | 'defensive' | 'aggressive') => {
+          const res = await gameApi.updateBotProfile(playerId, profile);
+          applyAuthoritativeState(res.state);
+        },
+        onRemoveBot: async (playerId: string) => {
+          const res = await gameApi.removeBot(playerId);
+          applyAuthoritativeState(res.state);
+        },
+      };
+
       return (
         <>
           {recoveryBanner}
-          <LobbyPage
-            state={gameState}
-            connectionStatus={connectionStatus}
-            onRetryConnection={handleManualRetry}
-            onToggleReady={async (ready) => {
-              const res = await gameApi.setReady(ready);
-              applyAuthoritativeState(res.state);
-            }}
-            onUpdateSettings={async (patch: Partial<RoomSettings>) => {
-              const res = await gameApi.updateSettings(patch);
-              applyAuthoritativeState(res.state);
-            }}
-            onTransferHost={async (targetPlayerId) => {
-              const res = await gameApi.transferHost(targetPlayerId);
-              applyAuthoritativeState(res.state);
-            }}
-            onStartGame={async () => {
-              const res = await gameApi.startGame();
-              applyAuthoritativeState(res.state);
-            }}
-            onSendChat={(channel: ChatChannel, body: string) => gameApi.sendChat(channel, body)}
-            onLeave={handleLeave}
-            onAddBot={async (profile) => {
-              const res = await gameApi.addBots(profile, 1);
-              applyAuthoritativeState(res.state);
-            }}
-            onFillBotsToMin={async (profile) => {
-              const res = await gameApi.fillBotsToMin(profile);
-              applyAuthoritativeState(res.state);
-            }}
-            onUpdateBotProfile={async (playerId, profile) => {
-              const res = await gameApi.updateBotProfile(playerId, profile);
-              applyAuthoritativeState(res.state);
-            }}
-            onRemoveBot={async (playerId) => {
-              const res = await gameApi.removeBot(playerId);
-              applyAuthoritativeState(res.state);
-            }}
-          />
+          {activeGameMode === '3d' ? (
+            <ErrorBoundary key={`${gameState.roomCode}-3d-lobby`}>
+              <Suspense fallback={<Mode3DLoadingShell roomCode={gameState.roomCode} onLeave={handleLeave} />}>
+                <LazyLobby3DPage {...lobbyProps} />
+              </Suspense>
+            </ErrorBoundary>
+          ) : (
+            <LobbyPage {...lobbyProps} />
+          )}
         </>
       );
     }
 
+    const matchProps = {
+      state: gameState,
+      connectionStatus,
+      onRetryConnection: handleManualRetry,
+      onPhaseDeadlineExpired: handlePhaseDeadlineExpired,
+      onPause: async () => {
+        const res = await gameApi.pauseGame(gameState.pause.pauseVersion);
+        applyAuthoritativeState(res.state);
+      },
+      onResume: async () => {
+        const res = await gameApi.resumeGame(gameState.pause.pauseVersion);
+        applyAuthoritativeState(res.state);
+      },
+      onSubmitAction: async (
+        promptId: string,
+        targetId: string | null,
+        message?: string,
+        skip?: boolean
+      ) => {
+        const idempotencyKey = nightActionKeyTrackerRef.current.getKeyForSubmission({
+          promptId,
+          targetId,
+          message,
+          skip,
+        });
+        try {
+          const res = await gameApi.submitAction({
+            promptId,
+            targetId,
+            message,
+            skip,
+            idempotencyKey,
+          });
+          nightActionKeyTrackerRef.current.markSettled(true);
+          applyAuthoritativeState(res.state);
+        } catch (err) {
+          if (isStaleNightActionError(err)) {
+            nightActionKeyTrackerRef.current.reset();
+            await refreshAuthoritativeState();
+            throw new Error('This night action has expired or is no longer available.');
+          }
+          nightActionKeyTrackerRef.current.markSettled(false);
+          throw err;
+        }
+      },
+      onVote: async (targetId: string | null) => {
+        try {
+          const res = await gameApi.submitVote(targetId);
+          applyAuthoritativeState(res.state);
+        } catch (err) {
+          if (isVotingClosedError(err)) {
+            await refreshAuthoritativeState();
+          }
+          throw err;
+        }
+      },
+      onBriefingReady: async () => {
+        const res = await gameApi.setReady(true);
+        applyAuthoritativeState(res.state);
+      },
+      onSendChat: (channel: ChatChannel, body: string) => gameApi.sendChat(channel, body),
+      onAdvance: async () => {
+        const res = await gameApi.requestAdvance();
+        applyAuthoritativeState(res.state);
+      },
+      onRestart: async () => {
+        const res = await gameApi.restartToLobby();
+        applyAuthoritativeState(res.state);
+      },
+      onEndMatch: async () => {
+        const res = await gameApi.endGame();
+        applyAuthoritativeState(res.state);
+      },
+      onTransferHost: async (targetPlayerId: string) => {
+        const res = await gameApi.transferHost(targetPlayerId);
+        applyAuthoritativeState(res.state);
+      },
+      onLeave: handleLeave,
+      onSaveArchive: handleSaveArchive,
+      isSignedIn: Boolean(authUser),
+    };
+
     return (
       <>
         {recoveryBanner}
-        <GamePage
-          state={gameState}
-          connectionStatus={connectionStatus}
-          onRetryConnection={handleManualRetry}
-          onPhaseDeadlineExpired={handlePhaseDeadlineExpired}
-          onPause={async () => {
-            const res = await gameApi.pauseGame(gameState.pause.pauseVersion);
-            applyAuthoritativeState(res.state);
-          }}
-          onResume={async () => {
-            const res = await gameApi.resumeGame(gameState.pause.pauseVersion);
-            applyAuthoritativeState(res.state);
-          }}
-          onSubmitAction={async (promptId, targetId, message, skip) => {
-            const idempotencyKey = nightActionKeyTrackerRef.current.getKeyForSubmission({
-              promptId,
-              targetId,
-              message,
-              skip,
-            });
-            try {
-              const res = await gameApi.submitAction({
-                promptId,
-                targetId,
-                message,
-                skip,
-                idempotencyKey,
-              });
-              nightActionKeyTrackerRef.current.markSettled(true);
-              applyAuthoritativeState(res.state);
-            } catch (err) {
-              if (isStaleNightActionError(err)) {
-                nightActionKeyTrackerRef.current.reset();
-                await refreshAuthoritativeState();
-                throw new Error('This night action has expired or is no longer available.');
-              }
-              nightActionKeyTrackerRef.current.markSettled(false);
-              throw err;
-            }
-          }}
-          onVote={async (targetId) => {
-            try {
-              const res = await gameApi.submitVote(targetId);
-              applyAuthoritativeState(res.state);
-            } catch (err) {
-              if (isVotingClosedError(err)) {
-                await refreshAuthoritativeState();
-              }
-              throw err;
-            }
-          }}
-          onBriefingReady={async () => {
-            const res = await gameApi.setReady(true);
-            applyAuthoritativeState(res.state);
-          }}
-          onSendChat={(channel, body) => gameApi.sendChat(channel, body)}
-          onAdvance={async () => {
-            const res = await gameApi.requestAdvance();
-            applyAuthoritativeState(res.state);
-          }}
-          onRestart={async () => {
-            const res = await gameApi.restartToLobby();
-            applyAuthoritativeState(res.state);
-          }}
-          onEndMatch={async () => {
-            const res = await gameApi.endGame();
-            applyAuthoritativeState(res.state);
-          }}
-          onTransferHost={async (targetPlayerId) => {
-            const res = await gameApi.transferHost(targetPlayerId);
-            applyAuthoritativeState(res.state);
-          }}
-          onLeave={handleLeave}
-          onSaveArchive={handleSaveArchive}
-          isSignedIn={Boolean(authUser)}
-        />
+        {activeGameMode === '3d' ? (
+          <ErrorBoundary key={`${gameState.roomCode}-3d-game`}>
+            <Suspense fallback={<Mode3DLoadingShell roomCode={gameState.roomCode} onLeave={handleLeave} />}>
+              <LazyGame3DPage {...matchProps} />
+            </Suspense>
+          </ErrorBoundary>
+        ) : (
+          <GamePage {...matchProps} />
+        )}
       </>
     );
   }
@@ -738,6 +797,8 @@ function AfterHoursApp() {
   if (screen === 'create') {
     return (
       <CreateRoomPage
+        key={createMode}
+        initialMode={createMode}
         onBack={() => setScreen('home')}
         onCreate={handleCreateRoom}
       />
@@ -758,7 +819,10 @@ function AfterHoursApp() {
 
   return (
     <HomePage
-      onGoCreate={() => setScreen('create')}
+      onGoCreate={(mode) => {
+        setCreateMode(normalizeGameMode(mode));
+        setScreen('create');
+      }}
       onGoJoin={() => setScreen('join')}
       onGoDisplay={() => setScreen('display_join')}
       authUser={authUser}

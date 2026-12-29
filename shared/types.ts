@@ -43,6 +43,12 @@ export type TextSpeed = 'slow' | 'normal' | 'instant';
 
 export type PresetKey = 6 | 8 | 10 | 12 | 15 | 20;
 
+export type GameMode = '2d' | '3d';
+
+export function normalizeGameMode(mode: unknown): GameMode {
+  return mode === '3d' ? '3d' : '2d';
+}
+
 export type BotProfile = 'random' | 'defensive' | 'aggressive';
 
 export type AvatarId =
@@ -100,6 +106,7 @@ export interface InstinctCardDefinition {
 }
 
 export interface RoomSettings {
+  gameMode: GameMode;
   minPlayers: number;
   maxPlayers: number;
   preset: PresetKey;

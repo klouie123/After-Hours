@@ -1,4 +1,4 @@
-import type { AvatarId, ChatChannel, ClientGameState, RoomSettings } from '../../shared/types.ts';
+import type { AvatarId, ChatChannel, ClientGameState, GameMode, RoomSettings } from '../../shared/types.ts';
 import { buildApiUrl } from './apiConfig.ts';
 
 // Session token held in JS memory ONLY (never stored in localStorage/sessionStorage).
@@ -316,6 +316,7 @@ export const gameApi = {
     hostAvatar: AvatarId;
     minPlayers?: number;
     maxPlayers?: number;
+    gameMode?: GameMode;
     preset?: 6 | 8 | 10 | 12 | 15 | 20;
   }): Promise<{ sessionToken: string; roomCode: string; state: ClientGameState }> {
     const res = await apiFetch<{ sessionToken: string; roomCode: string; state: ClientGameState }>(

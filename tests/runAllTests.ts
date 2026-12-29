@@ -22,6 +22,7 @@ import { registerReleasePrepNarratorTests } from './releasePrepNarrator.test.ts'
 import { registerHeaderFullscreenToggleTests } from './headerFullscreenToggle.test.ts';
 import { registerQuickReliabilityFixTests } from './quickReliabilityFix.test.ts';
 import { registerRoleEncyclopediaTests } from './roleEncyclopedia.test.ts';
+import { registerStage2DualModeTests } from './stage2DualMode.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -3041,6 +3042,7 @@ registerReleasePrepNarratorTests(test);
 registerHeaderFullscreenToggleTests(test);
 registerQuickReliabilityFixTests(test);
 registerRoleEncyclopediaTests(test);
+registerStage2DualModeTests(test);
 
 (async () => {
   for (const item of queue) {

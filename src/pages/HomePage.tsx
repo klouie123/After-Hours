@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
-import { EyeOff, Pause, ShieldCheck, Monitor, LogIn, LogOut, History, Trash2, X } from 'lucide-react';
+import { EyeOff, Pause, ShieldCheck, Monitor, LogIn, LogOut, History, Trash2, X, Layers, Box } from 'lucide-react';
 import type { User } from '@supabase/supabase-js';
-import type { ArchiveMatchSummary, PlayerStatsDTO, RoleId } from '../../shared/types.ts';
+import type { ArchiveMatchSummary, GameMode, PlayerStatsDTO, RoleId } from '../../shared/types.ts';
 import { ROLE_REGISTRY } from '../../game/roles/roleRegistry.ts';
 import { SceneBackdrop } from '../components/shared/SceneBackdrop.tsx';
 import { FullscreenToggleButton } from '../components/game/FullscreenToggleButton.tsx';
@@ -31,7 +31,7 @@ export function HomePage({
   onLoadArchive,
   onDeleteArchive,
 }: {
-  onGoCreate: () => void;
+  onGoCreate: (mode?: GameMode) => void;
   onGoJoin: () => void;
   onGoDisplay: () => void;
   authUser: User | null;
@@ -47,6 +47,7 @@ export function HomePage({
   onDeleteArchive: (matchId: string) => Promise<void>;
 }) {
   const [showArchive, setShowArchive] = useState(false);
+  const [showCreateModeChooser, setShowCreateModeChooser] = useState(false);
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -55,13 +56,16 @@ export function HomePage({
   const [authBusy, setAuthBusy] = useState(false);
 
   useEffect(() => {
-    if (!showArchive) return;
+    if (!showArchive && !showCreateModeChooser) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setShowArchive(false);
+      if (e.key === 'Escape') {
+        setShowArchive(false);
+        setShowCreateModeChooser(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showArchive]);
+  }, [showArchive, showCreateModeChooser]);
 
   const userLabel =
     (typeof authUser?.user_metadata?.full_name === 'string' && authUser.user_metadata.full_name) ||
@@ -166,7 +170,7 @@ export function HomePage({
               <PixelButton
                 variant="primary"
                 size="sm"
-                onClick={onGoCreate}
+                onClick={() => setShowCreateModeChooser(true)}
                 className="whitespace-nowrap"
               >
                 Create Room
@@ -243,15 +247,26 @@ export function HomePage({
 
               {/* Immediately reachable primary actions */}
               <div className="shrink-0 space-y-2 pt-1">
-                <PixelButton
-                  variant="primary"
-                  size="lg"
-                  fullWidth
-                  onClick={onGoCreate}
-                  className="whitespace-nowrap"
-                >
-                  Create Private Room
-                </PixelButton>
+                <div className="grid grid-cols-2 gap-2">
+                  <PixelButton
+                    variant="primary"
+                    size="md"
+                    fullWidth
+                    onClick={() => onGoCreate('2d')}
+                    className="whitespace-nowrap"
+                  >
+                    Create 2D Lobby
+                  </PixelButton>
+                  <PixelButton
+                    variant="secondary"
+                    size="md"
+                    fullWidth
+                    onClick={() => onGoCreate('3d')}
+                    className="whitespace-nowrap border-[#B58A4A] bg-[#3A3022] text-[#F4ECDA] hover:border-[#D7B273]"
+                  >
+                    Create 3D Lobby
+                  </PixelButton>
+                </div>
                 <div className="grid grid-cols-2 gap-2">
                   <PixelButton
                     variant="secondary"
@@ -398,7 +413,7 @@ export function HomePage({
                 <PixelButton
                   variant="primary"
                   size="lg"
-                  onClick={onGoCreate}
+                  onClick={() => setShowCreateModeChooser(true)}
                   className="whitespace-nowrap"
                 >
                   Create Private Room
@@ -714,6 +729,95 @@ export function HomePage({
                 )}
               </div>
             )}
+          </PixelPanel>
+        </div>
+      )}
+      {/* Desktop 2D / 3D Lobby Mode Chooser Modal */}
+      {showCreateModeChooser && (
+        <div
+          className="fixed inset-0 z-50 bg-[#101217]/85 flex items-center justify-center p-4 pt-safe pb-safe"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="mode-chooser-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowCreateModeChooser(false);
+          }}
+        >
+          <PixelPanel tone="brass" className="w-full max-w-lg p-5 sm:p-6 space-y-5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <p className="font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
+                  Select Lobby Experience
+                </p>
+                <h3 id="mode-chooser-title" className="font-display text-2xl sm:text-3xl text-[#F4ECDA]">
+                  Choose Room Mode
+                </h3>
+              </div>
+              <PixelButton
+                variant="ghost"
+                size="sm"
+                onClick={() => setShowCreateModeChooser(false)}
+                aria-label="Close room mode chooser"
+                className="shrink-0"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+                <span>Close</span>
+              </PixelButton>
+            </div>
+
+            <p className="text-sm text-[#A9A9B1] leading-relaxed">
+              Room mode is locked when the lobby opens. Joining guests and Shared Displays automatically enter the room’s chosen mode.
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="p-4 rounded-[2px] bg-[#17191F] border-2 border-[#B58A4A] flex flex-col justify-between gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2 text-[#D7B273]">
+                    <Layers className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span className="font-display text-xl text-[#F4ECDA]">2D Classic</span>
+                  </div>
+                  <p className="text-xs text-[#A9A9B1] leading-relaxed">
+                    Full Midnight Pixel deduction interface, interactive Skill Deck, and instant mobile play.
+                  </p>
+                </div>
+                <PixelButton
+                  variant="primary"
+                  size="md"
+                  fullWidth
+                  onClick={() => {
+                    setShowCreateModeChooser(false);
+                    onGoCreate('2d');
+                  }}
+                  className="whitespace-nowrap"
+                >
+                  Create 2D Lobby
+                </PixelButton>
+              </div>
+
+              <div className="p-4 rounded-[2px] bg-[#17191F] border-2 border-[#464652] flex flex-col justify-between gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2 text-[#95BCE5]">
+                    <Box className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span className="font-display text-xl text-[#F4ECDA]">3D Mode</span>
+                  </div>
+                  <p className="text-xs text-[#A9A9B1] leading-relaxed">
+                    Locks the room for the upcoming 3D council diorama (currently Stage 2 preview shell).
+                  </p>
+                </div>
+                <PixelButton
+                  variant="secondary"
+                  size="md"
+                  fullWidth
+                  onClick={() => {
+                    setShowCreateModeChooser(false);
+                    onGoCreate('3d');
+                  }}
+                  className="whitespace-nowrap"
+                >
+                  Create 3D Lobby
+                </PixelButton>
+              </div>
+            </div>
           </PixelPanel>
         </div>
       )}

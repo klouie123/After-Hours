@@ -302,6 +302,7 @@ const createRoomSchema = z
     hostAvatar: z.enum(AVATARS as [AvatarId, ...AvatarId[]]).default('lantern'),
     minPlayers: z.number().int().min(6).max(20).optional(),
     maxPlayers: z.number().int().min(6).max(20).optional(),
+    gameMode: z.enum(['2d', '3d']).optional().default('2d'),
     preset: z
       .union([
         z.literal(6),
@@ -321,6 +322,39 @@ const createRoomSchema = z
     },
     { message: 'Minimum players cannot exceed maximum players.' }
   );
+
+// Mutable lobby rules only; gameMode, enabledRoles, roleCounts, and allowLateJoin are locked server-side.
+const updateSettingsSchema = z
+  .object({
+    preset: z
+      .union([
+        z.literal(6),
+        z.literal(8),
+        z.literal(10),
+        z.literal(12),
+        z.literal(15),
+        z.literal(20),
+      ])
+      .optional(),
+    minPlayers: z.number().optional(),
+    maxPlayers: z.number().optional(),
+    discussionDurationSec: z.number().optional(),
+    votingDurationSec: z.number().optional(),
+    nightActionDurationSec: z.number().optional(),
+    morningDurationSec: z.number().optional(),
+    executionDurationSec: z.number().optional(),
+    roleRevealDurationSec: z.number().optional(),
+    nightIntroDurationSec: z.number().optional(),
+    narratorTextSpeed: z.enum(['slow', 'normal', 'instant']).optional(),
+    revealRoleOnElimination: z.boolean().optional(),
+    tieEliminatesNobody: z.boolean().optional(),
+    imposterChatEnabled: z.boolean().optional(),
+    allowInstinctCards: z.boolean().optional(),
+    audioEnabled: z.boolean().optional(),
+    soundEffectsEnabled: z.boolean().optional(),
+    captionsEnabled: z.boolean().optional(),
+  })
+  .strip();
 
 const joinRoomSchema = z.object({
   roomCode: z.string().trim().min(4).max(10),
@@ -586,10 +620,13 @@ app.post('/api/rooms/create', rlRoomCreate, (req, res) => {
   const parsed = createRoomSchema.safeParse(req.body);
   if (!parsed.success) {
     const issue = parsed.error.issues[0]?.message;
+    const isModeError = parsed.error.issues.some((item) => item.path.includes('gameMode'));
     return res.status(400).json({
-      error: issue && issue.includes('Minimum')
-        ? issue
-        : 'Please provide a valid display name, emblem, and player range (6–20).',
+      error: isModeError
+        ? 'Invalid game mode. Choose either 2d or 3d.'
+        : issue && issue.includes('Minimum')
+          ? issue
+          : 'Please provide a valid display name, emblem, and player range (6–20).',
     });
   }
   const { room, host, sessionToken } = manager.createRoom({
@@ -597,6 +634,7 @@ app.post('/api/rooms/create', rlRoomCreate, (req, res) => {
     hostAvatar: parsed.data.hostAvatar,
     minPlayers: parsed.data.minPlayers,
     maxPlayers: parsed.data.maxPlayers,
+    gameMode: parsed.data.gameMode,
     preset: parsed.data.preset as PresetKey | undefined,
   });
   setSessionCookies(req, res, sessionToken, room.code);
@@ -709,7 +747,11 @@ app.post('/api/rooms/settings', (req, res) => {
   ) {
     return;
   }
-  const result = manager.updateSettings(session, req.body ?? {});
+  const parsed = updateSettingsSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid room settings update.' });
+  }
+  const result = manager.updateSettings(session, parsed.data);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });
