@@ -198,3 +198,15 @@
 | 2D Entry Bundle & Page Isolation | `dist/assets/index-BwyGGndg.js` symbol audit & source inspection | **Verified** | `VERIFIED` | `0` `WebGLRenderer` / `PerspectiveCamera` matches in `index-BwyGGndg.js`; `LobbyPage.tsx`, `GamePage.tsx`, `server/*`, and `game/*` untouched |
 | Protected Audio & Dist Sync | `diff -rq public/audio dist/audio` & `diff -rq archive/narrator/ai-charon dist/audio-ai` | **Intact** | `VERIFIED` | `32/32` human MP3s + `33/33` AI Charon MP3s bit-for-bit identical in `dist/` |
 | Live Browser WebGL / Mobile Touch QA | Real Chromium/Safari WebGL drag/HUD/keyboard QA | **NOT RUN** | `UNKNOWN` | No interactive GPU browser or physical mobile device attached in container |
+
+---
+
+## Stage 4 Privacy Correction Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite (incl. React Lifecycle) | `npm test` (`tsx tests/runAllTests.ts`) | **All 171 test suites passed** | `VERIFIED` | `165` prior suites + `6` `jsdom` + React 19 `createRoot`/`act` lifecycle tests (`tests/stage4PrivacyLifecycle.test.ts`): `visibilitychange`, `VOTING`/`ROLE_BRIEFING` transitions, focused `<input>` & `<textarea>` resets, simultaneous pause+phase change, overlay closures, authorized `ROLE_BRIEFING` inline card & `I'm Ready` |
+| TypeScript & Applet Lint | `npm run lint` (`tsc --noEmit`) + `lint_applet` tool | **0 errors** | `VERIFIED` | `package.json` has no `lint_applet` npm script; verified via `lint_applet` platform tool |
+| Production & Applet Build | `npm run build` + `compile_applet` tool | **Passed** (`dist/` `1.32s`, `server.js` `259.4kb`) | `VERIFIED` | `package.json` has no `compile_applet` npm script; verified via `compile_applet` platform tool. Lazy chunks: `Lobby3DPage-RLpfUX_S.js` (`23.39 kB`), `Game3DPage-ViopqCY8.js` (`38.96 kB`), `GothicManorCanvas-IYAPfNSy.js` (`584.42 kB`) |
+| 2D Entry Bundle & Page Isolation | `dist/assets/index-BKQdJqpU.js` symbol audit & source inspection | **Verified** | `VERIFIED` | `0` `WebGLRenderer`/`PerspectiveCamera` matches in `index-BKQdJqpU.js`; `game2dHas3dImport: false`, `lobby2dHas3dImport: false`; `GamePage.tsx`, `LobbyPage.tsx`, `server/*`, `game/*` untouched |
+| Live Browser / Physical Mobile Device QA | Real Chrome/Safari WebGL, virtual keyboard, touch drag | **NOT RUN** | `UNKNOWN` | Headless container only; no real browser/GPU device attached |

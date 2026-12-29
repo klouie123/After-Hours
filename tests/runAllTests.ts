@@ -25,6 +25,7 @@ import { registerRoleEncyclopediaTests } from './roleEncyclopedia.test.ts';
 import { registerStage2DualModeTests } from './stage2DualMode.test.ts';
 import { registerStage3ThreeEngineTests } from './stage3ThreeEngine.test.ts';
 import { registerStage4ThreeGameplayHudTests } from './stage4ThreeGameplayHud.test.ts';
+import { registerStage4PrivacyLifecycleTests } from './stage4PrivacyLifecycle.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -3047,6 +3048,7 @@ registerRoleEncyclopediaTests(test);
 registerStage2DualModeTests(test);
 registerStage3ThreeEngineTests(test);
 registerStage4ThreeGameplayHudTests(test);
+registerStage4PrivacyLifecycleTests(test);
 
 (async () => {
   for (const item of queue) {

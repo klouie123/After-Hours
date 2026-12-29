@@ -220,29 +220,33 @@ export function Game3DPage({
   }, [state.phase, state.pause.isPaused]);
 
   useEffect(() => {
-    if (prevPausedRef.current !== state.pause.isPaused) {
+    const pauseChanged = prevPausedRef.current !== state.pause.isPaused;
+    const phaseChanged = prevPhaseRef.current !== state.phase;
+
+    if (pauseChanged) {
       prevPausedRef.current = state.pause.isPaused;
       audioEngine.playPauseCue();
-    } else if (prevPhaseRef.current !== state.phase) {
+    }
+
+    if (phaseChanged) {
       prevPhaseRef.current = state.phase;
-      if (state.phase === 'GAME_OVER' || state.phase === 'MORNING_ANNOUNCEMENT') {
-        audioEngine.playRevealChord();
-      } else if (state.phase === 'EXECUTION') {
-        audioEngine.playExecutionImpact();
-      } else {
-        audioEngine.playNeutralTransition();
-      }
-      if (state.phase === 'VOTING' || state.phase === 'ROLE_BRIEFING') {
-        const activeEl = document.activeElement;
-        const isTyping =
-          activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
-        if (!isTyping) {
-          setIsRoleRevealed(false);
-          setRoleOverlayOpen(false);
-          setChatOverlayOpen(false);
-          setSelectedPlayerId(null);
-          setMobileFocus('story');
+      if (!pauseChanged) {
+        if (state.phase === 'GAME_OVER' || state.phase === 'MORNING_ANNOUNCEMENT') {
+          audioEngine.playRevealChord();
+        } else if (state.phase === 'EXECUTION') {
+          audioEngine.playExecutionImpact();
+        } else {
+          audioEngine.playNeutralTransition();
         }
+      }
+      // Privacy resets on VOTING and ROLE_BRIEFING must execute unconditionally,
+      // even when an input or textarea currently holds focus.
+      if (state.phase === 'VOTING' || state.phase === 'ROLE_BRIEFING') {
+        setIsRoleRevealed(false);
+        setRoleOverlayOpen(false);
+        setChatOverlayOpen(false);
+        setSelectedPlayerId(null);
+        setMobileFocus('story');
       }
     }
   }, [state.phase, state.pause.isPaused]);

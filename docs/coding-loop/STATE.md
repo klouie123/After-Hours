@@ -28,7 +28,8 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Dual-Mode 2D/3D — Stage 1 Architecture Audit** | Read-only architecture audit under `docs/dual-mode-architecture/STAGE1_DUAL_MODE_2D_3D_ARCHITECTURE_AUDIT.md` | **COMPLETE (approved)** | Unlocked Stage 2 |
 | **Dual-Mode 2D/3D — Stage 2 Contract, Entry Flow & Mode-Locked Plumbing** | `GameMode = '2d' \| '3d'`, server validation & post-creation immutability, defensive `'2d'` legacy hydration, Mobile/Desktop 2D/3D lobby selection, lazy `Lobby3DPage`/`Game3DPage` Stage 2 placeholders, `LobbyPage`/`GamePage` untouched, +7 test suites | **COMPLETE (verified)** | Unlocked Stage 3 |
 | **Dual-Mode 2D/3D — Stage 3 Three.js Engine & Procedural Gothic Manor** | Direct `three` (`^0.188.0`) `ManorEngine`, adaptive mobile/desktop/software quality & WebGL context-loss fallback, procedural gothic manor chamber, deterministic `6–20` seated public-only silhouettes, `<GothicManorCanvas />` behind `Lobby3DPage`/`Game3DPage`, +5 test suites | **COMPLETE (verified)** | Unlocked Stage 4 |
-| **Dual-Mode 2D/3D — Stage 4 3D Gameplay HUD Parity & Interaction Integration** | Full 2D `LobbyPage`/`GamePage` + Shared Display HUD parity layered cleanly over `<GothicManorCanvas />` inside `Lobby3DPage`/`Game3DPage` (`backdrop-blur` omitted, optional transparency props preserving 2D byte-for-byte), role/vote/chat/pause/victory parity, +6 test suites | **COMPLETE (verified · Stage 5 locked)** | **HARD STOP — Awaiting Stage 5 Approval** |
+| **Dual-Mode 2D/3D — Stage 4 3D Gameplay HUD Parity & Interaction Integration** | Full 2D `LobbyPage`/`GamePage` + Shared Display HUD parity layered cleanly over `<GothicManorCanvas />` inside `Lobby3DPage`/`Game3DPage` (`backdrop-blur` omitted, optional transparency props preserving 2D byte-for-byte), role/vote/chat/pause/victory parity, +6 test suites | **COMPLETE (verified)** | Superseded by Privacy Correction |
+| **Dual-Mode 2D/3D — Stage 4 Privacy Correction** | Removed `isTyping` guard & decoupled `pauseChanged`/`phaseChanged` in `Game3DPage.tsx` so `VOTING`/`ROLE_BRIEFING` always reset `isRoleRevealed`, close overlays, clear selected player, and return mobile focus to `story`; +6 `jsdom` + React 19 `createRoot`/`act` lifecycle tests | **COMPLETE (verified · Stage 5 locked)** | **HARD STOP — Awaiting Stage 5 Approval** |
 
 ---
 
@@ -40,13 +41,14 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 
 ---
 
-## Last Verified Snapshot (`Stage 4 3D Gameplay HUD Parity` Gate)
+## Last Verified Snapshot (`Stage 4 Privacy Correction` Gate)
 Verified via local execution:
-- `npm test` (`tsx tests/runAllTests.ts`): **All 165 test suites passed** (`159` prior + `6` Stage 4 suites in `tests/stage4ThreeGameplayHud.test.ts`).
+- `npm test` (`tsx tests/runAllTests.ts`): **All 171 test suites passed** (`165` prior + `6` `jsdom` + React 19 `createRoot`/`act` lifecycle tests in `tests/stage4PrivacyLifecycle.test.ts`).
 - `npm run lint` (`tsc --noEmit`) + `lint_applet`: **0 errors**.
-- `compile_applet` + `npm run build`: **Succeeded** (`dist/` `1.32s`; `index-BwyGGndg.js` `1,091.32 kB` contains **0** `WebGLRenderer`/`PerspectiveCamera` symbols; lazy chunks `GothicManorCanvas-D-w3Xdx8.js` `584.42 kB`, `Lobby3DPage-DMbjtH6Y.js` `23.39 kB`, `Game3DPage-DlPpQSlF.js` `39.05 kB`; `server.js` `259.4kb`).
+- `compile_applet` + `npm run build`: **Succeeded** (`dist/` `1.32s`; `index-BKQdJqpU.js` `1,091.32 kB` contains **0** `WebGLRenderer`/`PerspectiveCamera` symbols; lazy chunks `GothicManorCanvas-IYAPfNSy.js` `584.42 kB`, `Lobby3DPage-RLpfUX_S.js` `23.39 kB`, `Game3DPage-ViopqCY8.js` `38.96 kB`; `server.js` `259.4kb`).
 - `32/32` protected MP3 human audio baseline (`16` EN, `16` FIL): intact and identical in `dist/audio`.
 - `33/33` preserved AI Charon audio SHA-256 baseline (`17` EN, `16` FIL): verified and mirrored in `public/audio-ai/` & `dist/audio-ai/` (`13` pending quota).
+- Live browser WebGL / mobile touch / physical device QA: **NOT RUN** (headless container only).
 
 ---
 

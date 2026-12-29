@@ -53,7 +53,29 @@
 
 ---
 
-## 4. Known Assumptions & Stage 5 Hard Stop
+## 4. Stage 4 Privacy Correction (`[IMPLEMENTATION]` / `[TESTED]`)
 
-- **Headless vs Live Browser Boundary (`[UNKNOWN]`):** All Stage 4 checks validate pure logic, server room lifecycles, privacy filters, and deterministic React `renderToStaticMarkup` HTML across `Lobby3DPage` and `Game3DPage`. Live WebGL shader rendering, touch drag (`useCardDrag`) over `<canvas>`, software WebGL fallback visuals, and portrait/landscape safe-area checks on physical phones still require interactive browser verification.
-- **Stage 4 Hard Stop (`[DEFERRED]`):** Work ends here after Stage 4 verification. Stage 5 (audio/lighting choreography, `.glb` asset polish, spatial camera beats) must wait for explicit human approval.
+Following Stage 4 review, a strictly scoped privacy-lifecycle correction was applied to `src/pages/Game3DPage.tsx`:
+
+- **Unconditional Phase-Transition Privacy Resets:** Removed the `isTyping` (`HTMLInputElement` / `HTMLTextAreaElement`) guard that previously skipped privacy resets when entering `VOTING` or `ROLE_BRIEFING`, and decoupled `pauseChanged` from `phaseChanged` so simultaneous pause + phase changes cannot skip the privacy block. On every transition into `VOTING` or `ROLE_BRIEFING`, `Game3DPage` now unconditionally resets `isRoleRevealed` to `false`, closes `PrivateRoleOverlay` (`roleOverlayOpen = false`), closes `ChatBottomSheet` (`chatOverlayOpen = false`), clears `selectedPlayerId`, and returns `mobileFocus` to `'story'`.
+- **Preserved Authorized Briefing & Concealment:** The authorized desktop inline `ROLE_BRIEFING` card (`inlineMode={true}`) and `I'm Ready` action remain active; outside the briefing, `My Role` and the mobile flip card stay concealed by default, `visibilitychange` (`document.hidden`) resets `isRoleRevealed` to `false`, and `PlayerDetailOverlay` never reveals another player's secret role.
+- **2D & Backend Isolation:** `src/pages/GamePage.tsx`, `src/pages/LobbyPage.tsx`, `game/*`, `server/*`, `shared/types.ts`, and `supabase/*` were **not modified**.
+- **React Lifecycle Behavioral Tests (`tests/stage4PrivacyLifecycle.test.ts`):** Added `jsdom` + `@types/jsdom` (`devDependencies` only) and 6 behavioral tests using React 19 `createRoot` + `act` (NOT static SSR markup alone):
+  1. `visibilitychange` (`document.hidden = true`) conceals a revealed role in `NIGHT_ACTIONS`.
+  2. `DISCUSSION → VOTING` conceals a revealed role and closes `PrivateRoleOverlay`.
+  3. `DISCUSSION → VOTING` while a real `<input>` inside `ChatBottomSheet` has focus still conceals the role, closes `ChatBottomSheet` / `PrivateRoleOverlay` / `PlayerDetailOverlay`, and returns mobile dock focus to `Story`.
+  4. `ROLE_ASSIGNMENT → ROLE_BRIEFING` with a focused `<textarea>` **and** simultaneous `pause.isPaused: true → false` still resets the flip card and closes overlays while keeping the authorized desktop inline `ROLE_BRIEFING` card visible.
+  5. `PlayerDetailOverlay` closes on `VOTING` even when an `<input>` has focus and never leaks any secret role.
+  6. Authorized `ROLE_BRIEFING` `I'm Ready` callback fires, and `My Role` stays concealed by default after leaving briefing for `NIGHT_ACTIONS`.
+- **Updated Verification Run (Post-Correction):**
+  - `npm test` (`tsx tests/runAllTests.ts`): **All 171 test suites passed** (`165` prior + `6` Stage 4 Privacy lifecycle suites). Note: React 19 dev mode emitted one harmless `activeElement$1.attachEvent is not a function` stderr trace inside `jsdom` during Test 3 because `react-dom` probes `oninput` at module load before `jsdom` mounts; all assertions passed cleanly.
+  - `npm run lint` (`tsc --noEmit`) + AI Studio `lint_applet` tool: **0 errors** (note: `package.json` has no `npm run lint_applet` / `npm run compile_applet` scripts; verified via the corresponding `lint_applet` and `compile_applet` tools).
+  - `npm run build` (`vite build` + `esbuild server.ts`) + AI Studio `compile_applet` tool: **Passed** (`dist/` `1.32s`, `server.js` `259.4kb`; `index-BKQdJqpU.js` `1,091.32 kB` contains **0** `WebGLRenderer`/`PerspectiveCamera` symbols; lazy chunks `Lobby3DPage-RLpfUX_S.js` `23.39 kB`, `Game3DPage-ViopqCY8.js` `38.96 kB`, `GothicManorCanvas-IYAPfNSy.js` `584.42 kB`).
+  - **Live Browser / Mobile Device QA:** **NOT RUN** (no real Chromium/Safari GPU browser or physical iOS/Android device available in this headless container).
+
+---
+
+## 5. Known Assumptions & Stage 5 Hard Stop
+
+- **Headless vs Live Browser Boundary (`[UNKNOWN]`):** Headless Node/jsdom React lifecycle tests verify DOM state transitions, `useEffect` resets, overlay closures, `visibilitychange`, and focus-independent privacy concealment. Live WebGL shader rendering, real mobile virtual keyboard viewport shifts, touch drag (`useCardDrag`) over `<canvas>`, and GPU frame rates still require interactive browser verification.
+- **Stage 4 Hard Stop (`[DEFERRED]`):** Work stops after this privacy correction. Stage 5 (audio/lighting choreography, `.glb` asset polish, spatial camera beats) must wait for explicit human approval.
