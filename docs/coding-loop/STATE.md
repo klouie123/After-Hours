@@ -39,7 +39,8 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Stage 6D — 3D Bot Movement, Navigation & Character Animation** | Pure `shared/manorMovement.ts` waypoint graph, ephemeral 3D-only `server/movementManager.ts`, `movement:snapshot`/`movement:delta` WS transport (zero `ClientGameState` or DB additions), `ChairRig`/`AvatarRig` split & GC-free animation in `src/3d/councilCharacters.ts`, `ManorEngine`/`realtime.ts`/`App.tsx` wiring, +7 test suites | **COMPLETE (verified locally · refined in 6D.1)** | Superseded by 6D.1 |
 | **Stage 6D.1 — Phase-Transition No-Teleport Correction** | Replaced `actor.nodeId === actor.seatNodeId` with `isActorStationaryAtSeat()` (coordinates + target + path state) in `server/movementManager.ts`, added `roomsById` cleanup guards in `server/gameManager.ts` + graceful WS/movement shutdown disposal in `server.ts`, +2 intermediate-coordinate regression suites | **COMPLETE (verified locally)** | Unlocked Stage 6E |
 | **Stage 6E — Final Bot Integration, Security, Performance & QA** | Added `src/services/movementCache.ts` (`mergeMovementMessageIntoSnapshot`) + `src/App.tsx` delta cache & cleanup, cleared `nightSilenceIds`/`cameFromMorning` in `restartToLobby()`, made `fillBotsToMin` params optional, deterministic role-swap guard in `stage6cBotIntelligence.test.ts`, +32 comprehensive suites (`tests/stage6eFinalBotIntegration.test.ts`) covering 2D/3D lifecycles, privacy, auth, movement, 20-player perf, archive exclusions, legacy hydration, and live HTTP+WS | **COMPLETE (verified locally)** | Completed Stage 6 |
-| **Stage 7A — Full 3D Manor Gameplay Architecture & Human Movement Audit** | Strictly read-only audit under `docs/dual-mode-architecture/STAGE7A_FULL_3D_MANOR_GAMEPLAY_ARCHITECTURE_AUDIT.md` (Grand Foyer, Council Chamber `6–20` seats, fixed camera math, phase movement matrix, human controls, private bedroom WS isolation, 10s night cutoff, skill-card animations, anonymous killer rig, Ghost Realm & *THE FORGOTTEN EVIDENCE*, *THE MANOR'S JUDGMENT* 5s reveal/exile + 18-case test plan, open conflicts & Stage 7B–7F roadmap); **zero application source files modified** | **COMPLETE (audit delivered · read-only)** | **HARD STOP — Awaiting human approval of Section 20 decisions before Stage 7B** |
+| **Stage 7A — Full 3D Manor Gameplay Architecture & Human Movement Audit** | Strictly read-only audit under `docs/dual-mode-architecture/STAGE7A_FULL_3D_MANOR_GAMEPLAY_ARCHITECTURE_AUDIT.md` (Grand Foyer, Council Chamber `6–20` seats, fixed camera math, phase movement matrix, human controls, private bedroom WS isolation, 10s night cutoff, skill-card animations, anonymous killer rig, Ghost Realm & *THE FORGOTTEN EVIDENCE*, *THE MANOR'S JUDGMENT* 5s reveal/exile + 18-case test plan, open conflicts & Stage 7B–7F roadmap); **zero application source files modified** | **COMPLETE (audit delivered · read-only)** | Unlocked Stage 7B |
+| **Stage 7B — Multi-Zone Manor Foundation & Human Movement** | Grand Foyer (`LOBBY`/`MORNING_ANNOUNCEMENT`, 1:1 obstacle collision, fireplace/sofas/twin stairs/Council passage), Fixed Cinematic Council Camera (`computeCouncilCameraFraming`, zero sway, `6–20` seats), unified human+bot `MovementManager` with `zone` + per-socket `canViewerObserveActor` WS filtering, 3D-only `WASD`/Arrows + `VirtualJoystick` + `LandscapeOrientationGate`, `onPhaseTransition` `lastTickAtMs` sync fix, preserved `revealRoleOnElimination`, +8 Stage 7B suites (`245` total) | **COMPLETE (verified locally)** | **HARD STOP — Awaiting human approval before Stage 7C** |
 
 ---
 
@@ -51,13 +52,13 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 
 ---
 
-## Last Verified Snapshot (`Stage 6E Final Integration, Security, Performance & QA` Gate)
+## Last Verified Snapshot (`Stage 7B Multi-Zone Manor Foundation & Human Movement`)
 Verified via local execution:
-- `npm test` (`tsx tests/runAllTests.ts`): **All 237 test suites passed** (`205` prior + `32` Stage 6E suites in `tests/stage6eFinalBotIntegration.test.ts`; 0 failed, 0 skipped).
-- `npm run lint` (`tsc --noEmit`): **0 errors**.
-- `npm run build`: **Succeeded** (`dist/` `1.36s`; `index-Cr6AfS_g.js` `1,099.45 kB` verified `CLEAN_2D_BUNDLE` with **0** `WebGLRenderer`/`PerspectiveCamera`/`lightingChoreography`/`buildManorWaypointGraph`/`MOVEMENT_ALLOWED_PHASES`/`applyMovementMessage` symbols; lazy chunks `GothicManorCanvas-HXhcdb1J.js` `597.98 kB`, `Lobby3DPage-C_w_IVPW.js` `21.92 kB`, `Game3DPage-BQLkQqku.js` `39.08 kB`; `server.js` `365.9kb`).
-- `32/32` protected MP3 human audio baseline & `33/33` preserved AI Charon audio baseline: untouched in Stage 6E.
-- Live browser WebGL / mobile GPU FPS / live multi-client production Supabase PostgreSQL QA: **NOT RUN** (headless container only).
+- `npm test` (`tsx tests/runAllTests.ts`): **All 245 test suites passed** (0 failed, 0 skipped).
+- `lint_applet` (`tsc --noEmit`): **0 errors**.
+- `compile_applet` & `npm run build`: **Succeeded** (`dist/` `2.17s`; `index-Dvl8qDwd.js` `1,099.69 kB`, lazy chunks `Lobby3DPage-DTdXmYDZ.js` `22.28 kB`, `Game3DPage-Dul8nZPj.js` `39.53 kB`, `useHumanMovement-BPoNY8Iq.js` `617.04 kB`; `server.js` `388.6kb`).
+- 2D entry bundle check (`dist/assets/index-Dvl8qDwd.js`): **0 runtime Three.js/foyer/joystick/movement symbols** (only Vite's lazy preload path string `"assets/useHumanMovement-BPoNY8Iq.js"`).
+- Live browser WebGL / mobile GPU FPS / physical portrait-landscape orientation lock / live multi-client production Supabase PostgreSQL QA: **NOT RUN** (headless container only).
 
 ---
 

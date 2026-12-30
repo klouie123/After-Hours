@@ -1411,7 +1411,7 @@ export function registerStage6eFinalBotIntegrationTests(test: TestFn): void {
   });
 
   // 22. 3D movement permitted phases vs seated phases
-  test('Stage 6E (22): Only LOBBY and DISCUSSION permit wandering while all other 10 phases enforce seated posture', async () => {
+  test('Stage 6E (22): Only LOBBY and MORNING_ANNOUNCEMENT permit wandering while all other 10 phases enforce seated posture', async () => {
     const gm = new AfterHoursGameManager();
     const { room, sessionToken } = gm.createRoom({
       hostName: 'Host',
@@ -1426,21 +1426,28 @@ export function registerStage6eFinalBotIntegrationTests(test: TestFn): void {
     for (const phase of ALL_PHASES) {
       room.phase = phase;
       mm.onPhaseTransition(room, 50_000);
-      assert.equal(isMovementAllowedInPhase(phase), phase === 'LOBBY' || phase === 'DISCUSSION');
+      assert.equal(
+        isMovementAllowedInPhase(phase),
+        phase === 'LOBBY' || phase === 'MORNING_ANNOUNCEMENT'
+      );
       for (let i = 1; i <= 20; i++) {
         mm.tickRoom(room, 50_000 + i * 500);
       }
       const snap = mm.buildSnapshot(room, 60_000)!;
-      if (phase !== 'LOBBY' && phase !== 'DISCUSSION') {
+      if (phase !== 'LOBBY' && phase !== 'MORNING_ANNOUNCEMENT') {
+        assert.equal(snap.zone, 'council', `Phase ${phase} must use council zone`);
         for (const actor of Object.values(snap.actors)) {
+          assert.equal(actor.zone, 'council', `Phase ${phase} must place actor ${actor.id} in council`);
           assert.equal(actor.pose, 'seated', `Phase ${phase} must seat actor ${actor.id}`);
         }
+      } else {
+        assert.equal(snap.zone, 'foyer', `Phase ${phase} must use foyer zone`);
       }
     }
   });
 
-  // 23. Smooth return-to-seat without teleport on first segment and multi-waypoint walk
-  test('Stage 6E (23): Phase transitions smoothly walk wandering actors back to seats without teleporting', async () => {
+  // 23. Cross-zone LOBBY -> ROLE_ASSIGNMENT and council mid-segment no-teleport return
+  test('Stage 6E (23): Phase transitions cleanly move foyer roamers to council and walk displaced council actors to seats without teleporting', async () => {
     const gm = new AfterHoursGameManager();
     const { room, sessionToken } = gm.createRoom({
       hostName: 'Host',
@@ -1454,26 +1461,66 @@ export function registerStage6eFinalBotIntegrationTests(test: TestFn): void {
     const graph = buildManorWaypointGraph(6);
     const bot = Array.from(room.players.values()).find((p) => p.isBot)!;
     const seat = graph.nodes[`seat_${bot.seatIndex}`];
+    const stand = graph.nodes[`stand_${bot.seatIndex}`];
 
-    // Advance until bot leaves its seat (still possibly on seat_X -> stand_X segment!)
+    // Advance until bot walks inside the Grand Foyer during LOBBY
     let t = 5_000;
-    let walkingBotMoved = false;
+    const startFoyer = mm.buildSnapshot(room, t)!.actors[bot.id];
+    assert.equal(startFoyer.zone, 'foyer');
+    let walkedInFoyer = false;
     for (let i = 0; i < 60; i++) {
       t += 200;
       mm.tickRoom(room, t);
       const st = mm.buildSnapshot(room, t)!.actors[bot.id];
-      const dist = Math.hypot(st.x - seat.x, st.z - seat.z);
-      if (dist > 0.2) {
-        walkingBotMoved = true;
+      if (Math.hypot(st.x - startFoyer.x, st.z - startFoyer.z) > 0.2) {
+        walkedInFoyer = true;
         break;
       }
     }
-    assert.equal(walkingBotMoved, true, 'Bot should walk away from seat during LOBBY');
+    assert.equal(walkedInFoyer, true, 'Bot should walk inside Grand Foyer during LOBBY');
 
-    const beforeTransition = mm.buildSnapshot(room, t)!.actors[bot.id];
+    // Cross-zone transition from foyer -> council seats cleanly
     room.phase = 'ROLE_ASSIGNMENT';
     mm.onPhaseTransition(room, t + 10);
-    const rightAfterTransition = mm.buildSnapshot(room, t + 10)!.actors[bot.id];
+    const councilStart = mm.buildSnapshot(room, t + 10)!.actors[bot.id];
+    assert.equal(councilStart.zone, 'council');
+    assert.equal(councilStart.pose, 'seated');
+
+    // Mid-segment no-teleport invariant inside council (nodeId still seat_*, targetNodeId stand_*)
+    const internalRooms = (mm as unknown as {
+      rooms: Map<
+        string,
+        {
+          actors: Map<
+            string,
+            {
+              zone: string;
+              x: number;
+              z: number;
+              nodeId: string;
+              targetNodeId: string | null;
+              pathQueue: string[];
+              pose: string;
+              speed: number;
+            }
+          >;
+        }
+      >;
+    }).rooms;
+    const internalActor = internalRooms.get(room.id)!.actors.get(bot.id)!;
+    internalActor.zone = 'council';
+    internalActor.x = seat.x + (stand.x - seat.x) * 0.52;
+    internalActor.z = seat.z + (stand.z - seat.z) * 0.52;
+    internalActor.nodeId = `seat_${bot.seatIndex}`;
+    internalActor.targetNodeId = `stand_${bot.seatIndex}`;
+    internalActor.pathQueue = [`stand_${bot.seatIndex}`, 'ring_0'];
+    internalActor.pose = 'walking';
+    internalActor.speed = 1.35;
+
+    const beforeTransition = mm.buildSnapshot(room, t + 20)!.actors[bot.id];
+    room.phase = 'VOTING';
+    mm.onPhaseTransition(room, t + 30);
+    const rightAfterTransition = mm.buildSnapshot(room, t + 30)!.actors[bot.id];
 
     // Must not teleport back to seat coordinates
     const jumpDist = Math.hypot(
@@ -1486,7 +1533,7 @@ export function registerStage6eFinalBotIntegrationTests(test: TestFn): void {
 
     // Bounded steps return smoothly to seat
     for (let i = 1; i <= 40; i++) {
-      mm.tickRoom(room, t + 10 + i * 200);
+      mm.tickRoom(room, t + 30 + i * 200);
     }
     const settled = mm.buildSnapshot(room, t + 9_000)!.actors[bot.id];
     assert.equal(settled.pose, 'seated');
@@ -1515,7 +1562,8 @@ export function registerStage6eFinalBotIntegrationTests(test: TestFn): void {
     const firstBot = Array.from(room.players.values()).find((p) => p.isBot)!;
     assert.equal(mm.validateDestination(room, firstBot.id, 'nonexistent_node').ok, false);
     assert.equal(mm.validateDestination(room, firstBot.id, 'seat_0').ok, false, 'Bot cannot steal another seat');
-    assert.equal(actors.length, 5, 'Movement actors list includes exactly all 5 bot participants');
+    assert.equal(actors.length, 6, 'Movement actors list includes the living human host and all 5 bots');
+    assert.equal(actors.filter((a) => a.isBot).length, 5, 'Exactly 5 tracked actors are bots');
   });
 
   // 25. Reconnect movement:snapshot + Lobby3D -> Game3D delta cache continuity
@@ -1523,10 +1571,12 @@ export function registerStage6eFinalBotIntegrationTests(test: TestFn): void {
     const initial: MovementSnapshotMessage = {
       type: 'movement:snapshot',
       roomId: 'room-1',
+      zone: 'council',
       ts: 1000,
       actors: {
         bot1: {
           id: 'bot1',
+          zone: 'council',
           nodeId: 'seat_1',
           targetNodeId: null,
           x: 2.0,
@@ -1546,6 +1596,7 @@ export function registerStage6eFinalBotIntegrationTests(test: TestFn): void {
       updates: [
         {
           id: 'bot1',
+          zone: 'council' as const,
           nodeId: 'stand_1',
           targetNodeId: 'ring_3',
           x: 4.1,

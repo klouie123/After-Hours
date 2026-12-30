@@ -26,6 +26,7 @@ export function buildPublicManorSceneInput(state: ClientGameState): ManorSceneIn
     dayNumber: state.dayNumber,
     isPaused: Boolean(state.pause?.isPaused),
     isDisplayMode: Boolean(state.isDisplayMode),
+    localPlayerId: state.self?.id ?? null,
     players,
   };
 }

@@ -11,7 +11,11 @@ import {
   type PlayerStatsDTO,
   type RoomSettings,
 } from '../shared/types.ts';
-import type { MovementServerMessage, MovementSnapshotMessage } from '../shared/manorMovement.ts';
+import type {
+  MovementInputMessage,
+  MovementServerMessage,
+  MovementSnapshotMessage,
+} from '../shared/manorMovement.ts';
 import { mergeMovementMessageIntoSnapshot } from './services/movementCache.ts';
 import { ErrorBoundary } from './components/shared/ErrorBoundary.tsx';
 import { HomePage } from './pages/HomePage.tsx';
@@ -136,6 +140,10 @@ function AfterHoursApp() {
     },
     []
   );
+
+  const sendMovementInput = useCallback((input: MovementInputMessage) => {
+    subRef.current?.sendMovementInput(input);
+  }, []);
 
   useEffect(() => {
     nightActionKeyTrackerRef.current.reset();
@@ -788,7 +796,11 @@ function AfterHoursApp() {
           {activeGameMode === '3d' ? (
             <ErrorBoundary key={`${gameState.roomCode}-3d-lobby`}>
               <Suspense fallback={<Mode3DLoadingShell roomCode={gameState.roomCode} onLeave={handleLeave} />}>
-                <LazyLobby3DPage {...lobbyProps} registerMovementHandler={registerMovementHandler} />
+                <LazyLobby3DPage
+                  {...lobbyProps}
+                  registerMovementHandler={registerMovementHandler}
+                  onSendMovementInput={sendMovementInput}
+                />
               </Suspense>
             </ErrorBoundary>
           ) : (
@@ -886,7 +898,11 @@ function AfterHoursApp() {
         {activeGameMode === '3d' ? (
           <ErrorBoundary key={`${gameState.roomCode}-3d-game`}>
             <Suspense fallback={<Mode3DLoadingShell roomCode={gameState.roomCode} onLeave={handleLeave} />}>
-              <LazyGame3DPage {...matchProps} registerMovementHandler={registerMovementHandler} />
+              <LazyGame3DPage
+                {...matchProps}
+                registerMovementHandler={registerMovementHandler}
+                onSendMovementInput={sendMovementInput}
+              />
             </Suspense>
           </ErrorBoundary>
         ) : (

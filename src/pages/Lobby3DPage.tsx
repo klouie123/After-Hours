@@ -40,6 +40,10 @@ import {
   GothicManorCanvas,
   type MovementHandlerRegistrar,
 } from '../components/three/GothicManorCanvas.tsx';
+import { VirtualJoystick } from '../components/three/VirtualJoystick.tsx';
+import { LandscapeOrientationGate } from '../components/three/LandscapeOrientationGate.tsx';
+import { useHumanMovement, type SendMovementInputFn } from '../hooks/useHumanMovement.ts';
+import { isMovementAllowedInPhase } from '../../shared/manorMovement.ts';
 import { PlayerListPanel } from '../components/player/PlayerListPanel.tsx';
 import { HostSettingsPanel } from '../components/lobby/HostSettingsDrawer.tsx';
 import { BotGuestsPanel } from '../components/lobby/BotGuestsPanel.tsx';
@@ -149,6 +153,7 @@ export function Lobby3DPage({
   onUpdateBotProfile,
   onRemoveBot,
   registerMovementHandler,
+  onSendMovementInput,
 }: {
   state: ClientGameState;
   connectionStatus: ConnectionStatus;
@@ -177,6 +182,7 @@ export function Lobby3DPage({
   onUpdateBotProfile?: (playerId: string, profile: BotProfile) => Promise<void>;
   onRemoveBot?: (playerId: string) => Promise<void>;
   registerMovementHandler?: MovementHandlerRegistrar;
+  onSendMovementInput?: SendMovementInputFn;
 }) {
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -232,8 +238,21 @@ export function Lobby3DPage({
     state.dayNumber,
     state.pause.isPaused,
     state.isDisplayMode,
+    state.self?.id,
     state.players,
   ]);
+
+  const movementActive = Boolean(
+    !state.isDisplayMode &&
+      state.self &&
+      state.self.isAlive &&
+      !state.pause.isPaused &&
+      isMovementAllowedInPhase(state.phase)
+  );
+  const { setJoystickVector } = useHumanMovement({
+    enabled: movementActive,
+    onSendInput: onSendMovementInput,
+  });
 
   const isHost = Boolean(state.self?.isHost);
   const neededToStart = Math.max(0, state.settings.minPlayers - state.players.length);
@@ -302,6 +321,8 @@ export function Lobby3DPage({
         onStatusChange={setRendererStatus}
         registerMovementHandler={registerMovementHandler}
       />
+      <LandscapeOrientationGate />
+      <VirtualJoystick active={movementActive} onMove={setJoystickVector} />
 
       <header className="relative shrink-0 md:sticky top-0 z-30 pt-safe px-safe md:px-6 lg:px-8 bg-[#101217]/88 border-b-2 border-[#3C3D48]">
         <div className="h-12 md:h-16 max-w-7xl mx-auto flex items-center justify-between gap-3">

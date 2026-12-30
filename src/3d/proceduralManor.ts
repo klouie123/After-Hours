@@ -272,6 +272,24 @@ export function buildProceduralGothicManor(options?: {
     root.add(winGroup);
   }
 
+  // --- North Passage Double Doors Visually Connecting Council Chamber to the Grand Foyer ---
+  const passageDoors = new THREE.Group();
+  passageDoors.name = 'FoyerConnectionPassage';
+  passageDoors.position.set(0, 0, -chamberRadius + 0.35);
+  const pJambGeo = new THREE.BoxGeometry(0.42, 3.1, 0.48);
+  const pJambL = new THREE.Mesh(pJambGeo, pillarStoneMat);
+  pJambL.position.set(-1.35, 1.55, 0);
+  const pJambR = new THREE.Mesh(pJambGeo, pillarStoneMat);
+  pJambR.position.set(1.35, 1.55, 0);
+  const pLintel = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.36, 0.56), pillarStoneMat);
+  pLintel.position.set(0, 3.22, 0);
+  const pDoor = new THREE.Mesh(new THREE.BoxGeometry(2.3, 2.95, 0.14), darkWoodMat);
+  pDoor.position.set(0, 1.48, -0.06);
+  const pCrest = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), antiqueBrassMat);
+  pCrest.position.set(0, 3.6, 0.24);
+  passageDoors.add(pJambL, pJambR, pLintel, pDoor, pCrest);
+  root.add(passageDoors);
+
   // --- 8 Gothic Stone Pillars + Vaulted Arch Ribs + Brass Sconces ---
   const pillarRingRadius = 8.3;
   const plinthGeo = new THREE.BoxGeometry(0.96, 0.52, 0.96);

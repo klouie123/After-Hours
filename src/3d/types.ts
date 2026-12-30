@@ -50,6 +50,7 @@ export interface ManorSceneInput {
   dayNumber: number;
   isPaused: boolean;
   isDisplayMode: boolean;
+  localPlayerId?: string | null;
   players: readonly ManorScenePlayer[];
 }
 

@@ -432,6 +432,15 @@ async function resolveVerifiedCompletedMatch(
   };
 }
 
+const movementInputSchema = z.object({
+  type: z.literal('movement:input'),
+  seq: z.number().int().min(0).max(1_000_000_000),
+  dx: z.number().finite().min(-1).max(1),
+  dz: z.number().finite().min(-1).max(1),
+});
+
+const MOVEMENT_INPUT_MIN_INTERVAL_MS = 38;
+
 // Track connected WebSockets strictly scoped per room & session
 interface SocketClient {
   ws: WebSocket;
@@ -439,6 +448,7 @@ interface SocketClient {
   playerId: string | null;
   isDisplayMode: boolean;
   lastPongAt: number;
+  lastMovementInputAt: number;
 }
 
 const clients = new Set<SocketClient>();
@@ -463,10 +473,16 @@ manager.onRoomUpdate((room) => {
 const unsubscribeMovementUpdates = manager.onMovementUpdate((roomId, message) => {
   const room = manager.getRoomById(roomId);
   if (!room || room.settings.gameMode !== '3d') return;
-  const serialized = JSON.stringify(message);
   for (const client of clients) {
-    if (client.roomId === roomId && client.ws.readyState === WebSocket.OPEN) {
-      client.ws.send(serialized);
+    if (client.roomId !== roomId || client.ws.readyState !== WebSocket.OPEN) continue;
+    const filtered = manager.filterMovementMessageForViewer(
+      room,
+      message,
+      client.playerId,
+      client.isDisplayMode
+    );
+    if (filtered) {
+      client.ws.send(JSON.stringify(filtered));
     }
   }
 });
@@ -1262,7 +1278,10 @@ wss.on('connection', (ws, req) => {
       activeClient.lastPongAt = Date.now();
       pushStateToSocket(activeClient);
       if (session.room.settings.gameMode === '3d') {
-        const snapshot = manager.getMovementSnapshot(session.room);
+        const snapshot = manager.getMovementSnapshot(session.room, Date.now(), {
+          playerId: nextPlayerId,
+          isDisplayMode: session.isDisplayMode,
+        });
         if (snapshot && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(snapshot));
         }
@@ -1278,12 +1297,16 @@ wss.on('connection', (ws, req) => {
       playerId: nextPlayerId,
       isDisplayMode: session.isDisplayMode,
       lastPongAt: Date.now(),
+      lastMovementInputAt: 0,
     };
     clients.add(activeClient);
     manager.markConnection(session, true);
     pushStateToSocket(activeClient);
     if (session.room.settings.gameMode === '3d') {
-      const snapshot = manager.getMovementSnapshot(session.room);
+      const snapshot = manager.getMovementSnapshot(session.room, Date.now(), {
+        playerId: nextPlayerId,
+        isDisplayMode: session.isDisplayMode,
+      });
       if (snapshot && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(snapshot));
       }
@@ -1318,6 +1341,25 @@ wss.on('connection', (ws, req) => {
         } else {
           ws.send(JSON.stringify({ type: 'pong', serverTime: Date.now() }));
         }
+      } else if (msg.type === 'movement:input') {
+        if (!activeClient || activeClient.isDisplayMode || !activeClient.playerId) return;
+        const parsed = movementInputSchema.safeParse(msg);
+        if (!parsed.success) return;
+        const now = Date.now();
+        // Always let zero-stop packets through immediately so key/touch release feels instant
+        const isStopPacket = parsed.data.dx === 0 && parsed.data.dz === 0;
+        if (!isStopPacket && now - activeClient.lastMovementInputAt < MOVEMENT_INPUT_MIN_INTERVAL_MS) {
+          return;
+        }
+        activeClient.lastMovementInputAt = now;
+        const room = manager.getRoomById(activeClient.roomId);
+        const player = room?.players.get(activeClient.playerId);
+        if (!room || !player || room.settings.gameMode !== '3d') return;
+        manager.submitMovementInput(
+          { room, player, isDisplayMode: false },
+          parsed.data,
+          now
+        );
       }
     } catch {
       // Ignore malformed client frames

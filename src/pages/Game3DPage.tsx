@@ -25,6 +25,10 @@ import {
   GothicManorCanvas,
   type MovementHandlerRegistrar,
 } from '../components/three/GothicManorCanvas.tsx';
+import { VirtualJoystick } from '../components/three/VirtualJoystick.tsx';
+import { LandscapeOrientationGate } from '../components/three/LandscapeOrientationGate.tsx';
+import { useHumanMovement, type SendMovementInputFn } from '../hooks/useHumanMovement.ts';
+import { isMovementAllowedInPhase } from '../../shared/manorMovement.ts';
 import { CinematicNarrator } from '../components/narrator/CinematicNarrator.tsx';
 import { PrivateRoleCard } from '../components/roles/PrivateRoleCard.tsx';
 import { NightActionPanel } from '../components/player/NightActionPanel.tsx';
@@ -97,6 +101,7 @@ export function Game3DPage({
   onSaveArchive,
   isSignedIn = false,
   registerMovementHandler,
+  onSendMovementInput,
 }: {
   state: ClientGameState;
   connectionStatus: ConnectionStatus;
@@ -121,6 +126,7 @@ export function Game3DPage({
   onSaveArchive?: () => Promise<boolean>;
   isSignedIn?: boolean;
   registerMovementHandler?: MovementHandlerRegistrar;
+  onSendMovementInput?: SendMovementInputFn;
 }) {
   const [mobileFocus, setMobileFocus] = useState<MobileDockFocus>('story');
   const [roleOverlayOpen, setRoleOverlayOpen] = useState(false);
@@ -165,6 +171,7 @@ export function Game3DPage({
     state.dayNumber,
     state.pause.isPaused,
     state.isDisplayMode,
+    state.self?.id,
     state.players,
   ]);
 
@@ -207,6 +214,18 @@ export function Game3DPage({
       onPhaseDeadlineExpired?.(expiredAt, state.phase);
     }
   );
+
+  const movementActive = Boolean(
+    !state.isDisplayMode &&
+      state.self &&
+      state.self.isAlive &&
+      !state.pause.isPaused &&
+      isMovementAllowedInPhase(state.phase)
+  );
+  const { setJoystickVector } = useHumanMovement({
+    enabled: movementActive,
+    onSendInput: onSendMovementInput,
+  });
 
   useEffect(() => {
     audioEngine.setMuted(muted);
@@ -420,6 +439,7 @@ export function Game3DPage({
           onStatusChange={setRendererStatus}
           registerMovementHandler={registerMovementHandler}
         />
+        <LandscapeOrientationGate />
 
         <div className="relative z-10 flex-1 flex flex-col pt-safe pb-safe px-safe py-4 md:p-8 lg:p-10 gap-5">
           <header className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b-2 border-[#3C3D48] bg-[#101217]/75 px-3 py-2.5 rounded-[2px]">
@@ -1290,6 +1310,8 @@ export function Game3DPage({
         onStatusChange={setRendererStatus}
         registerMovementHandler={registerMovementHandler}
       />
+      <LandscapeOrientationGate />
+      <VirtualJoystick active={movementActive} onMove={setJoystickVector} />
 
       <GameViewportShell
         transparentCanvas={true}

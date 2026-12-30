@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { AvatarId } from '../../shared/types.ts';
 import {
   normalizeAngleDelta,
+  type ActiveStage7BZone,
   type MovementActorState,
   type MovementPose,
   type MovementServerMessage,
@@ -214,6 +215,7 @@ export class CouncilCharacterManager {
 
   private readonly playerCloakMats = new Map<string, THREE.MeshStandardMaterial>();
   private shadowsEnabled = false;
+  private activeZone: ActiveStage7BZone = 'council';
 
   constructor(shadowsEnabled = false) {
     this.root.name = 'CouncilCharacters';
@@ -221,6 +223,24 @@ export class CouncilCharacterManager {
     this.avatarsRoot.name = 'CouncilAvatars';
     this.root.add(this.chairsRoot, this.avatarsRoot);
     this.shadowsEnabled = shadowsEnabled;
+  }
+
+  public setActiveZone(zone: ActiveStage7BZone): void {
+    this.activeZone = zone;
+    this.chairsRoot.visible = zone === 'council';
+    for (const rig of this.avatarRigs) {
+      rig.group.visible = zone === 'council' ? true : !rig.isEliminated;
+    }
+  }
+
+  public getActiveZone(): ActiveStage7BZone {
+    return this.activeZone;
+  }
+
+  public getAvatarPosition(playerId: string): { x: number; z: number } | null {
+    const rig = this.avatarRigById.get(playerId);
+    if (!rig || !rig.group.visible) return null;
+    return { x: rig.group.position.x, z: rig.group.position.z };
   }
 
   public setShadowsEnabled(enabled: boolean): void {
@@ -367,6 +387,8 @@ export class CouncilCharacterManager {
         continue;
       }
 
+      const groundY = this.activeZone === 'foyer' ? 0 : rig.seatY;
+
       if (dtSec > 0) {
         rig.group.position.x = THREE.MathUtils.damp(
           rig.group.position.x,
@@ -388,24 +410,28 @@ export class CouncilCharacterManager {
         rig.targetX - rig.group.position.x,
         rig.targetZ - rig.group.position.z
       );
-      const isMoving = rig.pose === 'walking' || distToTarget > 0.06;
-      const effectivePose: MovementPose = isMoving ? 'walking' : rig.pose;
+      const isMoving =
+        (rig.pose === 'walking' && rig.speed > 0.08) || distToTarget > 0.08;
+      const effectivePose: MovementPose = isMoving
+        ? 'walking'
+        : this.activeZone === 'foyer'
+          ? 'standing'
+          : rig.pose;
 
       if (effectivePose === 'walking') {
-        const strideSpeed = Math.max(0.5, Math.min(2.6, rig.speed || 1.35));
-        rig.walkPhase += dtSec * (4.8 * strideSpeed);
-        const swing = Math.sin(rig.walkPhase) * 0.28 * Math.min(1, strideSpeed / 1.35);
+        const strideSpeed = Math.max(0.5, Math.min(2.8, rig.speed || 1.4));
+        rig.walkPhase += dtSec * (4.6 * strideSpeed);
+        const swing = Math.sin(rig.walkPhase) * 0.28 * Math.min(1, strideSpeed / 1.4);
         this.applyPoseGeometry(rig, 'walking', swing);
-        // Subtle vertical step bob grounded flush on dais surface
-        rig.group.position.y = rig.seatY + Math.abs(Math.sin(rig.walkPhase)) * 0.025;
+        rig.group.position.y = groundY + Math.abs(Math.sin(rig.walkPhase)) * 0.025;
       } else if (effectivePose === 'standing') {
         rig.walkPhase = 0;
         this.applyPoseGeometry(rig, 'standing', 0);
-        rig.group.position.y = rig.seatY;
+        rig.group.position.y = groundY;
       } else {
         rig.walkPhase = 0;
         this.applyPoseGeometry(rig, 'seated', 0);
-        rig.group.position.y = rig.seatY;
+        rig.group.position.y = groundY;
       }
 
       // Subtle public-only idle head breathing (never leaks roles or actions)
@@ -436,6 +462,11 @@ export class CouncilCharacterManager {
       return;
     }
 
+    // Ignore updates belonging to the opposite zone so stale packets never jump across scenes
+    if (actor.zone !== this.activeZone) {
+      return;
+    }
+
     rig.targetX = actor.x;
     rig.targetZ = actor.z;
     rig.targetYaw = actor.yaw;
@@ -448,10 +479,16 @@ export class CouncilCharacterManager {
   }
 
   private snapRigToTarget(rig: AvatarRig): void {
-    rig.group.position.set(rig.targetX, rig.seatY, rig.targetZ);
+    const groundY = this.activeZone === 'foyer' ? 0 : rig.seatY;
+    rig.group.position.set(rig.targetX, groundY, rig.targetZ);
     rig.group.rotation.y = rig.targetYaw;
     rig.walkPhase = 0;
-    this.applyPoseGeometry(rig, rig.isEliminated ? 'seated' : rig.pose, 0);
+    const pose: MovementPose = rig.isEliminated
+      ? 'seated'
+      : this.activeZone === 'foyer' && rig.pose === 'seated'
+        ? 'standing'
+        : rig.pose;
+    this.applyPoseGeometry(rig, pose, 0);
   }
 
   private applyPoseGeometry(rig: AvatarRig, pose: MovementPose, swing: number): void {

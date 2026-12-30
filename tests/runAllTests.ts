@@ -3059,6 +3059,8 @@ registerStage6cBotIntelligenceTests(test);
 registerStage6dBotMovementTests(test);
 import { registerStage6eFinalBotIntegrationTests } from './stage6eFinalBotIntegration.test.ts';
 registerStage6eFinalBotIntegrationTests(test);
+import { registerStage7bMultiZoneMovementTests } from './stage7bMultiZoneMovement.test.ts';
+registerStage7bMultiZoneMovementTests(test);
 
 (async () => {
   for (const item of queue) {

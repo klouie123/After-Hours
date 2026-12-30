@@ -38,7 +38,11 @@ import {
   normalizeBotPersonality,
   pickNextBotName,
 } from '../shared/botConfig.ts';
-import type { MovementServerMessage, MovementSnapshotMessage } from '../shared/manorMovement.ts';
+import type {
+  MovementInputMessage,
+  MovementServerMessage,
+  MovementSnapshotMessage,
+} from '../shared/manorMovement.ts';
 import { MovementManager } from './movementManager.ts';
 import { buildBotObservation } from './bots/botObservation.ts';
 import {
@@ -382,10 +386,38 @@ export class AfterHoursGameManager {
     return this.movementManager;
   }
 
-  public getMovementSnapshot(room: ServerRoom, now = Date.now()): MovementSnapshotMessage | null {
+  public getMovementSnapshot(
+    room: ServerRoom,
+    now = Date.now(),
+    viewer?: { playerId: string | null; isDisplayMode: boolean }
+  ): MovementSnapshotMessage | null {
     if (room.settings.gameMode !== '3d' || !this.roomsById.has(room.id)) return null;
     this.lastMovementPhaseByRoom.set(room.id, room.phase);
-    return this.movementManager.buildSnapshot(room, now);
+    return this.movementManager.buildSnapshot(room, now, viewer);
+  }
+
+  public filterMovementMessageForViewer(
+    room: ServerRoom,
+    message: MovementServerMessage,
+    viewerPlayerId: string | null,
+    isDisplayMode: boolean
+  ): MovementServerMessage | null {
+    if (room.settings.gameMode !== '3d' || !this.roomsById.has(room.id)) return null;
+    return this.movementManager.filterMessageForViewer(room, message, viewerPlayerId, isDisplayMode);
+  }
+
+  public submitMovementInput(
+    session: AuthSession,
+    input: Partial<MovementInputMessage> & Record<string, unknown>,
+    now = Date.now()
+  ): { ok: true } | { ok: false; reason: string } {
+    if (session.isDisplayMode || !session.player) {
+      return { ok: false, reason: 'Display sockets cannot submit movement input.' };
+    }
+    if (session.room.settings.gameMode !== '3d' || !this.roomsById.has(session.room.id)) {
+      return { ok: false, reason: 'Movement is disabled for this room.' };
+    }
+    return this.movementManager.applyHumanInput(session.room, session.player.id, input, now);
   }
 
   private emitMovement(roomId: string, message: MovementServerMessage | null): void {

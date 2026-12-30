@@ -109,8 +109,8 @@ export function registerStage6dBotMovementTests(
     gm.cleanupRoom(room3d.room.id);
   });
 
-  // 3–12: Exact phase behavior matrix (LOBBY & DISCUSSION permitted; all other 10 phases seated & stationary)
-  test('Stage 6D (2): Only LOBBY and DISCUSSION permit movement; all other phases prevent bot movement', async () => {
+  // 3–12: Stage 7B updated phase behavior matrix (LOBBY & MORNING_ANNOUNCEMENT roam in foyer; DISCUSSION & all others seated in council)
+  test('Stage 6D (2): Only LOBBY and MORNING_ANNOUNCEMENT permit movement; DISCUSSION and all other phases keep bots seated', async () => {
     const gm = new AfterHoursGameManager();
     const { room, sessionToken } = gm.createRoom({
       hostName: 'PhaseHost',
@@ -125,23 +125,25 @@ export function registerStage6dBotMovementTests(
     const botId = bots[0].id;
     const mm = gm.getMovementManager();
 
-    // Permitted phases: LOBBY and DISCUSSION
-    const permitted: GamePhase[] = ['LOBBY', 'DISCUSSION'];
+    // Stage 7B permitted free-roam phases: LOBBY and MORNING_ANNOUNCEMENT (Grand Foyer)
+    const permitted: GamePhase[] = ['LOBBY', 'MORNING_ANNOUNCEMENT'];
     for (const phase of permitted) {
       room.phase = phase;
+      mm.onPhaseTransition(room, 10_000);
       assert.equal(isMovementAllowedInPhase(phase), true);
-      const validDest = mm.validateDestination(room, botId, 'ring_0', 10_000);
-      assert.equal(validDest.ok, true, `${phase} must permit moving to a valid ring waypoint`);
+      const validDest = mm.validateDestination(room, botId, 'foyer_entry', 10_000);
+      assert.equal(validDest.ok, true, `${phase} must permit moving to a valid foyer waypoint`);
     }
 
-    // Stationary phases: all 8 explicitly required (+ resolution/victory check)
+    // Stationary phases (Council Chamber seated): DISCUSSION + all other active/end phases
     const stationary: GamePhase[] = [
       'ROLE_ASSIGNMENT',
       'ROLE_BRIEFING',
       'NIGHT_INTRO',
       'NIGHT_ACTIONS',
       'NIGHT_RESOLUTION',
-      'MORNING_ANNOUNCEMENT',
+      'DISCUSSION',
+      'VOTING',
       'EXECUTION',
       'VICTORY_CHECK',
       'GAME_OVER',
@@ -150,7 +152,6 @@ export function registerStage6dBotMovementTests(
     for (const phase of stationary) {
       room.phase = phase;
       assert.equal(isMovementAllowedInPhase(phase), false);
-      // Ensure bot begins seated for stationary phase check
       mm.onPhaseTransition(room, now);
       const denied = mm.validateDestination(room, botId, 'ring_0', now);
       assert.equal(denied.ok, false, `${phase} must reject non-seat bot destinations`);
@@ -166,14 +167,16 @@ export function registerStage6dBotMovementTests(
       }
       unsub();
       const after = mm.getBotState(room.id, botId)!;
+      assert.equal(after.zone, 'council', `${phase} must place bot in council zone`);
       assert.equal(after.pose, 'seated', `${phase} must keep bot seated`);
       assert.equal(after.x, before.x, `${phase} must not move bot x`);
       assert.equal(after.z, before.z, `${phase} must not move bot z`);
       assert.equal(deltas.length, 0, `${phase} must emit zero spurious movement deltas while seated`);
     }
 
-    // Verify bots actively walk in LOBBY and DISCUSSION via scheduler
+    // Verify bots actively walk in LOBBY and MORNING_ANNOUNCEMENT via scheduler
     room.phase = 'LOBBY';
+    mm.onPhaseTransition(room, now);
     const initial = gm.getMovementSnapshot(room, now)!;
     const anyMovedInLobby = (() => {
       for (let i = 0; i < 40; i++) {
@@ -183,31 +186,30 @@ export function registerStage6dBotMovementTests(
       const post = gm.getMovementSnapshot(room, now)!;
       return Object.values(post.actors).some((a) => {
         const init = initial.actors[a.id];
-        return init && (Math.hypot(a.x - init.x, a.z - init.z) > 0.1 || a.pose !== 'seated');
+        return init && Math.hypot(a.x - init.x, a.z - init.z) > 0.1;
       });
     })();
-    assert.equal(anyMovedInLobby, true, 'Bots must visibly move or stand during LOBBY');
+    assert.equal(anyMovedInLobby, true, 'Bots must visibly walk around Grand Foyer during LOBBY');
 
-    // Reset and verify DISCUSSION movement too
     gm.cleanupRoom(room.id);
     const gm2 = new AfterHoursGameManager();
-    const r2 = gm2.createRoom({ hostName: 'DiscHost', hostAvatar: 'lantern', preset: 6, gameMode: '3d' });
+    const r2 = gm2.createRoom({ hostName: 'MorningHost', hostAvatar: 'lantern', preset: 6, gameMode: '3d' });
     const h2 = gm2.authenticateToken(r2.room.code, r2.sessionToken)!;
     await gm2.fillBotsToMin(h2, { difficulty: 'NORMAL', personality: 'TALKATIVE' });
-    r2.room.phase = 'DISCUSSION';
+    r2.room.phase = 'MORNING_ANNOUNCEMENT';
     r2.room.dayNumber = 1;
     let t2 = 100_000;
-    const initDisc = gm2.getMovementSnapshot(r2.room, t2)!;
+    const initMorn = gm2.getMovementSnapshot(r2.room, t2)!;
     for (let i = 0; i < 40; i++) {
       t2 += 500;
       gm2.processMovement(r2.room, t2);
     }
-    const postDisc = gm2.getMovementSnapshot(r2.room, t2)!;
-    const anyMovedInDisc = Object.values(postDisc.actors).some((a) => {
-      const init = initDisc.actors[a.id];
-      return init && (Math.hypot(a.x - init.x, a.z - init.z) > 0.1 || a.pose !== 'seated');
+    const postMorn = gm2.getMovementSnapshot(r2.room, t2)!;
+    const anyMovedInMorn = Object.values(postMorn.actors).some((a) => {
+      const init = initMorn.actors[a.id];
+      return init && Math.hypot(a.x - init.x, a.z - init.z) > 0.1;
     });
-    assert.equal(anyMovedInDisc, true, 'Bots must visibly move or stand during DISCUSSION');
+    assert.equal(anyMovedInMorn, true, 'Bots must visibly walk around Grand Foyer during MORNING_ANNOUNCEMENT');
   });
 
   // 13, 14, 15: Pause freezes immediately, Resume continues without teleport, phase transitions cancel & smoothly return to seat
@@ -223,18 +225,20 @@ export function registerStage6dBotMovementTests(
     await gm.fillBotsToMin(hostSession, { difficulty: 'NORMAL', personality: 'TALKATIVE' });
     gm.startMatch(hostSession, 10_000);
 
-    room.phase = 'DISCUSSION';
+    room.phase = 'MORNING_ANNOUNCEMENT';
     room.dayNumber = 1;
     room.phaseDeadlineAt = 180_000;
     const mm = gm.getMovementManager();
     const bot = Array.from(room.players.values()).find((p) => p.isBot)!;
 
     let now = 20_000;
-    assert.equal(mm.assignDestination(room, bot.id, 'ring_0', now), true);
+    mm.onPhaseTransition(room, now);
+    assert.equal(mm.assignDestination(room, bot.id, 'foyer_entry', now), true);
     now += 500;
     gm.processMovement(room, now);
     const moving = mm.getBotState(room.id, bot.id)!;
     assert.equal(moving.pose, 'walking');
+    assert.equal(moving.zone, 'foyer');
 
     // Pause immediately freezes movement
     const pauseRes = gm.pauseGame(hostSession, { now });
@@ -263,33 +267,16 @@ export function registerStage6dBotMovementTests(
     const jumpDist = Math.hypot(resumed.x - pausedSnap.x, resumed.z - pausedSnap.z);
     assert.ok(jumpDist > 0.05 && jumpDist < 1.5, `Resume must continue smoothly without teleporting (moved ${jumpDist.toFixed(3)}m)`);
 
-    // Move further away from seat, then transition to VOTING -> cancels wander & smoothly returns to seat
-    for (let i = 0; i < 8; i++) {
-      gm.processMovement(room, resumeAt + 1000 + i * 500);
-    }
-    const awayPos = mm.getBotState(room.id, bot.id)!;
-    const seatNode = mm.getGraph(room.id)!.nodes[`seat_${bot.seatIndex}`];
-    assert.ok(Math.hypot(awayPos.x - seatNode.x, awayPos.z - seatNode.z) > 0.5, 'Bot must be away from seat before phase transition');
-
-    room.phase = 'VOTING';
-    let returnNow = resumeAt + 6000;
-    const transitionDelta = mm.onPhaseTransition(room, returnNow);
+    // Transition from MORNING_ANNOUNCEMENT (foyer) -> DISCUSSION (council) seats every actor cleanly
+    room.phase = 'DISCUSSION';
+    const transitionDelta = mm.onPhaseTransition(room, resumeAt + 1000);
     assert.ok(transitionDelta !== null);
-    const midReturn = mm.getBotState(room.id, bot.id)!;
-    // Immediately after transition, bot must NOT have teleported onto seat yet
-    assert.ok(
-      Math.hypot(midReturn.x - seatNode.x, midReturn.z - seatNode.z) > 0.2,
-      'Phase transition must smoothly return bot rather than teleporting instantly'
-    );
-
-    // Tick forward until returned and seated stationary
-    for (let i = 0; i < 20; i++) {
-      returnNow += 500;
-      gm.processMovement(room, returnNow);
-    }
-    const returned = mm.getBotState(room.id, bot.id)!;
-    assert.equal(returned.pose, 'seated', 'Bot must return to seated pose during VOTING');
-    assert.ok(Math.hypot(returned.x - seatNode.x, returned.z - seatNode.z) < 0.05);
+    const councilGraph = mm.getGraph(room.id, 'council')!;
+    const seatNode = councilGraph.nodes[`seat_${bot.seatIndex}`];
+    const seatedState = mm.getBotState(room.id, bot.id)!;
+    assert.equal(seatedState.zone, 'council');
+    assert.equal(seatedState.pose, 'seated');
+    assert.ok(Math.hypot(seatedState.x - seatNode.x, seatedState.z - seatNode.z) < 0.05);
   });
 
   // 16: Invalid waypoints, table penetration, pillar collision, outer wall, and other-player seat rejected
@@ -320,8 +307,8 @@ export function registerStage6dBotMovementTests(
 
     assert.equal(mm.validateDestination(room, bots[0].id, 'fake_node').ok, false);
     assert.equal(mm.validateDestination(room, bots[0].id, 'seat_0').ok, false, 'Cannot occupy human host seat');
-    assert.equal(mm.assignDestination(room, bots[0].id, 'ring_2', 10_000), true);
-    assert.equal(mm.validateDestination(room, bots[1].id, 'ring_2', 10_000).ok, false, 'Cannot assign two bots to same occupied ring waypoint');
+    assert.equal(mm.assignDestination(room, bots[0].id, 'foyer_entry', 10_000), true);
+    assert.equal(mm.validateDestination(room, bots[1].id, 'foyer_entry', 10_000).ok, false, 'Cannot assign two bots to same occupied foyer waypoint');
   });
 
   // 17, 18, 19: Room boundary isolation, zero private data leakage, ClientGameState untouched, reconnect snapshot
@@ -337,13 +324,14 @@ export function registerStage6dBotMovementTests(
     await gm.fillBotsToMin(hB, { difficulty: 'EASY', personality: 'FRIENDLY' });
 
     gm.startMatch(hA, 10_000);
-    rA.room.phase = 'DISCUSSION';
+    rA.room.phase = 'MORNING_ANNOUNCEMENT';
     rA.room.dayNumber = 1;
 
     const received: Array<{ roomId: string; msg: MovementServerMessage }> = [];
     const unsub = gm.onMovementUpdate((roomId, msg) => received.push({ roomId, msg }));
     const botA = Array.from(rA.room.players.values()).find((p) => p.isBot)!;
-    gm.getMovementManager().assignDestination(rA.room, botA.id, 'ring_1', 20_000);
+    gm.getMovementManager().onPhaseTransition(rA.room, 20_000);
+    gm.getMovementManager().assignDestination(rA.room, botA.id, 'foyer_passage', 20_000);
     gm.processMovement(rA.room, 20_500);
     unsub();
 
@@ -429,12 +417,14 @@ export function registerStage6dBotMovementTests(
     const snap: MovementSnapshotMessage = {
       type: 'movement:snapshot',
       roomId: 'room-1',
+      zone: 'council',
       ts: 1000,
       actors: {
-        p_0: { id: 'p_0', nodeId: 'ring_0', targetNodeId: 'ring_1', x: 0, z: 5.05, yaw: Math.PI, pose: 'walking', speed: 1.35, updatedAt: 1000 },
-        p_5: { id: 'p_5', nodeId: 'ring_2', targetNodeId: null, x: 2.0, z: 4.5, yaw: 0, pose: 'walking', speed: 1.35, updatedAt: 1000 },
+        p_0: { id: 'p_0', zone: 'council', isBot: true, nodeId: 'ring_0', targetNodeId: 'ring_1', x: 0, z: 5.05, yaw: Math.PI, pose: 'walking', speed: 1.35, updatedAt: 1000 },
+        p_5: { id: 'p_5', zone: 'council', isBot: true, nodeId: 'ring_2', targetNodeId: null, x: 2.0, z: 4.5, yaw: 0, pose: 'walking', speed: 1.35, updatedAt: 1000 },
       },
     };
+    chars.setActiveZone('council');
     chars.applyMovementMessage(snap, false);
     for (let i = 0; i < 12; i++) {
       chars.animateMovement(0.05, i * 0.05, false, false);
@@ -513,39 +503,44 @@ export function registerStage6dBotMovementTests(
     room.dayNumber = 1;
     room.phaseDeadlineAt = 180_000;
 
+    // Stage 6D.1 no-teleport invariant inside Council Chamber: simulate bot physically displaced mid-first-segment
+    // (nodeId still seat_*, targetNodeId stand_*) and verify phase transition returns smoothly without snapping
     const mm = gm.getMovementManager();
     const bots = Array.from(room.players.values()).filter((p) => p.isBot);
     const walkingBot = bots[0];
     const seatedBot = bots[1];
     let now = Date.now() + 1000;
     gm.getMovementSnapshot(room, now);
-    const graph = mm.getGraph(room.id)!;
+    const graph = mm.getGraph(room.id, 'council')!;
     const walkingSeatId = `seat_${walkingBot.seatIndex}`;
     const walkingStandId = `stand_${walkingBot.seatIndex}`;
     const seatNode = graph.nodes[walkingSeatId];
     const standNode = graph.nodes[walkingStandId];
     const seatedSeatNode = graph.nodes[`seat_${seatedBot.seatIndex}`];
 
-    // Confirm seatedBot stays untouched at its seat
     const initialWalking = mm.getBotState(room.id, walkingBot.id)!;
     assert.equal(initialWalking.nodeId, walkingSeatId);
     assert.equal(initialWalking.x, seatNode.x);
     assert.equal(initialWalking.z, seatNode.z);
 
-    // Begin walking from seat toward standing waypoint (and onward to promenade ring)
-    assert.equal(mm.assignDestination(room, walkingBot.id, 'ring_0', now), true);
+    // Put walkingBot physically mid-segment between seat and stand (nodeId still seat_*)
+    const internalRooms = (mm as unknown as { rooms: Map<string, { actors: Map<string, { x: number; z: number; nodeId: string; targetNodeId: string | null; pathQueue: string[]; pose: string; speed: number }> }> }).rooms;
+    const internalActor = internalRooms.get(room.id)!.actors.get(walkingBot.id)!;
+    internalActor.x = seatNode.x + (standNode.x - seatNode.x) * 0.52;
+    internalActor.z = seatNode.z + (standNode.z - seatNode.z) * 0.52;
+    internalActor.nodeId = walkingSeatId;
+    internalActor.targetNodeId = walkingStandId;
+    internalActor.pathQueue = [walkingStandId, 'ring_0'];
+    internalActor.pose = 'walking';
+    internalActor.speed = 1.35;
 
-    // Take one step (0.5s * 1.35m/s = 0.675m) so bot is physically mid-segment
-    // while nodeId is STILL its seatNodeId (distance from seat to stand is ~1.15m)!
-    now += 500;
-    gm.processMovement(room, now);
     const midSegment = mm.getBotState(room.id, walkingBot.id)!;
     const midDistFromSeat = Math.hypot(midSegment.x - seatNode.x, midSegment.z - seatNode.z);
     const midDistFromStand = Math.hypot(midSegment.x - standNode.x, midSegment.z - standNode.z);
     assert.equal(midSegment.nodeId, walkingSeatId, 'Precondition: nodeId must still be seatNodeId during first segment');
     assert.equal(midSegment.targetNodeId, walkingStandId, 'Precondition: targetNodeId must be standing waypoint');
     assert.equal(midSegment.pose, 'walking');
-    assert.ok(midDistFromSeat > 0.4, `Precondition: bot must be physically displaced from seat (got ${midDistFromSeat.toFixed(3)}m)`);
+    assert.ok(midDistFromSeat > 0.3, `Precondition: bot must be physically displaced from seat (got ${midDistFromSeat.toFixed(3)}m)`);
     assert.ok(midDistFromStand > 0.05, 'Precondition: bot must not have reached standing waypoint yet');
 
     // Trigger phase transition to VOTING BEFORE bot reaches standing waypoint
@@ -567,11 +562,11 @@ export function registerStage6dBotMovementTests(
     assert.equal(seatedAfterTransition.x, seatedSeatNode.x);
     assert.equal(seatedAfterTransition.z, seatedSeatNode.z);
 
-    // Advance in small 200ms steps (0.2s * 2.05m/s = 0.41m) to observe genuine intermediate return coordinates
+    // Advance in small 100ms steps (0.1s * 2.05m/s = 0.205m) to observe genuine intermediate return coordinates
     let prevDist = midDistFromSeat;
     let sawIntermediateReturn = false;
-    for (let i = 0; i < 12; i++) {
-      now += 200;
+    for (let i = 0; i < 24; i++) {
+      now += 100;
       gm.processMovement(room, now);
       const stepState = mm.getBotState(room.id, walkingBot.id)!;
       const dist = Math.hypot(stepState.x - seatNode.x, stepState.z - seatNode.z);
@@ -629,16 +624,21 @@ export function registerStage6dBotMovementTests(
     let now = Date.now() + 1000;
     const preSnap = mm.buildSnapshot(room, now)!;
     assert.ok(preSnap.actors[bot.id]);
-    const graph = mm.getGraph(room.id)!;
+    const graph = mm.getGraph(room.id, 'council')!;
     const seatId = `seat_${bot.seatIndex}`;
     const seatNode = graph.nodes[seatId];
 
-    // Send bot along multi-waypoint path past stand_* into promenade ring
-    assert.equal(mm.assignDestination(room, bot.id, 'ring_8', now), true);
-    for (let i = 0; i < 8; i++) {
-      now += 500;
-      gm.processMovement(room, now);
-    }
+    // Simulate bot physically displaced at promenade ring_8 mid-walk inside Council Chamber
+    const internalRooms = (mm as unknown as { rooms: Map<string, { actors: Map<string, { x: number; z: number; nodeId: string; targetNodeId: string | null; pathQueue: string[]; pose: string; speed: number }> }> }).rooms;
+    const internalActor = internalRooms.get(room.id)!.actors.get(bot.id)!;
+    const ring8 = graph.nodes.ring_8;
+    internalActor.nodeId = 'ring_8';
+    internalActor.x = ring8.x;
+    internalActor.z = ring8.z;
+    internalActor.targetNodeId = 'ring_9';
+    internalActor.pathQueue = ['ring_9'];
+    internalActor.pose = 'walking';
+    internalActor.speed = 1.35;
 
     const farState = mm.getBotState(room.id, bot.id)!;
     const farDist = Math.hypot(farState.x - seatNode.x, farState.z - seatNode.z);

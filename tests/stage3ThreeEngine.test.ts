@@ -444,13 +444,13 @@ export function registerStage3ThreeEngineTests(test: TestFn): void {
     assert.equal(host.canvasAttrs.get('aria-hidden'), 'true');
     assert.equal(host.metrics().lastWidth, 1280);
     assert.equal(host.metrics().lastHeight, 720);
-    assert.equal(engine.camera.fov, 40);
+    assert.equal(engine.camera.fov, 46);
 
     // Switch to mobile portrait viewport -> quality adapts & FOV widens cleanly
     currentSize = { width: 390, height: 844 };
     engine.handleResize();
     assert.equal(engine.getQualityProfile().tier, 'mobile_conservative');
-    assert.equal(engine.camera.fov, 50);
+    assert.equal(engine.camera.fov, 54);
     assert.equal(host.metrics().lastWidth, 390);
     assert.equal(host.metrics().lastHeight, 844);
 

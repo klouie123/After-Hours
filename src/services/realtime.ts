@@ -1,5 +1,8 @@
 import type { ClientGameState } from '../../shared/types.ts';
-import type { MovementServerMessage } from '../../shared/manorMovement.ts';
+import type {
+  MovementInputMessage,
+  MovementServerMessage,
+} from '../../shared/manorMovement.ts';
 import { getMemorySessionToken } from './gameApi.ts';
 import { buildWsUrl } from './apiConfig.ts';
 
@@ -9,6 +12,7 @@ export interface RealtimeSubscription {
   close: () => void;
   reconnectNow: () => void;
   ensureConnected: () => void;
+  sendMovementInput: (input: MovementInputMessage) => void;
 }
 
 const PING_INTERVAL_MS = 18_000;
@@ -298,6 +302,21 @@ export function subscribeToRoom(params: {
       if (closed) return;
       if (authFailed || !ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
         connect(true);
+      }
+    },
+    sendMovementInput: (input: MovementInputMessage) => {
+      if (closed || !ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'movement:input',
+            seq: input.seq,
+            dx: input.dx,
+            dz: input.dz,
+          })
+        );
+      } catch {
+        // Ignore transient write failures; reconnect handles recovery
       }
     },
     close: () => {

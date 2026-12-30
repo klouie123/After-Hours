@@ -328,3 +328,14 @@
 | Automated Tests / Lint / Build | **NOT RE-RUN (read-only docs turn)** | `VERIFIED` | Last verified code baseline remains Stage 6E (`237/237` suites, `tsc --noEmit` 0 errors, `npm run build` green, `CLEAN_2D_BUNDLE`) |
 | Real Device / Browser WebGL / Live Supabase QA | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7B without explicit human approval** |
 
+---
+
+## Stage 7B Multi-Zone Manor Foundation & Human Movement Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 245 test suites passed** | `VERIFIED` | Includes all prior suites + 8 Stage 7B suites (`tests/stage7bMultiZoneMovement.test.ts`), updated `stage3ThreeEngine.test.ts` FOV (`46`/`54`), `stage6dBotMovement.test.ts` (`100ms` step), and `stage6eFinalBotIntegration.test.ts` Tests 22–25 |
+| TypeScript & Applet Lint | `lint_applet` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `2.17s`, `server.js` `388.6kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-DTdXmYDZ.js` (`22.28 kB`), `Game3DPage-Dul8nZPj.js` (`39.53 kB`), `useHumanMovement-BPoNY8Iq.js` (`617.04 kB`); `index-Dvl8qDwd.js` (`1,099.69 kB`) |
+| 2D Entry Bundle Isolation | `grep -oE ... dist/assets/index-*.js` | **Clean (0 runtime symbols)** | `VERIFIED` | Zero `WebGLRenderer`/`PerspectiveCamera`/`proceduralFoyer`/`VirtualJoystick`/`LandscapeOrientationGate`/`FOYER_OBSTACLES`/`lightingChoreography`/`buildManorWaypointGraph`/`MOVEMENT_ALLOWED_PHASES`/`applyMovementMessage`; only Vite preload string `"assets/useHumanMovement-BPoNY8Iq.js"` |
+| Real-Device / GPU WebGL / Live Supabase QA | Android Chrome, iOS Safari, orientation lock, GPU visual framing, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7C without explicit human approval** |

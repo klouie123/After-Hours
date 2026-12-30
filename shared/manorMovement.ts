@@ -1,15 +1,45 @@
 import type { GamePhase } from './types.ts';
 
 /**
- * Pure, dependency-free 3D manor navigation graph and ephemeral movement protocol.
+ * Pure, dependency-free 3D manor navigation graph, multi-zone policy,
+ * Grand Foyer collision geometry, and ephemeral movement protocol.
  * - Zero Three.js or Node.js imports (safe for both server validation and lazy 3D client).
- * - Never imported at runtime by 2D pages or entry bundles.
+ * - Never imported at runtime by 2D pages or entry bundles (type-only imports allowed).
  * - Carries zero private roles, factions, targets, actions, or bot reasoning.
  */
 
 export type MovementPose = 'seated' | 'standing' | 'walking';
 
-export type WaypointKind = 'seat' | 'stand' | 'ring' | 'alcove';
+export type WaypointKind =
+  | 'seat'
+  | 'stand'
+  | 'ring'
+  | 'alcove'
+  | 'foyer_center'
+  | 'foyer_lounge'
+  | 'foyer_stair'
+  | 'foyer_entry'
+  | 'foyer_passage';
+
+/**
+ * Authoritative zone membership for every 3D actor.
+ * Only `'foyer'` and `'council'` are active in Stage 7B.
+ * `'bedroom:<playerId>'` and `'ghost_realm'` are reserved and enforced
+ * by server-side authorization filtering for future stages.
+ */
+export type ManorZone = 'foyer' | 'council' | `bedroom:${string}` | 'ghost_realm';
+
+export type ActiveStage7BZone = 'foyer' | 'council';
+
+export interface FoyerRectObstacle {
+  id: string;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  /** Decorative height hint (also reused for procedural mesh consistency). */
+  height: number;
+}
 
 export interface ManorWaypointNode {
   id: string;
@@ -22,6 +52,7 @@ export interface ManorWaypointNode {
 }
 
 export interface ManorWaypointGraph {
+  zone: ActiveStage7BZone;
   playerCount: number;
   seatRadius: number;
   tableRadius: number;
@@ -37,6 +68,8 @@ export interface ManorWaypointGraph {
 
 export interface MovementActorState {
   id: string;
+  zone: ManorZone;
+  isBot?: boolean;
   nodeId: string;
   targetNodeId: string | null;
   x: number;
@@ -50,6 +83,7 @@ export interface MovementActorState {
 export interface MovementSnapshotMessage {
   type: 'movement:snapshot';
   roomId: string;
+  zone: ActiveStage7BZone;
   ts: number;
   actors: Record<string, MovementActorState>;
 }
@@ -63,16 +97,75 @@ export interface MovementDeltaMessage {
 
 export type MovementServerMessage = MovementSnapshotMessage | MovementDeltaMessage;
 
+/**
+ * Strictly bounded client-to-server movement INTENT frame.
+ * Clients NEVER send authoritative positions, zones, speeds, or player IDs.
+ */
+export interface MovementInputMessage {
+  type: 'movement:input';
+  seq: number;
+  dx: number;
+  dz: number;
+}
+
+/**
+ * Stage 7B free-roam phases: Grand Foyer exploration for living humans and bots.
+ * DISCUSSION seats all living participants in the Council Chamber.
+ */
 export const MOVEMENT_ALLOWED_PHASES: ReadonlySet<GamePhase> = new Set<GamePhase>([
   'LOBBY',
-  'DISCUSSION',
+  'MORNING_ANNOUNCEMENT',
 ]);
 
 export function isMovementAllowedInPhase(phase: GamePhase): boolean {
   return MOVEMENT_ALLOWED_PHASES.has(phase);
 }
 
-// Authoritative chamber constants matching src/3d/proceduralManor.ts & src/3d/councilCharacters.ts
+/**
+ * Maps every game phase to its authoritative Stage 7B active manor zone.
+ */
+export function getZoneForPhase(phase: GamePhase): ActiveStage7BZone {
+  return phase === 'LOBBY' || phase === 'MORNING_ANNOUNCEMENT' ? 'foyer' : 'council';
+}
+
+export function isRestrictedZone(zone: ManorZone): boolean {
+  return zone === 'ghost_realm' || zone.startsWith('bedroom:');
+}
+
+export function isActiveStage7BZone(zone: string): zone is ActiveStage7BZone {
+  return zone === 'foyer' || zone === 'council';
+}
+
+/**
+ * Server-side authorization gate determining whether a given viewer socket may
+ * receive movement coordinates for an actor currently residing in `actorZone`.
+ *
+ * - Public zones (`'foyer'`, `'council'`) are visible to authenticated room clients.
+ * - `'bedroom:<ownerId>'` is strictly private to `ownerId` only (never shared displays or others).
+ * - `'ghost_realm'` is strictly private to eliminated players (never living players or shared displays).
+ */
+export function canViewerObserveActor(
+  viewerPlayerId: string | null,
+  isViewerAlive: boolean,
+  isDisplayMode: boolean,
+  actorZone: ManorZone
+): boolean {
+  if (actorZone === 'foyer' || actorZone === 'council') {
+    return true;
+  }
+  if (actorZone === 'ghost_realm') {
+    if (isDisplayMode || !viewerPlayerId) return false;
+    return !isViewerAlive;
+  }
+  if (actorZone.startsWith('bedroom:')) {
+    if (isDisplayMode || !viewerPlayerId) return false;
+    const ownerId = actorZone.slice('bedroom:'.length);
+    return ownerId.length > 0 && ownerId === viewerPlayerId;
+  }
+  return false;
+}
+
+// --- Shared Council Chamber Constants (matching src/3d/proceduralManor.ts & councilCharacters.ts) ---
 export const MANOR_DAIS_RADIUS = 5.65;
 export const MANOR_PILLAR_RING_RADIUS = 8.3;
 export const MANOR_OUTER_WALL_RADIUS = 10.6;
@@ -82,6 +175,98 @@ export const MANOR_ALCOVE_RADIUS = 6.25;
 export const MANOR_MIN_ACTOR_SEPARATION = 0.85;
 export const MANOR_PILLAR_CLEARANCE_RADIUS = 0.92;
 export const MANOR_SEAT_CLEARANCE_RADIUS = 0.56;
+
+// --- Shared Grand Foyer Constants (1:1 single source of truth with src/3d/proceduralFoyer.ts) ---
+export const FOYER_HALF_WIDTH = 11.2;
+export const FOYER_HALF_DEPTH = 8.8;
+export const FOYER_ACTOR_RADIUS = 0.42;
+
+export const FOYER_WALKABLE_BOUNDS = {
+  minX: -FOYER_HALF_WIDTH + 0.95,
+  maxX: FOYER_HALF_WIDTH - 0.95,
+  minZ: -FOYER_HALF_DEPTH + 0.95,
+  maxZ: FOYER_HALF_DEPTH - 0.95,
+} as const;
+
+/**
+ * Authoritative solid obstacle footprints inside the Grand Foyer.
+ * `proceduralFoyer.ts` places matching geometry at these exact bounds.
+ */
+export const FOYER_OBSTACLES: readonly FoyerRectObstacle[] = [
+  // Grand central hearth & mantelpiece along the west wall
+  { id: 'fireplace', minX: -11.2, maxX: -9.05, minZ: -2.55, maxZ: 2.55, height: 4.1 },
+  // Flanking grand staircases on east and west corners rising toward upper gallery
+  { id: 'stair_west_north', minX: -10.8, maxX: -6.2, minZ: -8.6, maxZ: -5.4, height: 3.4 },
+  { id: 'stair_east_north', minX: 6.2, maxX: 10.8, minZ: -8.6, maxZ: -5.4, height: 3.4 },
+  // East reading lounge cabinet / credenza opposite the fireplace
+  { id: 'east_credenza', minX: 9.7, maxX: 11.1, minZ: -2.2, maxZ: 2.2, height: 1.5 },
+  // South entrance vestibule pilasters flanking massive double front doors
+  { id: 'entry_pillar_l', minX: -3.2, maxX: -2.2, minZ: 7.45, maxZ: 8.6, height: 6.5 },
+  { id: 'entry_pillar_r', minX: 2.2, maxX: 3.2, minZ: 7.45, maxZ: 8.6, height: 6.5 },
+  // Cozy lounge seating flanking the fireplace hearth (with wide center walkway!)
+  { id: 'sofa_north', minX: -7.1, maxX: -4.2, minZ: -3.3, maxZ: -2.15, height: 0.95 },
+  { id: 'sofa_south', minX: -7.1, maxX: -4.2, minZ: 2.15, maxZ: 3.3, height: 0.95 },
+  { id: 'coffee_table_west', minX: -6.55, maxX: -4.75, minZ: -0.75, maxZ: 0.75, height: 0.55 },
+  // East side sitting cluster
+  { id: 'sofa_east', minX: 5.5, maxX: 6.75, minZ: -1.75, maxZ: 1.75, height: 0.95 },
+  { id: 'coffee_table_east', minX: 3.9, maxX: 5.05, minZ: -0.95, maxZ: 0.95, height: 0.55 },
+  // Structural gothic columns flanking the central passage
+  { id: 'col_nw', minX: -3.15, maxX: -2.15, minZ: -5.3, maxZ: -4.3, height: 6.8 },
+  { id: 'col_ne', minX: 2.15, maxX: 3.15, minZ: -5.3, maxZ: -4.3, height: 6.8 },
+  { id: 'col_sw', minX: -3.15, maxX: -2.15, minZ: 3.7, maxZ: 4.7, height: 6.8 },
+  { id: 'col_se', minX: 2.15, maxX: 3.15, minZ: 3.7, maxZ: 4.7, height: 6.8 },
+];
+
+export const FOYER_WAYPOINTS: ReadonlyArray<{
+  id: string;
+  kind: WaypointKind;
+  x: number;
+  z: number;
+  yaw: number;
+  neighbors: string[];
+}> = [
+  { id: 'foyer_center', kind: 'foyer_center', x: 0, z: 0, yaw: Math.PI, neighbors: ['foyer_passage', 'foyer_entry', 'foyer_lounge_w', 'foyer_lounge_e', 'foyer_nw', 'foyer_ne'] },
+  { id: 'foyer_passage', kind: 'foyer_passage', x: 0, z: -5.6, yaw: Math.PI, neighbors: ['foyer_center', 'foyer_nw', 'foyer_ne'] },
+  { id: 'foyer_entry', kind: 'foyer_entry', x: 0, z: 5.8, yaw: Math.PI, neighbors: ['foyer_center', 'foyer_sw', 'foyer_se'] },
+  { id: 'foyer_nw', kind: 'foyer_stair', x: -4.6, z: -4.3, yaw: Math.PI * 0.75, neighbors: ['foyer_center', 'foyer_passage', 'foyer_hearth_n'] },
+  { id: 'foyer_ne', kind: 'foyer_stair', x: 4.6, z: -4.3, yaw: -Math.PI * 0.75, neighbors: ['foyer_center', 'foyer_passage', 'foyer_east_n'] },
+  { id: 'foyer_lounge_w', kind: 'foyer_lounge', x: -2.6, z: 0, yaw: -Math.PI / 2, neighbors: ['foyer_center', 'foyer_hearth_n', 'foyer_hearth_s', 'foyer_sw'] },
+  { id: 'foyer_hearth_n', kind: 'foyer_lounge', x: -8.0, z: -1.35, yaw: -Math.PI / 2, neighbors: ['foyer_nw', 'foyer_lounge_w', 'foyer_hearth_s'] },
+  { id: 'foyer_hearth_s', kind: 'foyer_lounge', x: -8.0, z: 1.35, yaw: -Math.PI / 2, neighbors: ['foyer_sw', 'foyer_lounge_w', 'foyer_hearth_n'] },
+  { id: 'foyer_sw', kind: 'foyer_entry', x: -5.4, z: 5.5, yaw: 0.4, neighbors: ['foyer_entry', 'foyer_lounge_w', 'foyer_hearth_s'] },
+  { id: 'foyer_lounge_e', kind: 'foyer_lounge', x: 2.5, z: 0, yaw: Math.PI / 2, neighbors: ['foyer_center', 'foyer_east_n', 'foyer_east_s', 'foyer_se'] },
+  { id: 'foyer_east_n', kind: 'foyer_lounge', x: 7.9, z: -2.8, yaw: -Math.PI / 2, neighbors: ['foyer_ne', 'foyer_lounge_e', 'foyer_east_s'] },
+  { id: 'foyer_east_s', kind: 'foyer_lounge', x: 7.9, z: 2.8, yaw: -Math.PI / 2, neighbors: ['foyer_se', 'foyer_lounge_e', 'foyer_east_n'] },
+  { id: 'foyer_se', kind: 'foyer_entry', x: 5.4, z: 5.5, yaw: -0.4, neighbors: ['foyer_entry', 'foyer_lounge_e', 'foyer_east_s'] },
+];
+
+// Deterministic collision-free spawn slots inside the Grand Foyer (supports up to 20 participants)
+const FOYER_SPAWN_RING: ReadonlyArray<{ x: number; z: number; yaw: number }> = [
+  { x: 0.0, z: 2.6, yaw: Math.PI },
+  { x: -1.4, z: 2.2, yaw: Math.PI * 0.9 },
+  { x: 1.4, z: 2.2, yaw: -Math.PI * 0.9 },
+  { x: -2.4, z: 0.9, yaw: Math.PI * 0.7 },
+  { x: 2.4, z: 0.9, yaw: -Math.PI * 0.7 },
+  { x: 0.0, z: 0.5, yaw: Math.PI },
+  { x: -1.5, z: -1.2, yaw: Math.PI * 0.85 },
+  { x: 1.5, z: -1.2, yaw: -Math.PI * 0.85 },
+  { x: 0.0, z: -2.8, yaw: 0 },
+  { x: -3.2, z: -1.5, yaw: Math.PI * 0.55 },
+  { x: 3.0, z: -2.4, yaw: -Math.PI * 0.65 },
+  { x: -1.2, z: 4.3, yaw: Math.PI },
+  { x: 1.2, z: 4.3, yaw: Math.PI },
+  { x: -4.4, z: 4.8, yaw: 0.6 },
+  { x: 4.4, z: 4.8, yaw: -0.6 },
+  { x: -4.4, z: -4.1, yaw: Math.PI * 0.6 },
+  { x: 4.4, z: -4.1, yaw: -Math.PI * 0.6 },
+  { x: -7.8, z: -0.1, yaw: -Math.PI / 2 },
+  { x: 7.8, z: -2.4, yaw: -Math.PI / 2 },
+  { x: 7.8, z: 2.4, yaw: -Math.PI / 2 },
+];
+
+export const HUMAN_MAX_SPEED_MPS = 2.75;
+export const HUMAN_ACCEL_MPS2 = 12.0;
+export const HUMAN_DECEL_MPS2 = 14.0;
 
 const ALCOVE_ANGLES: readonly number[] = [
   Math.PI * 0.625,
@@ -136,6 +321,130 @@ export function computeSeatSlotTransform(
   };
 }
 
+export function computeFoyerSpawnPosition(
+  slotIndex: number,
+  _playerCount: number
+): { x: number; z: number; yaw: number } {
+  const idx = ((slotIndex % FOYER_SPAWN_RING.length) + FOYER_SPAWN_RING.length) % FOYER_SPAWN_RING.length;
+  const slot = FOYER_SPAWN_RING[idx];
+  return {
+    x: roundCoord(slot.x),
+    z: roundCoord(slot.z),
+    yaw: roundCoord(slot.yaw),
+  };
+}
+
+/**
+ * Validates that a planar coordinate is strictly inside walkable Grand Foyer bounds
+ * and clears every fireplace, staircase, sofa, coffee table, and column footprint.
+ */
+export function isValidFoyerPosition(
+  x: number,
+  z: number,
+  radius = FOYER_ACTOR_RADIUS
+): boolean {
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+  if (
+    x < FOYER_WALKABLE_BOUNDS.minX ||
+    x > FOYER_WALKABLE_BOUNDS.maxX ||
+    z < FOYER_WALKABLE_BOUNDS.minZ ||
+    z > FOYER_WALKABLE_BOUNDS.maxZ
+  ) {
+    return false;
+  }
+
+  for (const obs of FOYER_OBSTACLES) {
+    if (
+      x > obs.minX - radius &&
+      x < obs.maxX + radius &&
+      z > obs.minZ - radius &&
+      z < obs.maxZ + radius
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Moves a human or bot smoothly inside the Grand Foyer with wall/furniture sliding.
+ * If the diagonal step collides, tries axis-aligned slides so movement feels crisp.
+ */
+export function clampAndSlideFoyerStep(
+  curX: number,
+  curZ: number,
+  targetX: number,
+  targetZ: number,
+  radius = FOYER_ACTOR_RADIUS
+): { x: number; z: number } {
+  const cx = clamp(targetX, FOYER_WALKABLE_BOUNDS.minX, FOYER_WALKABLE_BOUNDS.maxX);
+  const cz = clamp(targetZ, FOYER_WALKABLE_BOUNDS.minZ, FOYER_WALKABLE_BOUNDS.maxZ);
+
+  if (isValidFoyerPosition(cx, cz, radius)) {
+    return { x: cx, z: cz };
+  }
+  if (isValidFoyerPosition(cx, curZ, radius)) {
+    return { x: cx, z: curZ };
+  }
+  if (isValidFoyerPosition(curX, cz, radius)) {
+    return { x: curX, z: cz };
+  }
+  return { x: curX, z: curZ };
+}
+
+/**
+ * Responsive fixed cinematic camera framing for the Council Chamber.
+ * Guarantees all 6–20 participants and shoulders remain comfortably framed
+ * across desktop (16:9), tablet (4:3), and mobile landscape (667x375 / 844x390),
+ * with ZERO sway or player-relative drift.
+ */
+export interface CouncilCameraFraming {
+  fov: number;
+  x: number;
+  y: number;
+  z: number;
+  targetX: number;
+  targetY: number;
+  targetZ: number;
+  horizontalSpan: number;
+}
+
+export function computeCouncilCameraFraming(
+  playerCount: number,
+  aspect: number
+): CouncilCameraFraming {
+  const safeCount = Math.max(1, Math.min(20, playerCount));
+  const safeAspect = Number.isFinite(aspect) && aspect > 0.2 ? aspect : 16 / 9;
+  const seatRadius = computeManorSeatRadius(safeCount);
+  const isPortrait = safeAspect < 1;
+  const fov = isPortrait ? 52 : safeAspect < 1.45 ? 46 : 42;
+  const fovRad = (fov * Math.PI) / 180;
+  const hFovRad = 2 * Math.atan(Math.tan(fovRad / 2) * safeAspect);
+
+  // Horizontal radius encompassing furthest seated avatar shoulders + breathing room
+  const paddedRadius = seatRadius + 0.92;
+  // Minimum distance required so left/right seats stay inside horizontal frustum
+  const minHorizontalDist = paddedRadius / Math.max(0.25, Math.tan(hFovRad / 2)) + seatRadius * 0.35;
+  // Minimum distance so front/back seats fit inside vertical frustum
+  const minVerticalDist = (paddedRadius * 0.95) / Math.max(0.25, Math.tan(fovRad / 2));
+
+  const distance = clamp(Math.max(minHorizontalDist, minVerticalDist * 0.7, 8.1), 8.1, 13.8);
+  const elevationFactor = isPortrait ? 0.56 : safeAspect > 1.85 ? 0.49 : 0.52;
+  const y = clamp(distance * elevationFactor + (safeCount >= 16 ? 0.35 : 0), 4.65, 7.6);
+  const z = clamp(Math.sqrt(Math.max(16, distance * distance - y * y * 0.22)), 7.8, 12.6);
+
+  return {
+    fov,
+    x: 0,
+    y: roundCoord(y),
+    z: roundCoord(z),
+    targetX: 0,
+    targetY: 1.0,
+    targetZ: -0.25,
+    horizontalSpan: roundCoord(paddedRadius * 2),
+  };
+}
+
 function connectBidirectional(
   nodes: Record<string, ManorWaypointNode>,
   aId: string,
@@ -148,7 +457,7 @@ function connectBidirectional(
   if (!b.neighbors.includes(aId)) b.neighbors.push(aId);
 }
 
-function findNearestNodeId(
+export function findNearestWaypointId(
   nodes: Record<string, ManorWaypointNode>,
   candidateIds: readonly string[],
   x: number,
@@ -170,6 +479,51 @@ function findNearestNodeId(
   return bestId;
 }
 
+export function buildFoyerWaypointGraph(playerCount: number): ManorWaypointGraph {
+  const count = Math.max(1, Math.min(20, playerCount));
+  const nodes: Record<string, ManorWaypointNode> = {};
+  const ringNodeIds: string[] = [];
+  const alcoveNodeIds: string[] = [];
+
+  for (const wp of FOYER_WAYPOINTS) {
+    nodes[wp.id] = {
+      id: wp.id,
+      kind: wp.kind,
+      x: wp.x,
+      z: wp.z,
+      yaw: wp.yaw,
+      neighbors: [...wp.neighbors],
+    };
+    if (wp.kind === 'foyer_lounge' || wp.kind === 'foyer_center') {
+      ringNodeIds.push(wp.id);
+    } else {
+      alcoveNodeIds.push(wp.id);
+    }
+  }
+
+  // Ensure symmetric bidirectional edges
+  for (const wp of FOYER_WAYPOINTS) {
+    for (const nextId of wp.neighbors) {
+      connectBidirectional(nodes, wp.id, nextId);
+    }
+  }
+
+  return {
+    zone: 'foyer',
+    playerCount: count,
+    seatRadius: computeManorSeatRadius(count),
+    tableRadius: 0,
+    daisRadius: 0,
+    pillarRingRadius: 0,
+    outerWallRadius: Math.hypot(FOYER_HALF_WIDTH, FOYER_HALF_DEPTH),
+    nodes,
+    seatNodeIds: [],
+    standNodeIds: [],
+    ringNodeIds,
+    alcoveNodeIds,
+  };
+}
+
 export function buildManorWaypointGraph(playerCount: number): ManorWaypointGraph {
   const count = Math.max(1, Math.min(20, playerCount));
   const seatRadius = computeManorSeatRadius(count);
@@ -182,7 +536,6 @@ export function buildManorWaypointGraph(playerCount: number): ManorWaypointGraph
   const ringNodeIds: string[] = [];
   const alcoveNodeIds: string[] = [];
 
-  // 16 promenade ring nodes inside dais edge, clear of chairs and pillars
   for (let j = 0; j < MANOR_PROMENADE_RING_COUNT; j++) {
     const theta = (j / MANOR_PROMENADE_RING_COUNT) * Math.PI * 2;
     const x = roundCoord(Math.sin(theta) * MANOR_PROMENADE_RING_RADIUS);
@@ -202,7 +555,6 @@ export function buildManorWaypointGraph(playerCount: number): ManorWaypointGraph
     connectBidirectional(nodes, ringNodeIds[j], ringNodeIds[(j + 1) % ringNodeIds.length]);
   }
 
-  // 4 rear/flank alcove huddle nodes clear of pillars and south camera lane (i = 0)
   ALCOVE_ANGLES.forEach((theta, k) => {
     const x = roundCoord(Math.sin(theta) * MANOR_ALCOVE_RADIUS);
     const z = roundCoord(Math.cos(theta) * MANOR_ALCOVE_RADIUS);
@@ -216,11 +568,10 @@ export function buildManorWaypointGraph(playerCount: number): ManorWaypointGraph
       neighbors: [],
     };
     alcoveNodeIds.push(id);
-    const nearestRing = findNearestNodeId(nodes, ringNodeIds, x, z);
+    const nearestRing = findNearestWaypointId(nodes, ringNodeIds, x, z);
     if (nearestRing) connectBidirectional(nodes, id, nearestRing);
   });
 
-  // Per-slot seat + behind-chair standing waypoints matching computeCouncilSeatTransforms order
   const slotTotal = Math.max(count, 6);
   const baseAngleOffset = Math.PI / slotTotal;
   for (let i = 0; i < count; i++) {
@@ -254,11 +605,12 @@ export function buildManorWaypointGraph(playerCount: number): ManorWaypointGraph
     standNodeIds.push(standId);
 
     connectBidirectional(nodes, seatId, standId);
-    const nearestRing = findNearestNodeId(nodes, ringNodeIds, tx, tz);
+    const nearestRing = findNearestWaypointId(nodes, ringNodeIds, tx, tz);
     if (nearestRing) connectBidirectional(nodes, standId, nearestRing);
   }
 
   return {
+    zone: 'council',
     playerCount: count,
     seatRadius,
     tableRadius,
@@ -288,12 +640,14 @@ export function isValidManorPosition(
   options?: { allowSeatSlotIndex?: number }
 ): boolean {
   if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+  if (graph.zone === 'foyer') {
+    return isValidFoyerPosition(x, z);
+  }
 
   const r = Math.hypot(x, z);
   if (r > graph.outerWallRadius - 1.1) return false;
   if (r < graph.tableRadius + 0.12) return false;
 
-  // Check pillar plinth clearance (8 pillars around r = 8.3)
   for (let i = 0; i < 8; i++) {
     const angle = (i / 8) * Math.PI * 2;
     const px = Math.sin(angle) * graph.pillarRingRadius;
@@ -303,7 +657,6 @@ export function isValidManorPosition(
     }
   }
 
-  // Allow radial seat/stand transitions only for the actor's own seat; reject walking inside other chairs
   for (const seatId of graph.seatNodeIds) {
     const seatNode = graph.nodes[seatId];
     if (!seatNode) continue;
@@ -341,7 +694,6 @@ export function findShortestWaypointPath(
     const node = graph.nodes[cur];
     if (!node) continue;
 
-    // Sort neighbors deterministically so tie-breaks never fluctuate
     const neighbors = node.neighbors.slice().sort();
     for (const next of neighbors) {
       if (visited.has(next)) continue;
