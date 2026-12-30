@@ -853,6 +853,18 @@ export class AfterHoursAudioEngine {
     this.playTone(320, 0.16, 0.18, 'triangle');
   }
 
+  /** Heavy gothic entrance oak doors unlatching and swinging open during exile. */
+  public playDoorOpenCue(): void {
+    this.playTone(98, 0.42, 0.2, 'triangle');
+    this.scheduleTone(95, 130.81, 0.55, 0.14, 'sine');
+  }
+
+  /** Heavy gothic entrance oak doors booming shut after an exiled guest departs. */
+  public playDoorCloseCue(): void {
+    this.playTone(82.41, 0.55, 0.28, 'triangle');
+    this.scheduleTone(50, 61.74, 0.72, 0.22, 'sine');
+  }
+
   /** One-tap neutral chime so players can verify SFX & phone volume cleanly. */
   public playTestSfx(): void {
     this.unlock();

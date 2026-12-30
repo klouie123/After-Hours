@@ -40,6 +40,14 @@ export type ActiveSceneZone = 'foyer' | 'council' | 'bedroom';
  */
 export const NIGHT_ACTION_CUTOFF_MS = 10_000;
 
+/**
+ * Stage 7D ("The Manor's Judgment") authoritative 3D presentation timings.
+ * 2D rooms preserve existing `executionDurationSec` unchanged.
+ */
+export const VOTING_RESULTS_REVEAL_MS = 5_000;
+export const EXILE_CINEMATIC_MS = 10_000;
+export const EXILE_DOOR_EXIT_Z = 10.4;
+
 export interface FoyerRectObstacle {
   id: string;
   minX: number;
@@ -744,6 +752,8 @@ export function isValidManorPosition(
   if (r < graph.tableRadius + 0.12) return false;
 
   for (let i = 0; i < 8; i++) {
+    // North passage aisle (i === 4 at angle PI) stays clear between Council Chamber & Grand Foyer
+    if (i === 4) continue;
     const angle = (i / 8) * Math.PI * 2;
     const px = Math.sin(angle) * graph.pillarRingRadius;
     const pz = Math.cos(angle) * graph.pillarRingRadius;
@@ -945,3 +955,207 @@ export function clampAndSlideBedroomStep(
   }
   return { x: curX, z: curZ };
 }
+
+export interface ExileTimelineFrame {
+  progress: number;
+  zone: ActiveStage7BZone;
+  pose: MovementPose;
+  nodeId: string;
+  x: number;
+  z: number;
+  yaw: number;
+  speed: number;
+  passageDoorOpen: number;
+  frontDoorOpen: number;
+  exteriorFade: number;
+  inCutTransition: boolean;
+}
+
+function smoothstep01(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
+}
+
+function samplePolyline(
+  points: ReadonlyArray<{ x: number; z: number }>,
+  u: number
+): { x: number; z: number; yaw: number } {
+  if (points.length === 0) return { x: 0, z: 0, yaw: 0 };
+  if (points.length === 1) return { x: points[0].x, z: points[0].z, yaw: 0 };
+
+  const cumLengths: number[] = [0];
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    const len = Math.hypot(points[i].x - points[i - 1].x, points[i].z - points[i - 1].z);
+    total += len;
+    cumLengths.push(total);
+  }
+  if (total <= 1e-6) {
+    const last = points[points.length - 1];
+    return { x: last.x, z: last.z, yaw: 0 };
+  }
+
+  const targetDist = clamp(u, 0, 1) * total;
+  for (let i = 1; i < points.length; i++) {
+    const segStart = cumLengths[i - 1];
+    const segEnd = cumLengths[i];
+    if (targetDist <= segEnd || i === points.length - 1) {
+      const segLen = Math.max(1e-6, segEnd - segStart);
+      const frac = clamp((targetDist - segStart) / segLen, 0, 1);
+      const a = points[i - 1];
+      const b = points[i];
+      return {
+        x: roundCoord(a.x + (b.x - a.x) * frac),
+        z: roundCoord(a.z + (b.z - a.z) * frac),
+        yaw: roundCoord(computeDirectionYaw(b.x - a.x, b.z - a.z)),
+      };
+    }
+  }
+  const last = points[points.length - 1];
+  const prev = points[points.length - 2];
+  return {
+    x: last.x,
+    z: last.z,
+    yaw: roundCoord(computeDirectionYaw(last.x - prev.x, last.z - prev.z)),
+  };
+}
+
+/**
+ * Pure, deterministic evaluation of Stage 7D's 10-second Manor Exile cinematic.
+ * Shared identically by server MovementManager (non-teleporting sync + reconnect seek)
+ * and client 3D rendering (door hinges, character walk, cut transition, exterior mist fade).
+ */
+export function evaluateExileTimeline(
+  rawProgress: number,
+  seatIndex: number,
+  playerCount: number,
+  councilGraph?: ManorWaypointGraph
+): ExileTimelineFrame {
+  const progress = clamp(Number.isFinite(rawProgress) ? rawProgress : 0, 0, 1);
+  const graph = councilGraph ?? buildManorWaypointGraph(playerCount);
+  const safeCount = Math.max(1, graph.playerCount);
+  const safeSeatIndex = ((seatIndex % safeCount) + safeCount) % safeCount;
+  const seatId = `seat_${safeSeatIndex}`;
+  const seatNode = graph.nodes[seatId] ?? graph.nodes.seat_0;
+  const standId = `stand_${safeSeatIndex}`;
+  const standNode = graph.nodes[standId] ?? seatNode;
+
+  const pathIds = findShortestWaypointPath(graph, seatNode.id, 'ring_8');
+  const councilWaypoints: Array<{ x: number; z: number }> =
+    pathIds.length > 0
+      ? pathIds.map((id) => ({ x: graph.nodes[id].x, z: graph.nodes[id].z }))
+      : [
+          { x: seatNode.x, z: seatNode.z },
+          { x: standNode.x, z: standNode.z },
+        ];
+  councilWaypoints.push({ x: 0, z: -9.85 });
+
+  const passageDoorOpen =
+    progress < 0.06
+      ? 0
+      : progress < 0.24
+        ? smoothstep01((progress - 0.06) / 0.18)
+        : 1;
+
+  const frontDoorOpen =
+    progress < 0.54
+      ? 0
+      : progress < 0.68
+        ? smoothstep01((progress - 0.54) / 0.14)
+        : progress < 0.88
+          ? 1
+          : progress < 0.98
+            ? 1 - smoothstep01((progress - 0.88) / 0.1)
+            : 0;
+
+  const exteriorFade =
+    progress < 0.76
+      ? 0
+      : progress < 0.88
+        ? smoothstep01((progress - 0.76) / 0.12)
+        : 1;
+
+  const inCutTransition = progress >= 0.415 && progress < 0.445;
+
+  // Stage A (0.00 - 0.12): Rise at council seat & turn toward promenade exit
+  if (progress <= 0.12) {
+    const turnAlpha = progress <= 0.05 ? 0 : smoothstep01((progress - 0.05) / 0.07);
+    const outYaw = computeDirectionYaw(standNode.x - seatNode.x, standNode.z - seatNode.z);
+    const yaw = roundCoord(seatNode.yaw + normalizeAngleDelta(outYaw - seatNode.yaw) * turnAlpha);
+    return {
+      progress,
+      zone: 'council',
+      pose: progress < 0.05 ? 'seated' : 'standing',
+      nodeId: seatNode.id,
+      x: seatNode.x,
+      z: seatNode.z,
+      yaw,
+      speed: 0,
+      passageDoorOpen,
+      frontDoorOpen: 0,
+      exteriorFade: 0,
+      inCutTransition: false,
+    };
+  }
+
+  // Stage B (0.12 - 0.42): Walk cleanly around perimeter promenade & north aisle through passage doors
+  if (progress < 0.42) {
+    const u = (progress - 0.12) / 0.3;
+    const sampled = samplePolyline(councilWaypoints, u);
+    const nearest =
+      findNearestWaypointId(graph.nodes, Object.keys(graph.nodes), sampled.x, sampled.z) ??
+      'ring_8';
+    return {
+      progress,
+      zone: 'council',
+      pose: 'walking',
+      nodeId: nearest,
+      x: sampled.x,
+      z: sampled.z,
+      yaw: sampled.yaw,
+      speed: 2.35,
+      passageDoorOpen,
+      frontDoorOpen: 0,
+      exteriorFade: 0,
+      inCutTransition,
+    };
+  }
+
+  // Stage C (0.42 - 0.88): Cut to Grand Foyer crimson runner & walk south through massive doors into midnight mist
+  if (progress < 0.88) {
+    const u = (progress - 0.42) / 0.46;
+    const startZ = -4.0;
+    const z = roundCoord(startZ + (EXILE_DOOR_EXIT_Z - startZ) * u);
+    return {
+      progress,
+      zone: 'foyer',
+      pose: 'walking',
+      nodeId: z < -2 ? 'foyer_passage' : z < 3 ? 'foyer_center' : 'foyer_entry',
+      x: 0,
+      z,
+      yaw: 0,
+      speed: 2.8,
+      passageDoorOpen: 1,
+      frontDoorOpen,
+      exteriorFade,
+      inCutTransition,
+    };
+  }
+
+  // Stage D (0.88 - 1.00): Avatar exited into exterior mist; massive front doors close shut
+  return {
+    progress,
+    zone: 'foyer',
+    pose: 'standing',
+    nodeId: 'foyer_entry',
+    x: 0,
+    z: EXILE_DOOR_EXIT_Z,
+    yaw: 0,
+    speed: 0,
+    passageDoorOpen: 1,
+    frontDoorOpen,
+    exteriorFade: 1,
+    inCutTransition: false,
+  };
+}
+

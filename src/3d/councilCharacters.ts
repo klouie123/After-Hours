@@ -109,11 +109,26 @@ export interface ChairRig {
   yaw: number;
 }
 
+export interface ExileCharacterOverride {
+  playerId: string;
+  zone: 'council' | 'foyer';
+  pose: MovementPose;
+  x: number;
+  z: number;
+  yaw: number;
+  speed: number;
+  exteriorFade: number;
+}
+
 export interface AvatarRig {
   group: THREE.Group;
   seatedPose: THREE.Group;
   standingPose: THREE.Group;
   headGroup: THREE.Group;
+  headMesh: THREE.Mesh | null;
+  cloakMeshes: THREE.Mesh[];
+  baseCloakMat: THREE.Material;
+  baseHeadMat: THREE.Material;
   leftLegPivot: THREE.Group;
   rightLegPivot: THREE.Group;
   leftArmPivot: THREE.Group;
@@ -217,6 +232,24 @@ export class CouncilCharacterManager {
   private readonly teaFlameGeo = new THREE.ConeGeometry(0.022, 0.06, 5);
 
   private readonly playerCloakMats = new Map<string, THREE.MeshStandardMaterial>();
+  private readonly exileFadeCloakMat = new THREE.MeshStandardMaterial({
+    color: 0x2c2e36,
+    roughness: 0.92,
+    metalness: 0.04,
+    flatShading: true,
+    transparent: true,
+    opacity: 1,
+  });
+  private readonly exileFadeHeadMat = new THREE.MeshStandardMaterial({
+    color: 0x565963,
+    roughness: 0.9,
+    metalness: 0.04,
+    flatShading: true,
+    transparent: true,
+    opacity: 1,
+  });
+  private exileOverride: ExileCharacterOverride | null = null;
+  private fadedExileRigId: string | null = null;
   private shadowsEnabled = false;
   private activeZone: ActiveSceneZone = 'council';
   private localPlayerId: string | null = null;
@@ -258,9 +291,73 @@ export class CouncilCharacterManager {
     }
   }
 
+  public setExileOverride(next: ExileCharacterOverride | null): void {
+    this.exileOverride = next;
+    const exileRig = next ? (this.avatarRigById.get(next.playerId) ?? null) : null;
+    this.syncExileFadeMaterial(exileRig, next?.exteriorFade ?? 0);
+    if (next && exileRig) {
+      const groundY = next.zone === 'foyer' ? 0 : exileRig.seatY;
+      exileRig.group.rotation.x = 0;
+      exileRig.group.rotation.z = 0;
+      exileRig.group.position.set(next.x, groundY, next.z);
+      exileRig.group.rotation.y = next.yaw;
+      exileRig.targetX = next.x;
+      exileRig.targetZ = next.z;
+      exileRig.targetYaw = next.yaw;
+      exileRig.pose = next.pose;
+      exileRig.speed = next.speed;
+      if (next.pose !== 'walking') {
+        this.applyPoseGeometry(exileRig, next.pose, 0);
+      }
+    }
+    this.refreshZoneVisibility();
+  }
+
+  private syncExileFadeMaterial(rig: AvatarRig | null, exteriorFade: number): void {
+    if (
+      this.fadedExileRigId &&
+      (!rig || rig.playerId !== this.fadedExileRigId || exteriorFade <= 0.01)
+    ) {
+      const prevRig = this.avatarRigById.get(this.fadedExileRigId);
+      if (prevRig) {
+        for (const m of prevRig.cloakMeshes) {
+          m.material = prevRig.baseCloakMat;
+        }
+        if (prevRig.headMesh) {
+          prevRig.headMesh.material = prevRig.baseHeadMat;
+        }
+      }
+      this.fadedExileRigId = null;
+    }
+
+    if (rig && exteriorFade > 0.01 && exteriorFade < 0.995) {
+      const opacity = Math.max(0, Math.min(1, 1 - exteriorFade));
+      const baseColor = (rig.baseCloakMat as THREE.MeshStandardMaterial).color;
+      if (baseColor) {
+        this.exileFadeCloakMat.color.copy(baseColor);
+      }
+      this.exileFadeCloakMat.opacity = opacity;
+      this.exileFadeHeadMat.opacity = opacity;
+      if (this.fadedExileRigId !== rig.playerId) {
+        for (const m of rig.cloakMeshes) {
+          m.material = this.exileFadeCloakMat;
+        }
+        if (rig.headMesh) {
+          rig.headMesh.material = this.exileFadeHeadMat;
+        }
+        this.fadedExileRigId = rig.playerId;
+      }
+    }
+  }
+
   private refreshZoneVisibility(): void {
     this.chairsRoot.visible = this.activeZone === 'council';
     for (const rig of this.avatarRigs) {
+      if (this.exileOverride && this.exileOverride.playerId === rig.playerId) {
+        rig.group.visible =
+          this.activeZone === this.exileOverride.zone && this.exileOverride.exteriorFade < 0.995;
+        continue;
+      }
       if (this.activeZone === 'council') {
         rig.group.visible = true;
       } else if (this.activeZone === 'foyer') {
@@ -430,6 +527,37 @@ export class CouncilCharacterManager {
     const yawLambda = 8.0;
 
     for (const rig of this.avatarRigs) {
+      const exile =
+        this.exileOverride && this.exileOverride.playerId === rig.playerId
+          ? this.exileOverride
+          : null;
+      if (exile) {
+        if (this.activeZone !== exile.zone || exile.exteriorFade >= 0.995) {
+          rig.group.visible = false;
+          continue;
+        }
+        rig.group.visible = true;
+        const groundY = exile.zone === 'foyer' ? 0 : rig.seatY;
+        rig.group.rotation.x = 0;
+        rig.group.rotation.z = 0;
+        rig.group.position.x = exile.x;
+        rig.group.position.z = exile.z;
+        rig.group.rotation.y = exile.yaw;
+        if (exile.pose === 'walking' && !reducedMotion) {
+          const strideSpeed = Math.max(0.8, Math.min(2.8, exile.speed || 2.2));
+          rig.walkPhase += dtSec * (4.6 * strideSpeed);
+          const swing = Math.sin(rig.walkPhase) * 0.28 * Math.min(1, strideSpeed / 1.4);
+          this.applyPoseGeometry(rig, 'walking', swing);
+          rig.group.position.y = groundY + Math.abs(Math.sin(rig.walkPhase)) * 0.025;
+        } else {
+          rig.walkPhase = 0;
+          this.applyPoseGeometry(rig, exile.pose, 0);
+          rig.group.position.y = groundY;
+        }
+        rig.headGroup.rotation.y = 0;
+        continue;
+      }
+
       if (rig.isEliminated) {
         // Eliminated players always stay seated and still at their chair
         rig.group.position.set(rig.seatX, rig.seatY, rig.seatZ);
@@ -668,6 +796,7 @@ export class CouncilCharacterManager {
     this.chairRigs = [];
     this.avatarRigs = [];
     this.avatarRigById.clear();
+    this.fadedExileRigId = null;
 
     ordered.forEach((player, idx) => {
       const seat = transforms[idx];
@@ -739,6 +868,7 @@ export class CouncilCharacterManager {
 
       const cloakMat = this.getOrCreateCloakMaterial(player);
       const headMat = player.isAlive ? this.headToneMat : this.headEliminatedMat;
+      const cloakMeshes: THREE.Mesh[] = [];
 
       // 2a. Seated Pose Group (preserves exact Stage 3 silhouette)
       const seatedPose = new THREE.Group();
@@ -748,16 +878,19 @@ export class CouncilCharacterManager {
       lap.position.set(0, 0.56, 0.14);
       lap.castShadow = this.shadowsEnabled;
       seatedPose.add(lap);
+      cloakMeshes.push(lap);
 
       const torso = new THREE.Mesh(this.torsoGeo, cloakMat);
       torso.position.set(0, 0.86, -0.02);
       torso.castShadow = this.shadowsEnabled;
       seatedPose.add(torso);
+      cloakMeshes.push(torso);
 
       const mantle = new THREE.Mesh(this.mantleGeo, cloakMat);
       mantle.position.set(0, 1.07, -0.02);
       mantle.castShadow = this.shadowsEnabled;
       seatedPose.add(mantle);
+      cloakMeshes.push(mantle);
 
       const clasp = new THREE.Mesh(this.claspGeo, this.brassMat);
       clasp.position.set(0, 1.06, 0.24);
@@ -769,6 +902,7 @@ export class CouncilCharacterManager {
         arm.rotation.x = 1.05;
         arm.rotation.z = side * -0.18;
         seatedPose.add(arm);
+        cloakMeshes.push(arm);
       }
 
       // 2b. Standing / Walking Pose Group (pivots grounded cleanly at y = 0)
@@ -780,16 +914,19 @@ export class CouncilCharacterManager {
       standTorso.position.set(0, 1.06, 0);
       standTorso.castShadow = this.shadowsEnabled;
       standingPose.add(standTorso);
+      cloakMeshes.push(standTorso);
 
       const standRobe = new THREE.Mesh(this.standRobeGeo, cloakMat);
       standRobe.position.set(0, 0.68, 0);
       standRobe.castShadow = this.shadowsEnabled;
       standingPose.add(standRobe);
+      cloakMeshes.push(standRobe);
 
       const standMantle = new THREE.Mesh(this.mantleGeo, cloakMat);
       standMantle.position.set(0, 1.27, 0);
       standMantle.castShadow = this.shadowsEnabled;
       standingPose.add(standMantle);
+      cloakMeshes.push(standMantle);
 
       const standClasp = new THREE.Mesh(this.claspGeo, this.brassMat);
       standClasp.position.set(0, 1.26, 0.24);
@@ -814,12 +951,14 @@ export class CouncilCharacterManager {
       const leftArm = new THREE.Mesh(this.armGeo, cloakMat);
       leftArm.position.set(0, -0.17, 0);
       leftArmPivot.add(leftArm);
+      cloakMeshes.push(leftArm);
 
       const rightArmPivot = new THREE.Group();
       rightArmPivot.position.set(0.25, 1.22, 0);
       const rightArm = new THREE.Mesh(this.armGeo, cloakMat);
       rightArm.position.set(0, -0.17, 0);
       rightArmPivot.add(rightArm);
+      cloakMeshes.push(rightArm);
 
       standingPose.add(leftLegPivot, rightLegPivot, leftArmPivot, rightArmPivot);
 
@@ -842,12 +981,14 @@ export class CouncilCharacterManager {
         hood.position.set(0, 0.14, -0.03);
         hood.rotation.x = -0.25;
         headGroup.add(hood);
+        cloakMeshes.push(hood);
       } else if (accessory === 'brim') {
         const brim = new THREE.Mesh(this.brimGeo, cloakMat);
         brim.position.set(0, 0.16, 0);
         const crown = new THREE.Mesh(this.hatCrownGeo, cloakMat);
         crown.position.set(0, 0.24, 0);
         headGroup.add(brim, crown);
+        cloakMeshes.push(brim, crown);
       } else if (accessory === 'crownlet') {
         const band = new THREE.Mesh(this.crownletGeo, this.brassMat);
         band.position.set(0, 0.18, 0);
@@ -856,6 +997,7 @@ export class CouncilCharacterManager {
         const cowl = new THREE.Mesh(this.cowlGeo, cloakMat);
         cowl.position.set(0, -0.04, 0);
         headGroup.add(cowl);
+        cloakMeshes.push(cowl);
       }
 
       avatarGroup.add(seatedPose, standingPose, headGroup);
@@ -866,6 +1008,10 @@ export class CouncilCharacterManager {
         seatedPose,
         standingPose,
         headGroup,
+        headMesh: head,
+        cloakMeshes,
+        baseCloakMat: cloakMat,
+        baseHeadMat: headMat,
         leftLegPivot,
         rightLegPivot,
         leftArmPivot,
@@ -904,6 +1050,8 @@ export class CouncilCharacterManager {
     this.avatarRigs = [];
     this.avatarRigById.clear();
     this.lastMovementByPlayerId.clear();
+    this.exileOverride = null;
+    this.fadedExileRigId = null;
 
     this.chairWoodMat.dispose();
     this.chairLeatherMat.dispose();
@@ -911,6 +1059,8 @@ export class CouncilCharacterManager {
     this.headToneMat.dispose();
     this.headEliminatedMat.dispose();
     this.eliminatedCloakMat.dispose();
+    this.exileFadeCloakMat.dispose();
+    this.exileFadeHeadMat.dispose();
     this.candleWaxMat.dispose();
     this.readyFlameMat.dispose();
     for (const mat of this.playerCloakMats.values()) {

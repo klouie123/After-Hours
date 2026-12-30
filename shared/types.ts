@@ -379,6 +379,19 @@ export interface VictorySummaryDTO {
   totalDays: number;
 }
 
+export type JudgmentStage = 'results' | 'exile';
+
+export interface JudgmentStateDTO {
+  eventId: string;
+  stage: JudgmentStage;
+  resultsStartedAt: number;
+  resultsEndsAt: number;
+  exileStartsAt: number | null;
+  exileEndsAt: number | null;
+  exileDurationMs: number;
+  exilePlayerId: string | null;
+}
+
 /** Client-safe view returned by GET /api/game/state and per-socket WS pushes */
 export interface ClientGameState {
   roomCode: string;
@@ -402,6 +415,8 @@ export interface ClientGameState {
   activePrompt: PrivateActionPrompt | null;
   privateEvents: PrivateEvent[];
   voteStatus: VoteStatusDTO | null;
+  /** Strictly public Stage 7D voting verdict & manor exile timeline state (3D rooms in EXECUTION) */
+  judgment?: JudgmentStateDTO | null;
   allowedChatChannels: ChatChannel[];
   chat: Record<ChatChannel, ChatMessageDTO[]>;
   victory: VictorySummaryDTO | null;

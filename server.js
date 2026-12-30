@@ -114,6 +114,9 @@ function pickNextBotName(existingNames) {
 
 // shared/manorMovement.ts
 var NIGHT_ACTION_CUTOFF_MS = 1e4;
+var VOTING_RESULTS_REVEAL_MS = 5e3;
+var EXILE_CINEMATIC_MS = 1e4;
+var EXILE_DOOR_EXIT_Z = 10.4;
 var MOVEMENT_ALLOWED_PHASES = /* @__PURE__ */ new Set([
   "LOBBY",
   "MORNING_ANNOUNCEMENT",
@@ -485,6 +488,7 @@ function isValidManorPosition(graph, x, z2, options) {
   if (r > graph.outerWallRadius - 1.1) return false;
   if (r < graph.tableRadius + 0.12) return false;
   for (let i = 0; i < 8; i++) {
+    if (i === 4) continue;
     const angle = i / 8 * Math.PI * 2;
     const px = Math.sin(angle) * graph.pillarRingRadius;
     const pz = Math.cos(angle) * graph.pillarRingRadius;
@@ -640,6 +644,139 @@ function clampAndSlideBedroomStep(curX, curZ, nextX, nextZ) {
   }
   return { x: curX, z: curZ };
 }
+function smoothstep01(t) {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
+}
+function samplePolyline(points, u) {
+  if (points.length === 0) return { x: 0, z: 0, yaw: 0 };
+  if (points.length === 1) return { x: points[0].x, z: points[0].z, yaw: 0 };
+  const cumLengths = [0];
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    const len = Math.hypot(points[i].x - points[i - 1].x, points[i].z - points[i - 1].z);
+    total += len;
+    cumLengths.push(total);
+  }
+  if (total <= 1e-6) {
+    const last2 = points[points.length - 1];
+    return { x: last2.x, z: last2.z, yaw: 0 };
+  }
+  const targetDist = clamp(u, 0, 1) * total;
+  for (let i = 1; i < points.length; i++) {
+    const segStart = cumLengths[i - 1];
+    const segEnd = cumLengths[i];
+    if (targetDist <= segEnd || i === points.length - 1) {
+      const segLen = Math.max(1e-6, segEnd - segStart);
+      const frac = clamp((targetDist - segStart) / segLen, 0, 1);
+      const a = points[i - 1];
+      const b = points[i];
+      return {
+        x: roundCoord(a.x + (b.x - a.x) * frac),
+        z: roundCoord(a.z + (b.z - a.z) * frac),
+        yaw: roundCoord(computeDirectionYaw(b.x - a.x, b.z - a.z))
+      };
+    }
+  }
+  const last = points[points.length - 1];
+  const prev = points[points.length - 2];
+  return {
+    x: last.x,
+    z: last.z,
+    yaw: roundCoord(computeDirectionYaw(last.x - prev.x, last.z - prev.z))
+  };
+}
+function evaluateExileTimeline(rawProgress, seatIndex, playerCount, councilGraph) {
+  const progress = clamp(Number.isFinite(rawProgress) ? rawProgress : 0, 0, 1);
+  const graph = councilGraph ?? buildManorWaypointGraph(playerCount);
+  const safeCount = Math.max(1, graph.playerCount);
+  const safeSeatIndex = (seatIndex % safeCount + safeCount) % safeCount;
+  const seatId = `seat_${safeSeatIndex}`;
+  const seatNode = graph.nodes[seatId] ?? graph.nodes.seat_0;
+  const standId = `stand_${safeSeatIndex}`;
+  const standNode = graph.nodes[standId] ?? seatNode;
+  const pathIds = findShortestWaypointPath(graph, seatNode.id, "ring_8");
+  const councilWaypoints = pathIds.length > 0 ? pathIds.map((id) => ({ x: graph.nodes[id].x, z: graph.nodes[id].z })) : [
+    { x: seatNode.x, z: seatNode.z },
+    { x: standNode.x, z: standNode.z }
+  ];
+  councilWaypoints.push({ x: 0, z: -9.85 });
+  const passageDoorOpen = progress < 0.06 ? 0 : progress < 0.24 ? smoothstep01((progress - 0.06) / 0.18) : 1;
+  const frontDoorOpen = progress < 0.54 ? 0 : progress < 0.68 ? smoothstep01((progress - 0.54) / 0.14) : progress < 0.88 ? 1 : progress < 0.98 ? 1 - smoothstep01((progress - 0.88) / 0.1) : 0;
+  const exteriorFade = progress < 0.76 ? 0 : progress < 0.88 ? smoothstep01((progress - 0.76) / 0.12) : 1;
+  const inCutTransition = progress >= 0.415 && progress < 0.445;
+  if (progress <= 0.12) {
+    const turnAlpha = progress <= 0.05 ? 0 : smoothstep01((progress - 0.05) / 0.07);
+    const outYaw = computeDirectionYaw(standNode.x - seatNode.x, standNode.z - seatNode.z);
+    const yaw = roundCoord(seatNode.yaw + normalizeAngleDelta(outYaw - seatNode.yaw) * turnAlpha);
+    return {
+      progress,
+      zone: "council",
+      pose: progress < 0.05 ? "seated" : "standing",
+      nodeId: seatNode.id,
+      x: seatNode.x,
+      z: seatNode.z,
+      yaw,
+      speed: 0,
+      passageDoorOpen,
+      frontDoorOpen: 0,
+      exteriorFade: 0,
+      inCutTransition: false
+    };
+  }
+  if (progress < 0.42) {
+    const u = (progress - 0.12) / 0.3;
+    const sampled = samplePolyline(councilWaypoints, u);
+    const nearest = findNearestWaypointId(graph.nodes, Object.keys(graph.nodes), sampled.x, sampled.z) ?? "ring_8";
+    return {
+      progress,
+      zone: "council",
+      pose: "walking",
+      nodeId: nearest,
+      x: sampled.x,
+      z: sampled.z,
+      yaw: sampled.yaw,
+      speed: 2.35,
+      passageDoorOpen,
+      frontDoorOpen: 0,
+      exteriorFade: 0,
+      inCutTransition
+    };
+  }
+  if (progress < 0.88) {
+    const u = (progress - 0.42) / 0.46;
+    const startZ = -4;
+    const z2 = roundCoord(startZ + (EXILE_DOOR_EXIT_Z - startZ) * u);
+    return {
+      progress,
+      zone: "foyer",
+      pose: "walking",
+      nodeId: z2 < -2 ? "foyer_passage" : z2 < 3 ? "foyer_center" : "foyer_entry",
+      x: 0,
+      z: z2,
+      yaw: 0,
+      speed: 2.8,
+      passageDoorOpen: 1,
+      frontDoorOpen,
+      exteriorFade,
+      inCutTransition
+    };
+  }
+  return {
+    progress,
+    zone: "foyer",
+    pose: "standing",
+    nodeId: "foyer_entry",
+    x: 0,
+    z: EXILE_DOOR_EXIT_Z,
+    yaw: 0,
+    speed: 0,
+    passageDoorOpen: 1,
+    frontDoorOpen,
+    exteriorFade: 1,
+    inCutTransition: false
+  };
+}
 
 // server/movementManager.ts
 var BOT_WALK_SPEED_MPS = 1.45;
@@ -794,6 +931,7 @@ var MovementManager = class {
     if (!state) return;
     state.matchId = newMatchId;
     state.bedrooms.clear();
+    state.activeExile = null;
   }
   cleanupRoom(roomId) {
     this.rooms.delete(roomId);
@@ -870,6 +1008,7 @@ var MovementManager = class {
   buildSnapshot(room, now = Date.now(), viewer) {
     if (room.settings.gameMode !== "3d") return null;
     const state = this.ensureRoomState(room, now);
+    this.syncExileFromRoom(state, room, now);
     const scope = { roomId: room.id, matchId: state.matchId };
     const viewerPlayerId = viewer?.playerId ?? null;
     const isDisplayMode = viewer ? viewer.isDisplayMode : true;
@@ -1074,12 +1213,14 @@ var MovementManager = class {
     if (room.settings.gameMode !== "3d") return null;
     const state = this.ensureRoomState(room, now);
     const prevPhase = state.lastPhase;
+    const prevZone = state.activeZone;
     const nextZone = getZoneForPhase(room.phase);
-    const zoneChanged = state.activeZone !== nextZone;
     const enteringNightBedroom = isNightBedroomPhase(room.phase);
     state.lastPhase = room.phase;
     state.activeZone = nextZone;
     state.lastTickAtMs = now;
+    this.syncExileFromRoom(state, room, now);
+    const zoneChanged = prevZone !== state.activeZone;
     const allowed = isMovementAllowedInPhase(room.phase);
     const updates = [];
     for (const actor of state.actors.values()) {
@@ -1089,6 +1230,14 @@ var MovementManager = class {
       actor.inputDz = 0;
       actor.vx = 0;
       actor.vz = 0;
+      if (state.activeExile && state.activeExile.playerId === actor.id) {
+        this.applyExileStep(state, room, actor, now);
+        if (prevPhase !== room.phase || zoneChanged || hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
+        continue;
+      }
       if (!player.isAlive) {
         if (actor.zone === "council" && this.isActorStationaryAtSeat(state, actor)) {
           const seatNode = state.councilGraph.nodes[actor.seatNodeId];
@@ -1188,6 +1337,7 @@ var MovementManager = class {
     const state = this.ensureRoomState(room, now);
     if (room.pause.isPaused) {
       state.wasPaused = true;
+      this.syncExileFromRoom(state, room, now);
       state.lastTickAtMs = now;
       return null;
     }
@@ -1205,6 +1355,7 @@ var MovementManager = class {
         return transitionDelta;
       }
     }
+    this.syncExileFromRoom(state, room, now);
     const movementAllowed = isMovementAllowedInPhase(room.phase);
     const updates = [];
     const orderedActors = Array.from(state.actors.values()).sort(
@@ -1258,6 +1409,14 @@ var MovementManager = class {
         } else {
           this.placeActorAtCouncilSeat(state, actor, now);
         }
+        if (hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
+        continue;
+      }
+      if (state.activeExile && state.activeExile.playerId === actor.id) {
+        this.applyExileStep(state, room, actor, now);
         if (hasMaterialChange(actor)) {
           markEmitted(actor);
           updates.push(toPublicActor(actor));
@@ -1565,6 +1724,7 @@ var MovementManager = class {
         foyerGraph: buildFoyerWaypointGraph(count),
         bedroomGraph: buildBedroomWaypointGraph(),
         bedrooms: /* @__PURE__ */ new Map(),
+        activeExile: null,
         lastPhase: room.phase,
         wasPaused: room.pause.isPaused,
         lastTickAtMs: now,
@@ -1577,6 +1737,7 @@ var MovementManager = class {
     if (state.matchId !== matchId) {
       state.matchId = matchId;
       state.bedrooms.clear();
+      state.activeExile = null;
     }
     if (state.rosterSignature !== rosterSignature) {
       const count = Math.max(1, orderedPlayers.length);
@@ -1586,6 +1747,84 @@ var MovementManager = class {
       this.syncActorsWithRoster(state, orderedPlayers, room.phase, now);
     }
     return state;
+  }
+  syncExileFromRoom(state, room, now) {
+    const j = room.judgment;
+    if (room.settings.gameMode !== "3d" || room.phase !== "EXECUTION" || !j || j.stage !== "exile" || !j.exilePlayerId) {
+      state.activeExile = null;
+      if (!isNightBedroomPhase(room.phase)) {
+        state.activeZone = getZoneForPhase(room.phase);
+      }
+      return;
+    }
+    const durationMs = j.exileDurationMs > 0 ? j.exileDurationMs : 1e4;
+    const startsAt = j.exileStartsAt ?? now;
+    const endsAt = j.exileEndsAt ?? startsAt + durationMs;
+    if (!state.activeExile || state.activeExile.eventId !== j.eventId) {
+      state.activeExile = {
+        eventId: j.eventId,
+        playerId: j.exilePlayerId,
+        startsAt,
+        endsAt,
+        durationMs,
+        frozenProgress: null
+      };
+    } else {
+      state.activeExile.startsAt = startsAt;
+      state.activeExile.endsAt = endsAt;
+      state.activeExile.durationMs = durationMs;
+    }
+    let progress;
+    if (room.pause.isPaused) {
+      if (state.activeExile.frozenProgress !== null) {
+        progress = state.activeExile.frozenProgress;
+      } else {
+        const refNow = typeof room.pause.pausedAt === "number" ? room.pause.pausedAt : state.lastTickAtMs;
+        progress = Math.max(0, Math.min(1, (refNow - startsAt) / durationMs));
+        state.activeExile.frozenProgress = progress;
+      }
+    } else {
+      state.activeExile.frozenProgress = null;
+      progress = Math.max(0, Math.min(1, (now - startsAt) / durationMs));
+    }
+    const exiledActor = state.actors.get(state.activeExile.playerId);
+    if (exiledActor) {
+      const frame = evaluateExileTimeline(
+        progress,
+        exiledActor.seatSlotIndex,
+        state.councilGraph.playerCount,
+        state.councilGraph
+      );
+      state.activeZone = frame.zone;
+    } else {
+      state.activeZone = progress < 0.42 ? "council" : "foyer";
+    }
+  }
+  applyExileStep(state, room, actor, now) {
+    const active = state.activeExile;
+    if (!active) return;
+    const rawProgress = room.pause.isPaused && active.frozenProgress !== null ? active.frozenProgress : Math.max(0, Math.min(1, (now - active.startsAt) / active.durationMs));
+    const frame = evaluateExileTimeline(
+      rawProgress,
+      actor.seatSlotIndex,
+      state.councilGraph.playerCount,
+      state.councilGraph
+    );
+    actor.zone = frame.zone;
+    actor.nodeId = frame.nodeId;
+    actor.targetNodeId = null;
+    actor.pathQueue = [];
+    actor.x = frame.x;
+    actor.z = frame.z;
+    actor.yaw = frame.yaw;
+    actor.pose = frame.pose;
+    actor.speed = frame.speed;
+    actor.vx = 0;
+    actor.vz = 0;
+    actor.inputDx = 0;
+    actor.inputDz = 0;
+    actor.updatedAt = now;
+    state.activeZone = frame.zone;
   }
   syncActorsWithRoster(state, orderedPlayers, phase, now) {
     const liveIds = /* @__PURE__ */ new Set();
@@ -1664,7 +1903,7 @@ var MovementManager = class {
       existing.isBot = Boolean(player.isBot);
       existing.seatSlotIndex = slotIdx;
       existing.seatNodeId = seatNode.id;
-      if (!player.isAlive && (existing.zone === "foyer" || isBedroomZone(existing.zone))) {
+      if (!player.isAlive && !(state.activeExile && state.activeExile.playerId === player.id) && (existing.zone === "foyer" || isBedroomZone(existing.zone))) {
         state.bedrooms.delete(player.id);
         this.placeActorAtCouncilSeat(state, existing, now);
         markEmitted(existing);
@@ -5899,6 +6138,7 @@ var AfterHoursGameManager = class {
       idempotencyKeys: Array.from(room.idempotencyKeys).slice(-250),
       hostDisconnectedAt: room.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: room.pendingAdvanceAfterSubmitTimer ?? null,
+      judgment: room.judgment ? { ...room.judgment } : null,
       isQaBotMatch: Boolean(room.hasBotParticipants),
       botLanguage: normalizeBotLanguage(room.botLanguage)
     };
@@ -5972,6 +6212,26 @@ var AfterHoursGameManager = class {
       ...rawSettings,
       gameMode: normalizeGameMode(rawSettings.gameMode)
     };
+    let hydratedJudgment = snapshot.judgment ? { ...snapshot.judgment } : null;
+    if (!hydratedJudgment && snapshot.phase === "EXECUTION" && hydratedSettings.gameMode === "3d") {
+      const elimId = snapshot.lastVoteSummary?.eliminatedPlayerId ?? null;
+      const totalMs = elimId ? VOTING_RESULTS_REVEAL_MS + EXILE_CINEMATIC_MS : VOTING_RESULTS_REVEAL_MS;
+      const refNow = snapshot.pause.isPaused && snapshot.pause.pausedAt !== null ? snapshot.pause.pausedAt : null;
+      const endAt = refNow !== null && snapshot.pause.pausedRemainingMs !== null ? refNow + Math.max(0, snapshot.pause.pausedRemainingMs) : snapshot.phaseDeadlineAt ?? snapshot.phaseStartedAt + totalMs;
+      const startAt = endAt - totalMs;
+      const resultsEndedAt = startAt + VOTING_RESULTS_REVEAL_MS;
+      const evalAt = refNow ?? Date.now();
+      hydratedJudgment = {
+        eventId: `judgment-${snapshot.sessionId}-d${snapshot.dayNumber}-${elimId ?? "none"}`,
+        stage: elimId && evalAt >= resultsEndedAt ? "exile" : "results",
+        resultsStartedAt: startAt,
+        resultsEndsAt: resultsEndedAt,
+        exileStartsAt: elimId ? resultsEndedAt : null,
+        exileEndsAt: elimId ? endAt : null,
+        exileDurationMs: elimId ? EXILE_CINEMATIC_MS : 0,
+        exilePlayerId: elimId
+      };
+    }
     return {
       id: snapshot.id,
       sessionId: snapshot.sessionId,
@@ -6017,6 +6277,7 @@ var AfterHoursGameManager = class {
       idempotencyKeys: new Set(snapshot.idempotencyKeys),
       hostDisconnectedAt: snapshot.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer,
+      judgment: hydratedJudgment,
       hasBotParticipants: Boolean(snapshot.isQaBotMatch),
       botLanguage: normalizeBotLanguage(snapshot.botLanguage),
       nightSkippedPromptIds
@@ -6163,6 +6424,9 @@ var AfterHoursGameManager = class {
         room.phaseDeadlineAt = now + 1e4;
       } else if (room.phaseDeadlineAt && room.phaseDeadlineAt <= now) {
         this.tickRoom(room, now);
+      } else if (room.phase === "EXECUTION" && room.settings.gameMode === "3d" && room.judgment && room.judgment.stage === "results" && room.judgment.exilePlayerId && room.judgment.exileStartsAt !== null && now >= room.judgment.exileStartsAt) {
+        room.judgment.stage = "exile";
+        advancedRooms += 1;
       }
       if (room.phase !== beforePhase || room.nightQueueIndex !== beforeNightIdx) {
         advancedRooms += 1;
@@ -6303,6 +6567,7 @@ var AfterHoursGameManager = class {
       idempotencyKeys: /* @__PURE__ */ new Set(),
       hostDisconnectedAt: null,
       pendingAdvanceAfterSubmitTimer: null,
+      judgment: null,
       botLanguage: DEFAULT_BOT_LANGUAGE
     };
     room.narratorHistory.push(room.narrator);
@@ -6984,6 +7249,7 @@ var AfterHoursGameManager = class {
     room.votes = /* @__PURE__ */ new Map();
     room.abandonedVoterIds = /* @__PURE__ */ new Set();
     room.lastVoteSummary = void 0;
+    room.judgment = null;
     room.independentWinners = [];
     room.victory = null;
     room.pause = createInitialPauseRecord();
@@ -7024,6 +7290,7 @@ var AfterHoursGameManager = class {
     room.votes = /* @__PURE__ */ new Map();
     room.abandonedVoterIds = /* @__PURE__ */ new Set();
     room.lastVoteSummary = void 0;
+    room.judgment = null;
     room.independentWinners = [];
     room.victory = null;
     room.pendingAdvanceAfterSubmitTimer = null;
@@ -7057,6 +7324,7 @@ var AfterHoursGameManager = class {
     room.phaseDeadlineAt = null;
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
+    room.judgment = null;
     const result = {
       isGameOver: true,
       winningFaction: "none",
@@ -7134,9 +7402,20 @@ var AfterHoursGameManager = class {
       now
     });
     if (!res.ok) return res;
+    const pausedAt = room.pause.pausedAt;
     room.pause = res.next;
     room.phaseDeadlineAt = res.restoredPhaseDeadlineAt;
     room.nightStepDeadlineAt = res.restoredNightStepDeadlineAt;
+    if (room.phase === "EXECUTION" && room.judgment && pausedAt !== null) {
+      const shiftMs = Math.max(0, now - pausedAt);
+      room.judgment = {
+        ...room.judgment,
+        resultsStartedAt: room.judgment.resultsStartedAt + shiftMs,
+        resultsEndsAt: room.judgment.resultsEndsAt + shiftMs,
+        exileStartsAt: room.judgment.exileStartsAt !== null ? room.judgment.exileStartsAt + shiftMs : null,
+        exileEndsAt: room.judgment.exileEndsAt !== null ? room.judgment.exileEndsAt + shiftMs : null
+      };
+    }
     this.movementManager.onPauseChanged(room, now);
     if (room.phase === "NIGHT_ACTIONS") {
       room.nightPulseCounter += 1;
@@ -7617,6 +7896,13 @@ var AfterHoursGameManager = class {
         this.processMovement(room, now);
       }
       return;
+    }
+    if (room.phase === "EXECUTION" && room.settings.gameMode === "3d" && room.judgment && room.judgment.stage === "results" && room.judgment.exilePlayerId && room.judgment.exileStartsAt !== null && now >= room.judgment.exileStartsAt && (room.phaseDeadlineAt === null || now < room.phaseDeadlineAt)) {
+      room.judgment = {
+        ...room.judgment,
+        stage: "exile"
+      };
+      this.emit(room);
     }
     if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
       switch (room.phase) {
@@ -8279,6 +8565,7 @@ var AfterHoursGameManager = class {
     room.phase = "EXECUTION";
     room.phaseStartedAt = now;
     room.phaseDeadlineAt = now + room.settings.executionDurationSec * 1e3;
+    room.judgment = null;
     const alivePlayersAtClose = Array.from(room.players.values()).filter((p) => p.isAlive).sort((a, b) => a.seatIndex - b.seatIndex);
     const aliveIds = new Set(alivePlayersAtClose.map((p) => p.id));
     const tally = tallyVotes({
@@ -8361,6 +8648,40 @@ var AfterHoursGameManager = class {
         timestamp: now
       });
     }
+    if (room.settings.gameMode === "3d") {
+      const resultsStartedAt = now;
+      const resultsEndsAt = now + VOTING_RESULTS_REVEAL_MS;
+      const elimId = tally.eliminatedPlayerId;
+      if (elimId) {
+        const exileStartsAt = resultsEndsAt;
+        const exileEndsAt = exileStartsAt + EXILE_CINEMATIC_MS;
+        room.phaseDeadlineAt = exileEndsAt;
+        room.judgment = {
+          eventId: `judgment-${room.sessionId}-d${room.dayNumber}-${elimId}`,
+          stage: "results",
+          resultsStartedAt,
+          resultsEndsAt,
+          exileStartsAt,
+          exileEndsAt,
+          exileDurationMs: EXILE_CINEMATIC_MS,
+          exilePlayerId: elimId
+        };
+      } else {
+        room.phaseDeadlineAt = resultsEndsAt;
+        room.judgment = {
+          eventId: `judgment-${room.sessionId}-d${room.dayNumber}-none`,
+          stage: "results",
+          resultsStartedAt,
+          resultsEndsAt,
+          exileStartsAt: null,
+          exileEndsAt: null,
+          exileDurationMs: 0,
+          exilePlayerId: null
+        };
+      }
+    } else {
+      room.judgment = null;
+    }
     this.pushNarrator(
       room,
       buildExecutionNarration(this.nextId("nar"), room.dayNumber, eliminatedInfo, tally.wasTie)
@@ -8372,6 +8693,7 @@ var AfterHoursGameManager = class {
     room.phase = "VICTORY_CHECK";
     room.phaseStartedAt = now;
     room.phaseDeadlineAt = null;
+    room.judgment = null;
     const result = evaluateVictory({
       players: Array.from(room.players.values()),
       roles: room.roles,
@@ -8402,6 +8724,7 @@ var AfterHoursGameManager = class {
     room.phaseDeadlineAt = null;
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
+    room.judgment = null;
     room.pause = createInitialPauseRecord();
     for (const p of room.players.values()) {
       const rec = room.roles.get(p.id);
@@ -8673,6 +8996,7 @@ var AfterHoursGameManager = class {
       activePrompt,
       privateEvents: player && !isDisplayMode ? room.privateEvents.get(player.id) ?? [] : [],
       voteStatus,
+      judgment: room.phase === "EXECUTION" && room.settings.gameMode === "3d" && room.judgment ? { ...room.judgment } : null,
       allowedChatChannels,
       chat,
       victory: room.phase === "GAME_OVER" ? room.victory : null,

@@ -12,6 +12,8 @@ export interface ProceduralFoyerHandle {
   flameMat: THREE.MeshBasicMaterial;
   flames: CandleFlameHandle[];
   setShadowsEnabled: (enabled: boolean) => void;
+  setFrontDoorOpen: (openAmount: number) => void;
+  getFrontDoorOpen: () => number;
 }
 
 function createFoyerFloorTexture(): THREE.CanvasTexture | null {
@@ -351,33 +353,87 @@ export function buildProceduralGrandFoyer(options?: {
   passageGroup.add(jambL, jambR, doorVoid, doorL, doorR, archLintel, crest);
   root.add(passageGroup);
 
-  // --- Massive Double Front Entrance Doors (South Vestibule Landmark) ---
+  // --- Massive Full-Height Double Front Entrance Doors (South Vestibule Landmark) ---
   const entryGroup = new THREE.Group();
   entryGroup.name = 'FrontEntranceDoors';
   entryGroup.position.set(0, 0, FOYER_HALF_DEPTH - 0.1);
 
-  const entryThreshold = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.14, 1.1), stoneMat);
-  entryThreshold.position.set(0, 0.07, -0.35);
+  const entryThreshold = new THREE.Mesh(new THREE.BoxGeometry(5.8, 0.14, 1.35), stoneMat);
+  entryThreshold.position.set(0, 0.07, -0.2);
 
-  const entryPillarGeo = new THREE.BoxGeometry(0.96, 4.6, 0.96);
+  // Exterior night threshold plane & dark misty void visible when doors swing open
+  const exteriorStoneStep = new THREE.Mesh(
+    new THREE.PlaneGeometry(7.2, 4.5),
+    new THREE.MeshBasicMaterial({ color: 0x0b0e16 })
+  );
+  exteriorStoneStep.rotation.x = -Math.PI / 2;
+  exteriorStoneStep.position.set(0, 0.01, 2.25);
+
+  const exteriorMistBackdrop = new THREE.Mesh(
+    new THREE.PlaneGeometry(9.6, 5.4),
+    new THREE.MeshBasicMaterial({ color: 0x090c14 })
+  );
+  exteriorMistBackdrop.rotation.y = Math.PI;
+  exteriorMistBackdrop.position.set(0, 2.65, 3.6);
+
+  const entryPillarGeo = new THREE.BoxGeometry(0.96, 4.75, 0.96);
   const epL = new THREE.Mesh(entryPillarGeo, stoneMat);
-  epL.position.set(-2.7, 2.3, -0.55);
+  epL.position.set(-2.45, 2.375, -0.25);
   const epR = new THREE.Mesh(entryPillarGeo, stoneMat);
-  epR.position.set(2.7, 2.3, -0.55);
+  epR.position.set(2.45, 2.375, -0.25);
 
-  const frontDoorL = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.9, 0.18), darkWoodMat);
-  frontDoorL.position.set(-0.98, 0.45, -0.1);
-  const frontDoorR = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.9, 0.18), darkWoodMat);
-  frontDoorR.position.set(0.98, 0.45, -0.1);
+  const entryLintel = new THREE.Mesh(new THREE.BoxGeometry(6.1, 0.68, 1.05), stoneMat);
+  entryLintel.position.set(0, 4.45, -0.25);
 
-  const knockerGeo = new THREE.TorusGeometry(0.14, 0.03, 6, 12);
+  const entryCrest = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), brassMat);
+  entryCrest.position.set(0, 4.45, -0.82);
+
+  const leafGeo = new THREE.BoxGeometry(1.9, 3.88, 0.2);
+  const ironStrapGeo = new THREE.BoxGeometry(1.66, 0.09, 0.23);
+  const knockerGeo = new THREE.TorusGeometry(0.15, 0.032, 6, 12);
+
+  const frontDoorHingeL = new THREE.Group();
+  frontDoorHingeL.name = 'FrontDoorHingeL';
+  frontDoorHingeL.position.set(-1.92, 0, -0.08);
+  const frontDoorL = new THREE.Mesh(leafGeo, darkWoodMat);
+  frontDoorL.position.set(0.95, 1.96, 0);
+  frontDoorL.castShadow = shadowsEnabled;
+  const strapL1 = new THREE.Mesh(ironStrapGeo, ironMat);
+  strapL1.position.set(0.95, 1.15, 0);
+  const strapL2 = new THREE.Mesh(ironStrapGeo, ironMat);
+  strapL2.position.set(0.95, 2.75, 0);
   const knockL = new THREE.Mesh(knockerGeo, brassMat);
-  knockL.position.set(-0.35, 0.62, -0.2);
-  const knockR = new THREE.Mesh(knockerGeo, brassMat);
-  knockR.position.set(0.35, 0.62, -0.2);
+  knockL.position.set(1.54, 1.68, -0.12);
+  frontDoorHingeL.add(frontDoorL, strapL1, strapL2, knockL);
 
-  entryGroup.add(entryThreshold, epL, epR, frontDoorL, frontDoorR, knockL, knockR);
+  const frontDoorHingeR = new THREE.Group();
+  frontDoorHingeR.name = 'FrontDoorHingeR';
+  frontDoorHingeR.position.set(1.92, 0, -0.08);
+  const frontDoorR = new THREE.Mesh(leafGeo, darkWoodMat);
+  frontDoorR.position.set(-0.95, 1.96, 0);
+  frontDoorR.castShadow = shadowsEnabled;
+  const strapR1 = new THREE.Mesh(ironStrapGeo, ironMat);
+  strapR1.position.set(-0.95, 1.15, 0);
+  const strapR2 = new THREE.Mesh(ironStrapGeo, ironMat);
+  strapR2.position.set(-0.95, 2.75, 0);
+  const knockR = new THREE.Mesh(knockerGeo, brassMat);
+  knockR.position.set(-1.54, 1.68, -0.12);
+  frontDoorHingeR.add(frontDoorR, strapR1, strapR2, knockR);
+
+  entryGroup.add(
+    entryThreshold,
+    exteriorStoneStep,
+    exteriorMistBackdrop,
+    epL,
+    epR,
+    entryLintel,
+    entryCrest,
+    frontDoorHingeL,
+    frontDoorHingeR
+  );
   root.add(entryGroup);
+
+  let frontDoorOpenAmount = 0;
 
   // --- Grand West Wall Fireplace Hearth & Animated Fire ---
   const hearth = new THREE.Group();
@@ -545,6 +601,16 @@ export function buildProceduralGrandFoyer(options?: {
       runner.receiveShadow = enabled;
       loungeRug.receiveShadow = enabled;
       credenza.castShadow = enabled;
+      frontDoorL.castShadow = enabled;
+      frontDoorR.castShadow = enabled;
     },
+    setFrontDoorOpen: (openAmount: number) => {
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(openAmount) ? openAmount : 0));
+      frontDoorOpenAmount = clamped;
+      // Outer-hinged massive entrance doors swing outward (+Z) into the night exterior
+      frontDoorHingeL.rotation.y = -clamped * 1.45;
+      frontDoorHingeR.rotation.y = clamped * 1.45;
+    },
+    getFrontDoorOpen: () => frontDoorOpenAmount,
   };
 }

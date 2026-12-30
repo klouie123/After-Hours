@@ -9,6 +9,7 @@ import type {
   ChatMessageDTO,
   Faction,
   GamePhase,
+  JudgmentStateDTO,
   PlayerStatsDTO,
   PrivateEvent,
   PublicNarratorEvent,
@@ -88,6 +89,7 @@ export interface PersistedRoomSnapshot {
   idempotencyKeys: string[];
   hostDisconnectedAt: number | null;
   pendingAdvanceAfterSubmitTimer: number | null;
+  judgment?: JudgmentStateDTO | null;
   isQaBotMatch?: boolean;
   botLanguage?: BotLanguage;
 }

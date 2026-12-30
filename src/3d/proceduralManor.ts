@@ -20,6 +20,8 @@ export interface ProceduralManorHandle {
   flames: CandleFlameHandle[];
   setTableRadius: (radius: number) => void;
   setShadowsEnabled: (enabled: boolean) => void;
+  setPassageDoorOpen: (openAmount: number) => void;
+  getPassageDoorOpen: () => number;
 }
 
 function createWindowGlowTexture(): THREE.CanvasTexture | null {
@@ -262,8 +264,8 @@ export function buildProceduralGothicManor(options?: {
     root.add(wallGroup);
   }
 
-  // --- 3 Tall Gothic Lancet Windows on Rear & Flank Walls ---
-  const windowAngles = [Math.PI, Math.PI - (Math.PI / 4), Math.PI + (Math.PI / 4)];
+  // --- 3 Tall Gothic Lancet Windows on NW, NE & East Walls (clear of North Foyer Passage) ---
+  const windowAngles = [Math.PI - (Math.PI / 4), Math.PI + (Math.PI / 4), Math.PI / 2];
   for (const ang of windowAngles) {
     const winGroup = createLanternArchGroup(pillarStoneMat, wallStoneMat, windowGlassMat);
     const radius = chamberRadius - 0.3;
@@ -276,21 +278,50 @@ export function buildProceduralGothicManor(options?: {
   const passageDoors = new THREE.Group();
   passageDoors.name = 'FoyerConnectionPassage';
   passageDoors.position.set(0, 0, -chamberRadius + 0.35);
-  const pJambGeo = new THREE.BoxGeometry(0.42, 3.1, 0.48);
+  const pJambGeo = new THREE.BoxGeometry(0.44, 3.16, 0.52);
   const pJambL = new THREE.Mesh(pJambGeo, pillarStoneMat);
-  pJambL.position.set(-1.35, 1.55, 0);
+  pJambL.position.set(-1.38, 1.58, 0);
   const pJambR = new THREE.Mesh(pJambGeo, pillarStoneMat);
-  pJambR.position.set(1.35, 1.55, 0);
-  const pLintel = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.36, 0.56), pillarStoneMat);
-  pLintel.position.set(0, 3.22, 0);
-  const pDoor = new THREE.Mesh(new THREE.BoxGeometry(2.3, 2.95, 0.14), darkWoodMat);
-  pDoor.position.set(0, 1.48, -0.06);
+  pJambR.position.set(1.38, 1.58, 0);
+  const pLintel = new THREE.Mesh(new THREE.BoxGeometry(3.26, 0.38, 0.58), pillarStoneMat);
+  pLintel.position.set(0, 3.26, 0);
+
+  // Dark threshold void backing so opening the north doors reveals the shadowed corridor toward the Foyer
+  const pVoidBackdrop = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.34, 3.0),
+    new THREE.MeshBasicMaterial({ color: 0x090b12 })
+  );
+  pVoidBackdrop.position.set(0, 1.5, -0.09);
+
+  const pLeafGeo = new THREE.BoxGeometry(1.13, 2.98, 0.12);
+  const pHandleGeo = new THREE.BoxGeometry(0.06, 0.24, 0.18);
+
+  const pHingeL = new THREE.Group();
+  pHingeL.name = 'PassageDoorHingeL';
+  pHingeL.position.set(-1.14, 0, 0.02);
+  const pLeafL = new THREE.Mesh(pLeafGeo, darkWoodMat);
+  pLeafL.position.set(0.565, 1.49, 0);
+  const pHandleL = new THREE.Mesh(pHandleGeo, antiqueBrassMat);
+  pHandleL.position.set(0.98, 1.38, 0.06);
+  pHingeL.add(pLeafL, pHandleL);
+
+  const pHingeR = new THREE.Group();
+  pHingeR.name = 'PassageDoorHingeR';
+  pHingeR.position.set(1.14, 0, 0.02);
+  const pLeafR = new THREE.Mesh(pLeafGeo, darkWoodMat);
+  pLeafR.position.set(-0.565, 1.49, 0);
+  const pHandleR = new THREE.Mesh(pHandleGeo, antiqueBrassMat);
+  pHandleR.position.set(-0.98, 1.38, 0.06);
+  pHingeR.add(pLeafR, pHandleR);
+
   const pCrest = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), antiqueBrassMat);
-  pCrest.position.set(0, 3.6, 0.24);
-  passageDoors.add(pJambL, pJambR, pLintel, pDoor, pCrest);
+  pCrest.position.set(0, 3.64, 0.24);
+  passageDoors.add(pJambL, pJambR, pLintel, pVoidBackdrop, pHingeL, pHingeR, pCrest);
   root.add(passageDoors);
 
-  // --- 8 Gothic Stone Pillars + Vaulted Arch Ribs + Brass Sconces ---
+  let passageDoorOpenAmount = 0;
+
+  // --- Gothic Stone Pillars (skip i === 4 north pillar so ceremonial exit aisle stays clear) ---
   const pillarRingRadius = 8.3;
   const plinthGeo = new THREE.BoxGeometry(0.96, 0.52, 0.96);
   const shaftGeo = new THREE.CylinderGeometry(0.34, 0.4, 5.9, 8);
@@ -304,6 +335,7 @@ export function buildProceduralGothicManor(options?: {
   const flames: CandleFlameHandle[] = [];
 
   for (let i = 0; i < 8; i++) {
+    if (i === 4) continue;
     const angle = (i / 8) * Math.PI * 2;
     const px = Math.sin(angle) * pillarRingRadius;
     const pz = Math.cos(angle) * pillarRingRadius;
@@ -529,5 +561,13 @@ export function buildProceduralGothicManor(options?: {
       pedestalFoot.castShadow = enabled;
       pedestalColumn.castShadow = enabled;
     },
+    setPassageDoorOpen: (openAmount: number) => {
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(openAmount) ? openAmount : 0));
+      passageDoorOpenAmount = clamped;
+      // Outer-hinged double oak doors swing open cleanly beside the passage jambs (+Z clearance)
+      pHingeL.rotation.y = -clamped * 1.42;
+      pHingeR.rotation.y = clamped * 1.42;
+    },
+    getPassageDoorOpen: () => passageDoorOpenAmount,
   };
 }

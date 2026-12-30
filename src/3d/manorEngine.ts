@@ -23,8 +23,10 @@ import {
   BED_MATTRESS_TOP_Y,
   BEDROOM_BED_ANCHOR,
   computeCouncilCameraFraming,
+  evaluateExileTimeline,
   getSceneZoneForPhase,
   type ActiveSceneZone,
+  type ExileTimelineFrame,
   type MovementServerMessage,
 } from '../../shared/manorMovement.ts';
 
@@ -138,6 +140,10 @@ export class ManorEngine {
   private targetLighting: ManorLightingPreset;
   private executionAccentElapsedSec: number | null = null;
   private lightingInitialized = false;
+  private serverClockOffsetMs = 0;
+  private activeExileFrame: ExileTimelineFrame | null = null;
+  private frozenExileProgress: number | null = null;
+  private activeExileEventId: string | null = null;
 
   private frameId = 0;
   private softwareTimerId = 0;
@@ -259,6 +265,18 @@ export class ManorEngine {
 
   public getExecutionAccentElapsedSec(): number | null {
     return this.executionAccentElapsedSec;
+  }
+
+  public getActiveExileFrame(): ExileTimelineFrame | null {
+    return this.activeExileFrame;
+  }
+
+  public getPassageDoorOpen(): number {
+    return this.manor.getPassageDoorOpen();
+  }
+
+  public getFrontDoorOpen(): number {
+    return this.foyer.getFrontDoorOpen();
   }
 
   public start(): ManorEngineStatusInfo {
@@ -508,15 +526,11 @@ export class ManorEngine {
   }
 
   private applySceneInput(input: ManorSceneInput): void {
+    if (typeof input.serverTime === 'number' && Number.isFinite(input.serverTime)) {
+      this.serverClockOffsetMs = input.serverTime - Date.now();
+    }
     const localId = !input.isDisplayMode ? input.localPlayerId ?? null : null;
-    const nextZone = this.resolveActiveSceneZone(input);
-    const zoneChanged = nextZone !== this.activeZone;
-    this.activeZone = nextZone;
-    this.manor.root.visible = nextZone === 'council';
-    this.foyer.root.visible = nextZone === 'foyer';
-    this.bedroom.root.visible = nextZone === 'bedroom';
     this.characters.setLocalPlayerId(localId);
-    this.characters.setActiveZone(nextZone);
 
     const seatRadius = this.characters.updatePlayers(
       input.players,
@@ -525,6 +539,8 @@ export class ManorEngine {
     );
     // Keep table cleanly proportioned inside the seat ring
     this.manor.setTableRadius(seatRadius - 0.72);
+
+    const zoneChanged = this.updateExileChoreography(Date.now());
 
     const phaseChanged = input.phase !== this.lastAppliedPhase;
     this.lastAppliedPhase = input.phase;
@@ -554,6 +570,90 @@ export class ManorEngine {
       this.statusInfo.status !== 'ready';
     this.applyLightingStep(0, snapImmediately);
     this.lightingInitialized = true;
+  }
+
+  private updateExileChoreography(localNowMs: number): boolean {
+    const input = this.sceneInput;
+    const j = input.judgment;
+    const prevZone = this.activeZone;
+
+    if (
+      input.phase !== 'EXECUTION' ||
+      !j ||
+      j.stage !== 'exile' ||
+      !j.exilePlayerId ||
+      j.exileStartsAt == null ||
+      j.exileDurationMs <= 0
+    ) {
+      this.activeExileFrame = null;
+      this.activeExileEventId = null;
+      this.frozenExileProgress = null;
+      this.manor.setPassageDoorOpen(0);
+      this.foyer.setFrontDoorOpen(0);
+      this.characters.setExileOverride(null);
+
+      const nextZone = this.resolveActiveSceneZone(input);
+      this.activeZone = nextZone;
+      this.manor.root.visible = nextZone === 'council';
+      this.foyer.root.visible = nextZone === 'foyer';
+      this.bedroom.root.visible = nextZone === 'bedroom';
+      this.characters.setActiveZone(nextZone);
+      return prevZone !== nextZone;
+    }
+
+    if (this.activeExileEventId !== j.eventId) {
+      this.activeExileEventId = j.eventId;
+      this.frozenExileProgress = null;
+    }
+
+    let progress: number;
+    if (input.isPaused) {
+      if (this.frozenExileProgress !== null) {
+        progress = this.frozenExileProgress;
+      } else {
+        const refNow =
+          typeof input.pausedAt === 'number' && Number.isFinite(input.pausedAt)
+            ? input.pausedAt
+            : localNowMs + this.serverClockOffsetMs;
+        progress = Math.max(0, Math.min(1, (refNow - j.exileStartsAt) / j.exileDurationMs));
+        this.frozenExileProgress = progress;
+      }
+    } else {
+      this.frozenExileProgress = null;
+      const serverNow = localNowMs + this.serverClockOffsetMs;
+      progress = Math.max(0, Math.min(1, (serverNow - j.exileStartsAt) / j.exileDurationMs));
+    }
+
+    const ordered = [...input.players].sort(
+      (a, b) => a.seatIndex - b.seatIndex || a.id.localeCompare(b.id)
+    );
+    const slotIdx = ordered.findIndex((p) => p.id === j.exilePlayerId);
+    const seatSlot = slotIdx >= 0 ? slotIdx : 0;
+
+    const frame = evaluateExileTimeline(progress, seatSlot, ordered.length || 6);
+    this.activeExileFrame = frame;
+
+    const nextZone: ActiveSceneZone = frame.zone;
+    this.activeZone = nextZone;
+    this.manor.root.visible = nextZone === 'council';
+    this.foyer.root.visible = nextZone === 'foyer';
+    this.bedroom.root.visible = false;
+
+    this.manor.setPassageDoorOpen(frame.passageDoorOpen);
+    this.foyer.setFrontDoorOpen(frame.frontDoorOpen);
+    this.characters.setActiveZone(nextZone);
+    this.characters.setExileOverride({
+      playerId: j.exilePlayerId,
+      zone: frame.zone,
+      pose: frame.pose,
+      x: frame.x,
+      z: frame.z,
+      yaw: frame.yaw,
+      speed: frame.speed,
+      exteriorFade: frame.exteriorFade,
+    });
+
+    return prevZone !== nextZone;
   }
 
   private applyLightingStep(dtSec: number, immediate: boolean): void {
@@ -705,7 +805,20 @@ export class ManorEngine {
       return;
     }
 
-    // Grand Foyer camera: elevated 3/4 follow on local player, or sweeping overview for Display Mode
+    // Grand Foyer camera: fixed threshold framing for Exile, or interior elevated follow/overview for Lobby/Morning
+    if (this.activeExileFrame && this.activeExileFrame.zone === 'foyer') {
+      const targetFov = aspect < 1 ? 56 : 50;
+      if (this.camera.fov !== targetFov) {
+        this.camera.fov = targetFov;
+        this.camera.updateProjectionMatrix();
+      }
+      _camDesired.set(1.55, 3.1, -8.3);
+      _camTarget.set(0, 1.25, 3.2);
+      this.camera.position.copy(_camDesired);
+      this.camera.lookAt(_camTarget);
+      return;
+    }
+
     const targetFov = aspect < 1 ? 54 : 46;
     if (this.camera.fov !== targetFov) {
       this.camera.fov = targetFov;
@@ -717,12 +830,12 @@ export class ManorEngine {
 
     if (focus) {
       const targetX = THREE.MathUtils.clamp(focus.x * 0.65, -4.6, 4.6);
-      const targetZ = THREE.MathUtils.clamp(focus.z * 0.55, -3.2, 3.2);
-      _camTarget.set(focus.x * 0.72, 1.0, focus.z * 0.62 - 0.4);
-      _camDesired.set(targetX, 6.2, targetZ + 9.2);
+      const targetZ = THREE.MathUtils.clamp(focus.z * 0.55 + 7.9, -2.5, 8.2);
+      _camTarget.set(focus.x * 0.72, 1.0, focus.z * 0.62 - 0.6);
+      _camDesired.set(targetX, 6.1, targetZ);
     } else {
-      _camTarget.set(0, 1.1, -0.8);
-      _camDesired.set(0, aspect < 1 ? 8.8 : 7.6, aspect < 1 ? 14.5 : 12.8);
+      _camTarget.set(0, 1.15, -2.2);
+      _camDesired.set(0, aspect < 1 ? 6.8 : 6.0, aspect < 1 ? 8.15 : 8.0);
     }
 
     if (immediate) {
@@ -739,6 +852,7 @@ export class ManorEngine {
   private renderFrame(dtSec = 0): void {
     if (this.disposed || !this.renderer || this.pausedRendering) return;
 
+    const exileZoneChanged = this.updateExileChoreography(Date.now());
     const motionActive = !this.prefersReducedMotion && !this.sceneInput.isPaused;
     if (motionActive) {
       this.elapsedSec += dtSec;
@@ -771,7 +885,7 @@ export class ManorEngine {
     } else if (dtSec > 0) {
       this.applyLightingStep(dtSec, false);
     }
-    this.applyCameraPreset(this.camera.aspect, dtSec === 0, dtSec);
+    this.applyCameraPreset(this.camera.aspect, dtSec === 0 || exileZoneChanged, dtSec);
     this.renderer.render(this.scene, this.camera);
   }
 

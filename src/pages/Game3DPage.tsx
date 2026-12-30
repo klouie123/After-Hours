@@ -35,6 +35,7 @@ import {
 import { useHumanMovement, type SendMovementInputFn } from '../hooks/useHumanMovement.ts';
 import {
   NIGHT_ACTION_CUTOFF_MS,
+  evaluateExileTimeline,
   isMovementAllowedInPhase,
 } from '../../shared/manorMovement.ts';
 import { CinematicNarrator } from '../components/narrator/CinematicNarrator.tsx';
@@ -184,10 +185,45 @@ export function Game3DPage({
     state.phase,
     state.dayNumber,
     state.pause.isPaused,
+    state.pause.pausedAt,
+    state.serverTime,
     state.isDisplayMode,
     state.self?.id,
+    state.judgment,
     state.players,
   ]);
+
+  const [judgmentNowMs, setJudgmentNowMs] = useState<number>(() => state.serverTime);
+  const serverClockOffsetRef = useRef<number>(state.serverTime - Date.now());
+  const frozenJudgmentNowRef = useRef<number | null>(null);
+  const doorAudioStateRef = useRef<{
+    eventId: string | null;
+    opened: boolean;
+    closed: boolean;
+  }>({ eventId: null, opened: false, closed: false });
+
+  useEffect(() => {
+    serverClockOffsetRef.current = state.serverTime - Date.now();
+    if (!state.pause.isPaused) {
+      frozenJudgmentNowRef.current = null;
+      setJudgmentNowMs(state.serverTime);
+    } else if (frozenJudgmentNowRef.current === null) {
+      const refNow = state.pause.pausedAt ?? state.serverTime;
+      frozenJudgmentNowRef.current = refNow;
+      setJudgmentNowMs(refNow);
+    }
+  }, [state.serverTime, state.pause.isPaused, state.pause.pausedAt]);
+
+  useEffect(() => {
+    if (state.phase !== 'EXECUTION' || !state.judgment || state.pause.isPaused) {
+      return;
+    }
+    setJudgmentNowMs(Date.now() + serverClockOffsetRef.current);
+    const id = window.setInterval(() => {
+      setJudgmentNowMs(Date.now() + serverClockOffsetRef.current);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [state.phase, state.judgment?.eventId, state.judgment?.stage, state.pause.isPaused]);
 
   const showWebglFallback =
     rendererStatus.status === 'unavailable' || rendererStatus.status === 'context_lost';
@@ -223,11 +259,138 @@ export function Game3DPage({
     state.serverTime,
     state.pause.isPaused,
     state.pause.pausedRemainingMs,
-    state.phase === 'NIGHT_ACTIONS' || state.phase === 'DISCUSSION',
+    state.phase === 'NIGHT_ACTIONS' || state.phase === 'DISCUSSION' || state.phase === 'EXECUTION',
     (expiredAt) => {
       onPhaseDeadlineExpired?.(expiredAt, state.phase);
     }
   );
+
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const judgmentState = state.phase === 'EXECUTION' ? (state.judgment ?? null) : null;
+  const isResultsRevealOpen = Boolean(
+    state.phase === 'EXECUTION' &&
+      !state.pause.isPaused &&
+      (!judgmentState || judgmentState.stage === 'results')
+  );
+  const resultsRevealRemainingMs =
+    judgmentState && judgmentState.stage === 'results'
+      ? Math.max(0, judgmentState.resultsEndsAt - judgmentNowMs)
+      : null;
+
+  const willExileJudgment = Boolean(
+    judgmentState?.exilePlayerId && judgmentState.exileDurationMs > 0
+  );
+  const exiledPublicPlayer = useMemo(() => {
+    if (!judgmentState?.exilePlayerId) return null;
+    return state.players.find((p) => p.id === judgmentState.exilePlayerId) ?? null;
+  }, [judgmentState?.exilePlayerId, state.players]);
+  const exiledSeatSlot = useMemo(() => {
+    if (!judgmentState?.exilePlayerId) return 0;
+    const ordered = [...state.players].sort(
+      (a, b) => a.seatIndex - b.seatIndex || a.id.localeCompare(b.id)
+    );
+    const idx = ordered.findIndex((p) => p.id === judgmentState.exilePlayerId);
+    return idx >= 0 ? idx : 0;
+  }, [judgmentState?.exilePlayerId, state.players]);
+
+  const isExileCinemaActive = Boolean(
+    state.phase === 'EXECUTION' &&
+      !state.pause.isPaused &&
+      judgmentState?.stage === 'exile' &&
+      judgmentState.exilePlayerId &&
+      judgmentState.exileStartsAt != null &&
+      judgmentState.exileDurationMs > 0
+  );
+
+  const exileProgress =
+    judgmentState?.stage === 'exile' &&
+    judgmentState.exileStartsAt != null &&
+    judgmentState.exileDurationMs > 0
+      ? Math.max(
+          0,
+          Math.min(1, (judgmentNowMs - judgmentState.exileStartsAt) / judgmentState.exileDurationMs)
+        )
+      : 0;
+
+  const exileFrame = useMemo(() => {
+    if (!isExileCinemaActive || !judgmentState) return null;
+    return evaluateExileTimeline(
+      exileProgress,
+      exiledSeatSlot,
+      Math.max(1, state.players.length)
+    );
+  }, [isExileCinemaActive, judgmentState?.eventId, exiledSeatSlot, exileProgress, state.players.length]);
+
+  const exileRemainingMs =
+    judgmentState?.stage === 'exile' && judgmentState.exileEndsAt != null
+      ? Math.max(0, judgmentState.exileEndsAt - judgmentNowMs)
+      : null;
+
+  useEffect(() => {
+    if (state.phase !== 'EXECUTION' || !judgmentState || judgmentState.stage !== 'exile') {
+      doorAudioStateRef.current = { eventId: null, opened: false, closed: false };
+      return;
+    }
+    const rec = doorAudioStateRef.current;
+    if (rec.eventId !== judgmentState.eventId) {
+      // Seed past-cue flags on mid-exile reconnect so prior door SFX never replay retroactively
+      rec.eventId = judgmentState.eventId;
+      rec.opened = exileProgress > 0.65;
+      rec.closed = exileProgress > 0.94;
+      return;
+    }
+    if (state.pause.isPaused) return;
+    if (!rec.opened && exileProgress >= 0.54) {
+      rec.opened = true;
+      audioEngine.playDoorOpenCue();
+    }
+    if (!rec.closed && exileProgress >= 0.88) {
+      rec.closed = true;
+      audioEngine.playDoorCloseCue();
+    }
+  }, [state.phase, state.pause.isPaused, judgmentState, exileProgress]);
+
+  const showExileCutTransition = Boolean(
+    isExileCinemaActive && exileFrame?.inCutTransition && !prefersReducedMotion
+  );
+
+  const exileVerdictBanner =
+    isExileCinemaActive && judgmentState ? (
+      <div
+        role="status"
+        aria-live="polite"
+        data-exile-banner="true"
+        className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-30 pointer-events-none w-[calc(100%-1.5rem)] max-w-md"
+      >
+        <div className="px-4 py-2.5 rounded-[2px] border-2 border-[#B58A4A] bg-[#14161D]/92 shadow-[0_6px_0_rgba(10,11,15,0.65)] flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
+              The Manor&apos;s Judgment
+            </p>
+            <p className="font-display text-base sm:text-lg text-[#F4ECDA] truncate">
+              Exiling{' '}
+              {exiledPublicPlayer?.name ??
+                state.voteStatus?.tallySummary?.eliminatedPlayerName ??
+                'Participant'}
+            </p>
+            {state.voteStatus?.tallySummary?.revealedRoleName && (
+              <p className="font-mono text-[11px] text-[#E8D9B7] truncate">
+                Revealed Role: {state.voteStatus.tallySummary.revealedRoleName}
+              </p>
+            )}
+          </div>
+          {exileRemainingMs !== null && (
+            <StatusTag tone="crimson" className="shrink-0 tabular-nums">
+              {Math.max(1, Math.ceil(exileRemainingMs / 1000))}s
+            </StatusTag>
+          )}
+        </div>
+      </div>
+    ) : null;
 
   const nightCutoffClosed = Boolean(
     state.phase === 'NIGHT_ACTIONS' &&
@@ -557,7 +720,7 @@ export function Game3DPage({
                 resuming={false}
                 transparentScene={true}
               />
-            ) : (
+            ) : isExileCinemaActive ? null : (
               <CinematicNarrator
                 event={state.narrator}
                 remainingMs={remainingMs}
@@ -576,6 +739,23 @@ export function Game3DPage({
             )}
           </main>
         </div>
+
+        <VotingResultsModal
+          open={isResultsRevealOpen}
+          voteStatus={state.voteStatus}
+          disableBackdropBlur={true}
+          hideCloseButton={Boolean(judgmentState)}
+          revealRemainingMs={resultsRevealRemainingMs}
+          willExile={willExileJudgment}
+        />
+        {exileVerdictBanner}
+        {showExileCutTransition && (
+          <div
+            aria-hidden="true"
+            data-exile-cut-dissolve="true"
+            className="fixed inset-0 z-20 pointer-events-none bg-[#0d0f15]"
+          />
+        )}
       </div>
     );
   }
@@ -893,7 +1073,7 @@ export function Game3DPage({
         </PixelNotice>
       )}
 
-      {pauseViewNode ?? victoryViewNode ?? (
+      {pauseViewNode ?? victoryViewNode ?? (isExileCinemaActive ? null : (
         <>
           <CinematicNarrator
             event={state.narrator}
@@ -915,7 +1095,7 @@ export function Game3DPage({
           {roleAssignmentNotice}
           {privateEventsSection}
         </>
-      )}
+      ))}
     </div>
   );
 
@@ -1190,7 +1370,10 @@ export function Game3DPage({
   const fullScreenMobileNode = pauseViewNode ?? victoryViewNode;
 
   const showMobileInteractiveDeck =
-    !fullScreenMobileNode && state.phase !== 'LOBBY' && state.phase !== 'VICTORY_CHECK';
+    !fullScreenMobileNode &&
+    !isExileCinemaActive &&
+    state.phase !== 'LOBBY' &&
+    state.phase !== 'VICTORY_CHECK';
 
   const mobileDeckCards = showMobileInteractiveDeck
     ? buildSkillDeckCards(state, {
@@ -1565,10 +1748,21 @@ export function Game3DPage({
         overlays={
           <>
             <VotingResultsModal
-              open={state.phase === 'EXECUTION'}
+              open={isResultsRevealOpen}
               voteStatus={state.voteStatus}
               disableBackdropBlur={true}
+              hideCloseButton={Boolean(judgmentState)}
+              revealRemainingMs={resultsRevealRemainingMs}
+              willExile={willExileJudgment}
             />
+            {exileVerdictBanner}
+            {showExileCutTransition && (
+              <div
+                aria-hidden="true"
+                data-exile-cut-dissolve="true"
+                className="fixed inset-0 z-20 pointer-events-none bg-[#0d0f15]"
+              />
+            )}
 
             <PrivateRoleOverlay
               open={roleOverlayOpen}

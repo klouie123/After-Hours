@@ -1,4 +1,4 @@
-import type { GamePhase } from '../shared/types.ts';
+import type { GamePhase, JudgmentStateDTO } from '../shared/types.ts';
 import {
   BEDROOM_BED_ANCHOR,
   BEDROOM_ROAM_NODE_IDS,
@@ -17,6 +17,7 @@ import {
   clampAndSlideFoyerStep,
   computeDirectionYaw,
   computeFoyerSpawnPosition,
+  evaluateExileTimeline,
   findNearestWaypointId,
   findShortestWaypointPath,
   getZoneForPhase,
@@ -52,7 +53,9 @@ export interface MovementRoomLike {
   };
   pause: {
     isPaused: boolean;
+    pausedAt?: number | null;
   };
+  judgment?: JudgmentStateDTO | null;
   players: Map<
     string,
     {
@@ -105,6 +108,15 @@ export interface BedroomAssignment {
   createdAt: number;
 }
 
+interface ActiveExileTracking {
+  eventId: string;
+  playerId: string;
+  startsAt: number;
+  endsAt: number;
+  durationMs: number;
+  frozenProgress: number | null;
+}
+
 interface RoomMovementState {
   roomId: string;
   matchId: string;
@@ -114,6 +126,7 @@ interface RoomMovementState {
   foyerGraph: ManorWaypointGraph;
   bedroomGraph: ManorWaypointGraph;
   bedrooms: Map<string, BedroomAssignment>;
+  activeExile: ActiveExileTracking | null;
   lastPhase: GamePhase;
   wasPaused: boolean;
   lastTickAtMs: number;
@@ -318,6 +331,7 @@ export class MovementManager {
     if (!state) return;
     state.matchId = newMatchId;
     state.bedrooms.clear();
+    state.activeExile = null;
   }
 
   public cleanupRoom(roomId: string): void {
@@ -419,6 +433,7 @@ export class MovementManager {
   ): MovementSnapshotMessage | null {
     if (room.settings.gameMode !== '3d') return null;
     const state = this.ensureRoomState(room, now);
+    this.syncExileFromRoom(state, room, now);
     const scope = { roomId: room.id, matchId: state.matchId };
     const viewerPlayerId = viewer?.playerId ?? null;
     const isDisplayMode = viewer ? viewer.isDisplayMode : true;
@@ -672,12 +687,14 @@ export class MovementManager {
     if (room.settings.gameMode !== '3d') return null;
     const state = this.ensureRoomState(room, now);
     const prevPhase = state.lastPhase;
+    const prevZone = state.activeZone;
     const nextZone = getZoneForPhase(room.phase);
-    const zoneChanged = state.activeZone !== nextZone;
     const enteringNightBedroom = isNightBedroomPhase(room.phase);
     state.lastPhase = room.phase;
     state.activeZone = nextZone;
     state.lastTickAtMs = now;
+    this.syncExileFromRoom(state, room, now);
+    const zoneChanged = prevZone !== state.activeZone;
 
     const allowed = isMovementAllowedInPhase(room.phase);
     const updates: MovementActorState[] = [];
@@ -691,6 +708,16 @@ export class MovementManager {
       actor.inputDz = 0;
       actor.vx = 0;
       actor.vz = 0;
+
+      // Stage 7D: Exiled participant walks along the deterministic Judgment path
+      if (state.activeExile && state.activeExile.playerId === actor.id) {
+        this.applyExileStep(state, room, actor, now);
+        if (prevPhase !== room.phase || zoneChanged || hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
+        continue;
+      }
 
       // Eliminated actors remain seated in Council Chamber (Ghost Realm is Stage 7E)
       if (!player.isAlive) {
@@ -800,9 +827,10 @@ export class MovementManager {
 
     const state = this.ensureRoomState(room, now);
 
-    // Freeze immediately while paused — preserve exact coordinates & paths for smooth resume
+    // Freeze immediately while paused — preserve exact coordinates & exile progress for smooth resume
     if (room.pause.isPaused) {
       state.wasPaused = true;
+      this.syncExileFromRoom(state, room, now);
       state.lastTickAtMs = now;
       return null;
     }
@@ -823,6 +851,8 @@ export class MovementManager {
         return transitionDelta;
       }
     }
+
+    this.syncExileFromRoom(state, room, now);
 
     const movementAllowed = isMovementAllowedInPhase(room.phase);
     const updates: MovementActorState[] = [];
@@ -884,6 +914,16 @@ export class MovementManager {
         } else {
           this.placeActorAtCouncilSeat(state, actor, now);
         }
+        if (hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
+        continue;
+      }
+
+      // Stage 7D: Exiled participant walks along deterministic Manor's Judgment exit path
+      if (state.activeExile && state.activeExile.playerId === actor.id) {
+        this.applyExileStep(state, room, actor, now);
         if (hasMaterialChange(actor)) {
           markEmitted(actor);
           updates.push(toPublicActor(actor));
@@ -1263,6 +1303,7 @@ export class MovementManager {
         foyerGraph: buildFoyerWaypointGraph(count),
         bedroomGraph: buildBedroomWaypointGraph(),
         bedrooms: new Map(),
+        activeExile: null,
         lastPhase: room.phase,
         wasPaused: room.pause.isPaused,
         lastTickAtMs: now,
@@ -1276,6 +1317,7 @@ export class MovementManager {
     if (state.matchId !== matchId) {
       state.matchId = matchId;
       state.bedrooms.clear();
+      state.activeExile = null;
     }
 
     if (state.rosterSignature !== rosterSignature) {
@@ -1287,6 +1329,109 @@ export class MovementManager {
     }
 
     return state;
+  }
+
+  private syncExileFromRoom(
+    state: RoomMovementState,
+    room: MovementRoomLike,
+    now: number
+  ): void {
+    const j = room.judgment;
+    if (
+      room.settings.gameMode !== '3d' ||
+      room.phase !== 'EXECUTION' ||
+      !j ||
+      j.stage !== 'exile' ||
+      !j.exilePlayerId
+    ) {
+      state.activeExile = null;
+      if (!isNightBedroomPhase(room.phase)) {
+        state.activeZone = getZoneForPhase(room.phase);
+      }
+      return;
+    }
+
+    const durationMs = j.exileDurationMs > 0 ? j.exileDurationMs : 10_000;
+    const startsAt = j.exileStartsAt ?? now;
+    const endsAt = j.exileEndsAt ?? startsAt + durationMs;
+
+    if (!state.activeExile || state.activeExile.eventId !== j.eventId) {
+      state.activeExile = {
+        eventId: j.eventId,
+        playerId: j.exilePlayerId,
+        startsAt,
+        endsAt,
+        durationMs,
+        frozenProgress: null,
+      };
+    } else {
+      state.activeExile.startsAt = startsAt;
+      state.activeExile.endsAt = endsAt;
+      state.activeExile.durationMs = durationMs;
+    }
+
+    let progress: number;
+    if (room.pause.isPaused) {
+      if (state.activeExile.frozenProgress !== null) {
+        progress = state.activeExile.frozenProgress;
+      } else {
+        const refNow =
+          typeof room.pause.pausedAt === 'number' ? room.pause.pausedAt : state.lastTickAtMs;
+        progress = Math.max(0, Math.min(1, (refNow - startsAt) / durationMs));
+        state.activeExile.frozenProgress = progress;
+      }
+    } else {
+      state.activeExile.frozenProgress = null;
+      progress = Math.max(0, Math.min(1, (now - startsAt) / durationMs));
+    }
+
+    const exiledActor = state.actors.get(state.activeExile.playerId);
+    if (exiledActor) {
+      const frame = evaluateExileTimeline(
+        progress,
+        exiledActor.seatSlotIndex,
+        state.councilGraph.playerCount,
+        state.councilGraph
+      );
+      state.activeZone = frame.zone;
+    } else {
+      state.activeZone = progress < 0.42 ? 'council' : 'foyer';
+    }
+  }
+
+  private applyExileStep(
+    state: RoomMovementState,
+    room: MovementRoomLike,
+    actor: ActorMovementInternal,
+    now: number
+  ): void {
+    const active = state.activeExile;
+    if (!active) return;
+    const rawProgress =
+      room.pause.isPaused && active.frozenProgress !== null
+        ? active.frozenProgress
+        : Math.max(0, Math.min(1, (now - active.startsAt) / active.durationMs));
+    const frame = evaluateExileTimeline(
+      rawProgress,
+      actor.seatSlotIndex,
+      state.councilGraph.playerCount,
+      state.councilGraph
+    );
+    actor.zone = frame.zone;
+    actor.nodeId = frame.nodeId;
+    actor.targetNodeId = null;
+    actor.pathQueue = [];
+    actor.x = frame.x;
+    actor.z = frame.z;
+    actor.yaw = frame.yaw;
+    actor.pose = frame.pose;
+    actor.speed = frame.speed;
+    actor.vx = 0;
+    actor.vz = 0;
+    actor.inputDx = 0;
+    actor.inputDz = 0;
+    actor.updatedAt = now;
+    state.activeZone = frame.zone;
   }
 
   private syncActorsWithRoster(
@@ -1386,7 +1531,11 @@ export class MovementManager {
       existing.seatSlotIndex = slotIdx;
       existing.seatNodeId = seatNode.id;
 
-      if (!player.isAlive && (existing.zone === 'foyer' || isBedroomZone(existing.zone))) {
+      if (
+        !player.isAlive &&
+        !(state.activeExile && state.activeExile.playerId === player.id) &&
+        (existing.zone === 'foyer' || isBedroomZone(existing.zone))
+      ) {
         state.bedrooms.delete(player.id);
         this.placeActorAtCouncilSeat(state, existing, now);
         markEmitted(existing);

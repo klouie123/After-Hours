@@ -1,4 +1,4 @@
-import type { AvatarId, GamePhase } from '../../shared/types.ts';
+import type { AvatarId, GamePhase, JudgmentStateDTO } from '../../shared/types.ts';
 
 export type ManorQualityTier = 'desktop' | 'mobile_conservative' | 'software_safe';
 
@@ -49,8 +49,11 @@ export interface ManorSceneInput {
   phase: GamePhase;
   dayNumber: number;
   isPaused: boolean;
+  pausedAt?: number | null;
+  serverTime?: number;
   isDisplayMode: boolean;
   localPlayerId?: string | null;
+  judgment?: JudgmentStateDTO | null;
   players: readonly ManorScenePlayer[];
 }
 

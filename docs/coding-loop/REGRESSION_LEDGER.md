@@ -363,3 +363,17 @@
 | Stage 7D-A Audit Report | Created `docs/dual-mode-architecture/STAGE7D_A_THE_MANORS_JUDGMENT_ARCHITECTURE_AUDIT.md` | `VERIFIED` | Covers voting audit, 5s reveal vs. `executionDurationSec`, role-reveal preservation (supersedes `DEC-053`), stubby `0.9m` Foyer doors & overlapping lancet window, `isAlive`/`rig.isEliminated` lock, `VotingResultsModal` gating, fixed camera cut, pause/disconnect recovery, 33-case test plan, and staged Stage 7D plan |
 | Automated Tests / Lint / Build | **NOT RE-RUN (read-only docs turn)** | `VERIFIED` | Last verified code baseline remains Stage 7C (`253/253` suites, `tsc --noEmit` 0 errors, `npm run build` green, `ZERO MATCHES (CLEAN)` 2D bundle) |
 | Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7D without explicit human approval** |
+
+---
+
+## Stage 7D *THE MANOR'S JUDGMENT* Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 259 test suites passed** | `VERIFIED` | `253` prior suites + `6` Stage 7D suites (`tests/stage7dTheManorsJudgment.test.ts`): `5,000ms` results + `10,000ms` exile (`15,000ms` total), ties `5,000ms` only, 2D untouched, Option A secrecy & role reveal preservation, pillar clearance & continuous exile timeline, full-height/passage doors & `<= 5` light budget, human/bot parity & pause freeze, Supabase-compatible cold recovery, `ManorEngine` zones/cameras/fallback/cleanup, SSR Display & Participant HUD/banner/dissolve checks, zero `backdrop-blur`, 2D static isolation |
+| TypeScript & Applet Lint | `npm run lint` (`tsc --noEmit`) + `lint_applet` | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `1.42s`, `server.js` `422.3kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-CfXgPBPH.js` (`22.29 kB`), `Game3DPage-Dd6PRVaH.js` (`48.83 kB`), `useHumanMovement-BdMzOt6K.js` (`642.30 kB`); `index-BE3Pw9Aa.js` (`1,100.93 kB`) |
+| 2D Entry Bundle Isolation | `grep -oE ... dist/assets/index-BE3Pw9Aa.js` | **`ZERO_MATCHES`** | `VERIFIED` | Zero `WebGLRenderer`/`PerspectiveCamera`/`proceduralFoyer`/`proceduralBedroom`/`VirtualJoystick`/`LandscapeOrientationGate`/`NightSkillCardFlight`/`evaluateExileTimeline`/`FOYER_OBSTACLES`/`BEDROOM_OBSTACLES`/`exile-banner`; `GamePage.tsx`, `LobbyPage.tsx`, `game/*`, and `supabase/migrations/*` untouched |
+| Non-Blocking Pre-Existing Note | Headless test & Stage 6E (23) timing note | **Recorded** | `VERIFIED` | `THREE.Material: parameter 'map' has value of undefined.` in Node without browser canvas; Stage 6E (23) observed once (~5.8% probability) rolling two consecutive idle dwells inside its 12s loop before passing cleanly in final 259/259 suite run |
+| Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7E without explicit human approval** |
+

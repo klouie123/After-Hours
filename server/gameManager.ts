@@ -15,6 +15,7 @@ import {
   type GamePhase,
   type HostBotConfigView,
   type HostBotGuestConfig,
+  type JudgmentStateDTO,
   type PrivateActionPrompt,
   type PrivateEvent,
   type PrivateRolePayload,
@@ -39,7 +40,9 @@ import {
   pickNextBotName,
 } from '../shared/botConfig.ts';
 import {
+  EXILE_CINEMATIC_MS,
   NIGHT_ACTION_CUTOFF_MS,
+  VOTING_RESULTS_REVEAL_MS,
   type MovementInputMessage,
   type MovementServerMessage,
   type MovementSnapshotMessage,
@@ -216,6 +219,7 @@ export interface ServerRoom {
   botLanguage?: BotLanguage;
   abandonedVoterIds?: Set<string>;
   nightSkippedPromptIds?: Set<string>;
+  judgment?: JudgmentStateDTO | null;
 }
 
 type BotStepStatus = 'pending' | 'completed' | 'permanent_failed' | 'retry_exhausted';
@@ -524,6 +528,7 @@ export class AfterHoursGameManager {
       idempotencyKeys: Array.from(room.idempotencyKeys).slice(-250),
       hostDisconnectedAt: room.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: room.pendingAdvanceAfterSubmitTimer ?? null,
+      judgment: room.judgment ? { ...room.judgment } : null,
       isQaBotMatch: Boolean(room.hasBotParticipants),
       botLanguage: normalizeBotLanguage(room.botLanguage),
     };
@@ -612,6 +617,35 @@ export class AfterHoursGameManager {
       gameMode: normalizeGameMode(rawSettings.gameMode),
     };
 
+    let hydratedJudgment: JudgmentStateDTO | null = snapshot.judgment
+      ? { ...snapshot.judgment }
+      : null;
+    if (!hydratedJudgment && snapshot.phase === 'EXECUTION' && hydratedSettings.gameMode === '3d') {
+      const elimId = snapshot.lastVoteSummary?.eliminatedPlayerId ?? null;
+      const totalMs = elimId ? VOTING_RESULTS_REVEAL_MS + EXILE_CINEMATIC_MS : VOTING_RESULTS_REVEAL_MS;
+      const refNow =
+        snapshot.pause.isPaused && snapshot.pause.pausedAt !== null
+          ? snapshot.pause.pausedAt
+          : null;
+      const endAt =
+        refNow !== null && snapshot.pause.pausedRemainingMs !== null
+          ? refNow + Math.max(0, snapshot.pause.pausedRemainingMs)
+          : (snapshot.phaseDeadlineAt ?? snapshot.phaseStartedAt + totalMs);
+      const startAt = endAt - totalMs;
+      const resultsEndedAt = startAt + VOTING_RESULTS_REVEAL_MS;
+      const evalAt = refNow ?? Date.now();
+      hydratedJudgment = {
+        eventId: `judgment-${snapshot.sessionId}-d${snapshot.dayNumber}-${elimId ?? 'none'}`,
+        stage: elimId && evalAt >= resultsEndedAt ? 'exile' : 'results',
+        resultsStartedAt: startAt,
+        resultsEndsAt: resultsEndedAt,
+        exileStartsAt: elimId ? resultsEndedAt : null,
+        exileEndsAt: elimId ? endAt : null,
+        exileDurationMs: elimId ? EXILE_CINEMATIC_MS : 0,
+        exilePlayerId: elimId,
+      };
+    }
+
     return {
       id: snapshot.id,
       sessionId: snapshot.sessionId,
@@ -661,6 +695,7 @@ export class AfterHoursGameManager {
       idempotencyKeys: new Set(snapshot.idempotencyKeys),
       hostDisconnectedAt: snapshot.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer,
+      judgment: hydratedJudgment,
       hasBotParticipants: Boolean(snapshot.isQaBotMatch),
       botLanguage: normalizeBotLanguage(snapshot.botLanguage),
       nightSkippedPromptIds,
@@ -840,6 +875,17 @@ export class AfterHoursGameManager {
         room.phaseDeadlineAt = now + 10_000;
       } else if (room.phaseDeadlineAt && room.phaseDeadlineAt <= now) {
         this.tickRoom(room, now);
+      } else if (
+        room.phase === 'EXECUTION' &&
+        room.settings.gameMode === '3d' &&
+        room.judgment &&
+        room.judgment.stage === 'results' &&
+        room.judgment.exilePlayerId &&
+        room.judgment.exileStartsAt !== null &&
+        now >= room.judgment.exileStartsAt
+      ) {
+        room.judgment.stage = 'exile';
+        advancedRooms += 1;
       }
 
       if (room.phase !== beforePhase || room.nightQueueIndex !== beforeNightIdx) {
@@ -1007,6 +1053,7 @@ export class AfterHoursGameManager {
       idempotencyKeys: new Set(),
       hostDisconnectedAt: null,
       pendingAdvanceAfterSubmitTimer: null,
+      judgment: null,
       botLanguage: DEFAULT_BOT_LANGUAGE,
     };
     room.narratorHistory.push(room.narrator);
@@ -1886,6 +1933,7 @@ export class AfterHoursGameManager {
     room.votes = new Map();
     room.abandonedVoterIds = new Set();
     room.lastVoteSummary = undefined;
+    room.judgment = null;
     room.independentWinners = [];
     room.victory = null;
     room.pause = createInitialPauseRecord();
@@ -1931,6 +1979,7 @@ export class AfterHoursGameManager {
     room.votes = new Map();
     room.abandonedVoterIds = new Set();
     room.lastVoteSummary = undefined;
+    room.judgment = null;
     room.independentWinners = [];
     room.victory = null;
     room.pendingAdvanceAfterSubmitTimer = null;
@@ -1971,6 +2020,7 @@ export class AfterHoursGameManager {
     room.phaseDeadlineAt = null;
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
+    room.judgment = null;
 
     const result = {
       isGameOver: true,
@@ -2059,9 +2109,22 @@ export class AfterHoursGameManager {
     });
     if (!res.ok) return res;
 
+    const pausedAt = room.pause.pausedAt;
     room.pause = res.next;
     room.phaseDeadlineAt = res.restoredPhaseDeadlineAt;
     room.nightStepDeadlineAt = res.restoredNightStepDeadlineAt;
+    if (room.phase === 'EXECUTION' && room.judgment && pausedAt !== null) {
+      const shiftMs = Math.max(0, now - pausedAt);
+      room.judgment = {
+        ...room.judgment,
+        resultsStartedAt: room.judgment.resultsStartedAt + shiftMs,
+        resultsEndsAt: room.judgment.resultsEndsAt + shiftMs,
+        exileStartsAt:
+          room.judgment.exileStartsAt !== null ? room.judgment.exileStartsAt + shiftMs : null,
+        exileEndsAt:
+          room.judgment.exileEndsAt !== null ? room.judgment.exileEndsAt + shiftMs : null,
+      };
+    }
     this.movementManager.onPauseChanged(room, now);
 
     // Restore neutral narrator text so no secret leaks on resume
@@ -2693,6 +2756,23 @@ export class AfterHoursGameManager {
         this.processMovement(room, now);
       }
       return;
+    }
+
+    if (
+      room.phase === 'EXECUTION' &&
+      room.settings.gameMode === '3d' &&
+      room.judgment &&
+      room.judgment.stage === 'results' &&
+      room.judgment.exilePlayerId &&
+      room.judgment.exileStartsAt !== null &&
+      now >= room.judgment.exileStartsAt &&
+      (room.phaseDeadlineAt === null || now < room.phaseDeadlineAt)
+    ) {
+      room.judgment = {
+        ...room.judgment,
+        stage: 'exile',
+      };
+      this.emit(room);
     }
 
     if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
@@ -3499,6 +3579,7 @@ export class AfterHoursGameManager {
     room.phase = 'EXECUTION';
     room.phaseStartedAt = now;
     room.phaseDeadlineAt = now + room.settings.executionDurationSec * 1000;
+    room.judgment = null;
 
     // Snapshot every player alive when voting concludes BEFORE marking any victim eliminated,
     // so the anonymous tally popup includes every living candidate (including 0-vote players).
@@ -3618,6 +3699,41 @@ export class AfterHoursGameManager {
 
     // Assassin elimination transitions to VICTORY_CHECK -> GAME_OVER (Crew victory); no helper promotion.
 
+    if (room.settings.gameMode === '3d') {
+      const resultsStartedAt = now;
+      const resultsEndsAt = now + VOTING_RESULTS_REVEAL_MS;
+      const elimId = tally.eliminatedPlayerId;
+      if (elimId) {
+        const exileStartsAt = resultsEndsAt;
+        const exileEndsAt = exileStartsAt + EXILE_CINEMATIC_MS;
+        room.phaseDeadlineAt = exileEndsAt;
+        room.judgment = {
+          eventId: `judgment-${room.sessionId}-d${room.dayNumber}-${elimId}`,
+          stage: 'results',
+          resultsStartedAt,
+          resultsEndsAt,
+          exileStartsAt,
+          exileEndsAt,
+          exileDurationMs: EXILE_CINEMATIC_MS,
+          exilePlayerId: elimId,
+        };
+      } else {
+        room.phaseDeadlineAt = resultsEndsAt;
+        room.judgment = {
+          eventId: `judgment-${room.sessionId}-d${room.dayNumber}-none`,
+          stage: 'results',
+          resultsStartedAt,
+          resultsEndsAt,
+          exileStartsAt: null,
+          exileEndsAt: null,
+          exileDurationMs: 0,
+          exilePlayerId: null,
+        };
+      }
+    } else {
+      room.judgment = null;
+    }
+
     this.pushNarrator(
       room,
       buildExecutionNarration(this.nextId('nar'), room.dayNumber, eliminatedInfo, tally.wasTie)
@@ -3630,6 +3746,7 @@ export class AfterHoursGameManager {
     room.phase = 'VICTORY_CHECK';
     room.phaseStartedAt = now;
     room.phaseDeadlineAt = null;
+    room.judgment = null;
 
     const result = evaluateVictory({
       players: Array.from(room.players.values()),
@@ -3669,6 +3786,7 @@ export class AfterHoursGameManager {
     room.phaseDeadlineAt = null;
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
+    room.judgment = null;
     room.pause = createInitialPauseRecord();
 
     // Reveal all identities strictly at GAME_OVER
@@ -4010,6 +4128,10 @@ export class AfterHoursGameManager {
       activePrompt,
       privateEvents: player && !isDisplayMode ? room.privateEvents.get(player.id) ?? [] : [],
       voteStatus,
+      judgment:
+        room.phase === 'EXECUTION' && room.settings.gameMode === '3d' && room.judgment
+          ? { ...room.judgment }
+          : null,
       allowedChatChannels,
       chat,
       victory: room.phase === 'GAME_OVER' ? room.victory : null,

@@ -25,8 +25,11 @@ export function buildPublicManorSceneInput(state: ClientGameState): ManorSceneIn
     phase: state.phase,
     dayNumber: state.dayNumber,
     isPaused: Boolean(state.pause?.isPaused),
+    pausedAt: state.pause?.pausedAt ?? null,
+    serverTime: state.serverTime,
     isDisplayMode: Boolean(state.isDisplayMode),
     localPlayerId: state.self?.id ?? null,
+    judgment: state.phase === 'EXECUTION' ? (state.judgment ?? null) : null,
     players,
   };
 }

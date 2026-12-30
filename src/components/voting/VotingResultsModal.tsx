@@ -8,11 +8,17 @@ export function VotingResultsModal({
   voteStatus,
   onClose,
   disableBackdropBlur = false,
+  hideCloseButton = false,
+  revealRemainingMs = null,
+  willExile = false,
 }: {
   open: boolean;
   voteStatus: VoteStatusDTO | null;
   onClose?: () => void;
   disableBackdropBlur?: boolean;
+  hideCloseButton?: boolean;
+  revealRemainingMs?: number | null;
+  willExile?: boolean;
 }) {
   if (!open || !voteStatus?.tallySummary) return null;
 
@@ -31,7 +37,7 @@ export function VotingResultsModal({
       aria-modal="true"
       aria-label="Voting Results Verdict"
       onClick={(e) => {
-        if (e.target === e.currentTarget && onClose) onClose();
+        if (e.target === e.currentTarget && !hideCloseButton && onClose) onClose();
       }}
     >
       <PixelPanel tone="brass" className="w-full max-w-lg max-h-[85dvh] flex flex-col p-5 sm:p-6 space-y-4 shadow-2xl">
@@ -53,16 +59,24 @@ export function VotingResultsModal({
               </h2>
             </div>
           </div>
-          {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close voting results"
-              className="w-9 h-9 rounded-[2px] border-2 border-[#464652] bg-[#17191F] text-[#E8D9B7] flex items-center justify-center hover:border-[#B58A4A]"
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-            </button>
-          )}
+          <div className="flex items-center gap-2 shrink-0">
+            {typeof revealRemainingMs === 'number' && Number.isFinite(revealRemainingMs) && (
+              <StatusTag tone="brass" className="tabular-nums">
+                {willExile ? 'Exile in ' : 'Closing in '}
+                {Math.max(0, Math.ceil(revealRemainingMs / 1000))}s
+              </StatusTag>
+            )}
+            {!hideCloseButton && onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close voting results"
+                className="w-9 h-9 rounded-[2px] border-2 border-[#464652] bg-[#17191F] text-[#E8D9B7] flex items-center justify-center hover:border-[#B58A4A]"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="space-y-1.5 text-sm text-[#E8D9B7]">
