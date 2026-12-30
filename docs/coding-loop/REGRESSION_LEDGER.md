@@ -316,3 +316,15 @@
 | ESLint Check | `package.json` inspection | **NOT CONFIGURED** | `VERIFIED` | Repo uses `tsc --noEmit` as `npm run lint` |
 | Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)`, `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)`, plus Vite 500 kB chunk warning |
 | Live Browser WebGL / Mobile GPU / Live Supabase QA | Real Chrome/Safari WebGL, FPS & live PostgreSQL instance | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Final Stage of Stage 6 (Do NOT begin Stage 7)** |
+
+---
+
+## Stage 7A Full 3D Manor Gameplay Architecture & Human Movement Audit Ledger (Read-Only)
+
+| Check / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- |
+| Application Source Code Integrity | **0 source files modified** | `VERIFIED` | Read-only audit: `src/`, `server/`, `game/`, `shared/`, `server.ts`, `tests/`, `supabase/`, and `package.json` completely untouched |
+| Stage 7A Audit Report | Created `docs/dual-mode-architecture/STAGE7A_FULL_3D_MANOR_GAMEPLAY_ARCHITECTURE_AUDIT.md` | `VERIFIED` | Covers all 22 sections including dedicated Section 13 (*THE MANOR'S JUDGMENT* A–I + 18-case test plan), camera FOV math, zone-filtered WS design, 10s cutoff analysis, anonymous killer model, *THE FORGOTTEN EVIDENCE* ghost tasks, and Stage 7B–7F roadmap |
+| Automated Tests / Lint / Build | **NOT RE-RUN (read-only docs turn)** | `VERIFIED` | Last verified code baseline remains Stage 6E (`237/237` suites, `tsc --noEmit` 0 errors, `npm run build` green, `CLEAN_2D_BUNDLE`) |
+| Real Device / Browser WebGL / Live Supabase QA | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7B without explicit human approval** |
+
