@@ -36,7 +36,8 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Stage 6C — Bot Intelligence, Conversation & Social Behaviour** | Deeply frozen `BotSocialObservation`, deterministic local EN/FIL `botConversationEngine.ts` (8 distinct personalities, safety guards), bounded pause-safe social scheduler, internal server-only `postInternalBotChat` (`sendChatMessage` still rejects bots), difficulty/evidence-aware `botEngine.ts` (`BotReasoningContext`), zero external AI / zero SQL migrations / zero new HTTP endpoints, +6 test suites | **COMPLETE (reviewed · 1 follow-up fixed in 6C.1)** | Superseded by 6C.1 |
 | **Stage 6C.1 — Channel-Aware Bot Conversation Chain Reset** | Replaced single `botChainLength` with `botChainLengthByChannel` & `lastObservedHumanMessageIdByChannel` in `server/gameManager.ts` + `isAuthorizedHumanMessageForChannel` & `getBotActiveSocialChannel` helpers, +4 behavioral scheduler regression tests | **COMPLETE (verified · auth aligned in 6C.2)** | Superseded by 6C.2 |
 | **Stage 6C.2 — Bot Social Message Authorization Alignment** | Delegated `isAuthorizedHumanMessageForChannel()` directly to `getWritableChatChannels()` (with bot & pause guards) in `server/gameManager.ts` + 4 focused regression tests covering `NIGHT_ACTIONS`, `NIGHT_INTRO`, `ROLE_BRIEFING`, `GAME_OVER`, cross-channel isolation, and bot/system rejection | **COMPLETE (verified locally)** | Unlocked Stage 6D |
-| **Stage 6D — 3D Bot Movement, Navigation & Character Animation** | Pure `shared/manorMovement.ts` waypoint graph, ephemeral 3D-only `server/movementManager.ts`, `movement:snapshot`/`movement:delta` WS transport (zero `ClientGameState` or DB additions), `ChairRig`/`AvatarRig` split & GC-free animation in `src/3d/councilCharacters.ts`, `ManorEngine`/`realtime.ts`/`App.tsx` wiring, +7 test suites | **COMPLETE (verified locally)** | **HARD STOP — Awaiting approval before Stage 6E** |
+| **Stage 6D — 3D Bot Movement, Navigation & Character Animation** | Pure `shared/manorMovement.ts` waypoint graph, ephemeral 3D-only `server/movementManager.ts`, `movement:snapshot`/`movement:delta` WS transport (zero `ClientGameState` or DB additions), `ChairRig`/`AvatarRig` split & GC-free animation in `src/3d/councilCharacters.ts`, `ManorEngine`/`realtime.ts`/`App.tsx` wiring, +7 test suites | **COMPLETE (verified locally · refined in 6D.1)** | Superseded by 6D.1 |
+| **Stage 6D.1 — Phase-Transition No-Teleport Correction** | Replaced `actor.nodeId === actor.seatNodeId` with `isActorStationaryAtSeat()` (coordinates + target + path state) in `server/movementManager.ts`, added `roomsById` cleanup guards in `server/gameManager.ts` + graceful WS/movement shutdown disposal in `server.ts`, +2 intermediate-coordinate regression suites | **COMPLETE (verified locally)** | **HARD STOP — Awaiting approval before Stage 6E** |
 
 ---
 
@@ -48,12 +49,12 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 
 ---
 
-## Last Verified Snapshot (`Stage 6D 3D Bot Movement` Gate)
+## Last Verified Snapshot (`Stage 6D.1 No-Teleport Correction` Gate)
 Verified via local execution:
-- `npm test` (`tsx tests/runAllTests.ts`): **All 203 test suites passed** (`196` prior + `7` Stage 6D suites in `tests/stage6dBotMovement.test.ts`; 0 failed, 0 skipped).
+- `npm test` (`tsx tests/runAllTests.ts`): **All 205 test suites passed** (`203` prior + `2` Stage 6D.1 suites in `tests/stage6dBotMovement.test.ts`; 0 failed, 0 skipped).
 - `npm run lint` (`tsc --noEmit`) + `lint_applet`: **0 errors**.
-- `compile_applet` + `npm run build`: **Succeeded** (`dist/` `1.18s`; `index-s6skRYuM.js` `1,099.15 kB` verified `CLEAN_2D_BUNDLE` with **0** `WebGLRenderer`/`PerspectiveCamera`/`lightingChoreography`/`buildManorWaypointGraph`/`MOVEMENT_ALLOWED_PHASES`/`applyMovementMessage` symbols; lazy chunks `GothicManorCanvas-Cvqc7oKg.js` `597.98 kB`, `Lobby3DPage-Didr6Rkc.js` `21.92 kB`, `Game3DPage-C-Ap-CK-.js` `39.08 kB`; `server.js` `365.3kb`).
-- `32/32` protected MP3 human audio baseline & `33/33` preserved AI Charon audio baseline: untouched in Stage 6D.
+- `compile_applet` + `npm run build`: **Succeeded** (`dist/` `1.40s`; `index-s6skRYuM.js` `1,099.15 kB` verified `CLEAN_2D_BUNDLE` with **0** `WebGLRenderer`/`PerspectiveCamera`/`lightingChoreography`/`buildManorWaypointGraph`/`MOVEMENT_ALLOWED_PHASES`/`applyMovementMessage` symbols; lazy chunks `GothicManorCanvas-Cvqc7oKg.js` `597.98 kB`, `Lobby3DPage-Didr6Rkc.js` `21.92 kB`, `Game3DPage-C-Ap-CK-.js` `39.08 kB`; `server.js` `365.8kb`).
+- `32/32` protected MP3 human audio baseline & `33/33` preserved AI Charon audio baseline: untouched in Stage 6D.1.
 - Live browser WebGL / mobile GPU FPS / live multi-client WS & Supabase PostgreSQL QA: **NOT RUN** (headless container only).
 
 ---

@@ -146,8 +146,16 @@ export interface MovementDeltaMessage {
 - **Resume (`resumeGame()`):** Resets `lastTickAtMs` cleanly and clamps `dt`, continuing from exact frozen coordinates with zero teleporting.
 - **Phase transitions:** Cancels incompatible wander paths immediately; displaced bots smoothly navigate back to their assigned seat at `BOT_RETURN_SPEED_MPS` and settle into `seated`.
 - **Reconnect / View switch (`Lobby3DPage` → `Game3DPage`):** Server sends `movement:snapshot` on `attachSession`; client caches latest snapshot scoped to the active 3D `roomCode` so scene mount hydrates immediately.
-- **Bot removal & room cleanup:** `removeBot()` removes the bot actor immediately (including compensating failure paths); `cleanupRoom()` drops room movement state and listeners cleanly.
+- **Bot removal & room cleanup:** `removeBot()` removes the bot actor immediately (including compensating failure paths); `cleanupRoom()` drops room movement state (`movementManager.cleanupRoom(roomId)`, `lastMovementPhaseByRoom`), and `getMovementSnapshot` / `syncMovementPhase` / `processMovement` guard against `roomsById` membership so cleaned-up rooms can never re-initialize movement state. On graceful shutdown, `server.ts` unsubscribes `unsubscribeMovementUpdates()`, closes `wss`, and calls `manager.getMovementManager().dispose()`.
 - **Hidden tab & WebGL context loss:** Existing `ManorEngine` visibility pause and context-loss/recovery halt and restore the single render loop cleanly with zero duplicate loops.
+
+### Stage 6D.1 Phase-Transition No-Teleport Correction
+- Replaced the insufficient `actor.nodeId === actor.seatNodeId` check in `MovementManager.onPhaseTransition()` and `tickRoom()` with a shared `isActorStationaryAtSeat(state, actor)` helper requiring:
+  1. `actor.nodeId === actor.seatNodeId`
+  2. `actor.pathQueue.length === 0 && actor.targetNodeId === null`
+  3. `Math.hypot(actor.x - seatNode.x, actor.z - seatNode.z) <= ARRIVAL_EPSILON`
+- A bot walking along the first segment from its seat toward its `stand_*` waypoint (where `nodeId` is still `seat_*`) now keeps its exact physical `(x, z)` coordinates on phase transition, cancels its incompatible wander path, sets `targetNodeId = seatNodeId`, and walks smoothly back to its assigned seat without teleporting.
+- Only genuinely stationary bots already resting within `ARRIVAL_EPSILON` of their seat use the immediate seated branch.
 
 ---
 
@@ -162,31 +170,34 @@ export interface MovementDeltaMessage {
 
 ## 8. Verification Results
 
-Executed locally in `/app/applet` after final test fix (`tests/stage6dBotMovement.test.ts:473`):
+Executed locally in `/app/applet` after final Stage 6D.1 code and test edits:
 
 | Check | Command / Tool | Result | Notes |
 | --- | --- | --- | --- |
 | TypeScript check | `npm run lint` (`tsc --noEmit`) | **PASS (0 errors)** | Clean across `shared/`, `server/`, `src/`, `game/`, `tests/` |
 | Platform lint | `lint_applet` (`tsc --noEmit`) | **PASS (0 errors)** | Co-executed cleanly |
-| Automated tests | `npm test` (`tsx tests/runAllTests.ts`) | **PASS — 203/203 suites** | `196` prior + `7` new Stage 6D suites |
-| Frontend build | `npm run build` (`vite build`) | **PASS (`1.18s`)** | `dist/assets/index-s6skRYuM.js` (`1,099.15 kB`); lazy `Lobby3DPage-Didr6Rkc.js` (`21.92 kB`), `Game3DPage-C-Ap-CK-.js` (`39.08 kB`), `GothicManorCanvas-Cvqc7oKg.js` (`597.98 kB`) |
-| Backend build | `npm run build` (`esbuild server.ts`) | **PASS (`27ms`)** | `server.js` (`365.3kb`) |
+| Automated tests | `npm test` (`tsx tests/runAllTests.ts`) | **PASS — 205/205 suites** | `196` prior + `7` Stage 6D + `2` Stage 6D.1 suites (`tests/stage6dBotMovement.test.ts`) |
+| Frontend build | `npm run build` (`vite build`) | **PASS (`1.40s`)** | `dist/assets/index-s6skRYuM.js` (`1,099.15 kB`); lazy `Lobby3DPage-Didr6Rkc.js` (`21.92 kB`), `Game3DPage-C-Ap-CK-.js` (`39.08 kB`), `GothicManorCanvas-Cvqc7oKg.js` (`597.98 kB`) |
+| Backend build | `npm run build` (`esbuild server.ts`) | **PASS (`24ms`)** | `server.js` (`365.8kb`) |
 | Applet build | `compile_applet` | **PASS** | Build succeeded |
 | 2D bundle isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography\|buildManorWaypointGraph\|MOVEMENT_ALLOWED_PHASES\|applyMovementMessage' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | Zero Three.js or movement runtime leaked into 2D entry chunk |
 
-### Stage 6D Test Suites (`tests/stage6dBotMovement.test.ts`)
+### Stage 6D & 6D.1 Test Suites (`tests/stage6dBotMovement.test.ts`)
 1. `Stage 6D (1)` — Movement enabled strictly in 3D rooms; 2D rooms never initialize or broadcast movement.
 2. `Stage 6D (2)` — Only `LOBBY` and `DISCUSSION` permit movement; all other phases keep bots stationary and seated.
 3. `Stage 6D (3)` — Pause freezes movement, resume continues without teleporting, and phase transitions smoothly return bots to seats.
 4. `Stage 6D (4)` — Invalid waypoints and out-of-bounds/table/pillar/wall/NaN/occupied-seat positions are strictly rejected.
 5. `Stage 6D (5)` — Movement stays room-isolated, leaks zero secrets, leaves `ClientGameState` clean, and hydrates reconnects.
-6. `Stage 6D (6)` — Bot removal and room cleanup release movement state and listeners cleanly.
+6. `Stage 6D (6)` — Bot removal and room cleanup release movement state and listeners cleanly (cleaned-up rooms cannot re-initialize on subsequent ticks/snapshots).
 7. `Stage 6D (7)` — `ChairRig` stays anchored while `AvatarRig` animates smoothly, respects reduced motion, and avoids duplicate loops on WebGL context loss/restore.
+8. `Stage 6D.1 (1)` — Phase transition mid-first-segment (while `nodeId` is still `seat_*`) preserves actual coordinates, cancels wander, keeps stationary seated bots stationary, traverses intermediate return coordinates, and settles into `seated` with zero subsequent deltas.
+9. `Stage 6D.1 (2)` — Bot interrupted farther along a multi-waypoint path returns smoothly via valid waypoints with bounded steps and settles cleanly at its seat.
 
 ### Pre-Existing Non-Blocking Warnings (Unchanged)
 - `TypeError: activeElement$1.attachEvent is not a function` in `Stage 4 Privacy (2)` (React 19 + `jsdom`).
 - `__dirname` warning in `vite.config.ts:81:40` (Vite config loader).
 - `[Persistence] Failed saving room LEG6BC: this.client.from(...).delete is not a function` in `Stage 6B (4)` mock stub (caught safely).
+- Note: An earlier intermittent random-role shuffle flake occurred once in `Stage 6C (2)` (`tests/stage6cBotIntelligence.test.ts:252`, unrelated to movement) when 1 randomized imposter landed on the human host in a 6-player room; no Stage 6C logic or tests were altered, and the full 205-suite verification passed completely after all final Stage 6D.1 edits.
 
 ### Not Run in Headless Container
 - Live browser WebGL visual inspection (smoothness of walk stride, cloak/chair clipping under real perspective, candle placement).
@@ -209,4 +220,4 @@ Executed locally in `/app/applet` after final test fix (`tests/stage6dBotMovemen
 
 ## 10. Hard Stop
 
-**Stage 6D is complete and halted.** Do **not** begin Stage 6E, push to GitHub, deploy, or run database migrations without explicit human approval.
+**Stage 6D + Stage 6D.1 correction are complete and halted.** Do **not** begin Stage 6E, push to GitHub, deploy, or run database migrations without explicit human approval.

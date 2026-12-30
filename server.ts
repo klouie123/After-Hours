@@ -1406,9 +1406,12 @@ async function boot() {
 async function shutdown(signal: string) {
   console.log(`Received ${signal}, flushing persistence queue...`);
   clearInterval(wsHeartbeatHandle);
+  unsubscribeMovementUpdates();
   rateLimits.disposeAll();
   manager.stopScheduler();
+  manager.getMovementManager().dispose();
   await manager.flushPendingWrites();
+  wss.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 }

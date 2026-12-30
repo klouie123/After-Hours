@@ -301,8 +301,8 @@ export class MovementManager {
       if (!player) continue;
 
       if (!allowed || !player.isAlive) {
-        // Cancel any incompatible wander path immediately
-        if (actor.nodeId === actor.seatNodeId) {
+        // Cancel any incompatible wander path immediately; only snap when genuinely stationary at seat
+        if (this.isActorStationaryAtSeat(state, actor)) {
           const seatNode = state.graph.nodes[actor.seatNodeId];
           actor.pathQueue = [];
           actor.targetNodeId = null;
@@ -314,10 +314,11 @@ export class MovementManager {
           actor.pose = 'seated';
           actor.speed = 0;
         } else {
-          // Route smoothly back to assigned seat along valid waypoints (no teleport)
+          // Route smoothly back to assigned seat along valid waypoints without changing current coordinates
           const returnPath = findShortestWaypointPath(state.graph, actor.nodeId, actor.seatNodeId);
-          actor.pathQueue = returnPath.slice(1);
-          actor.targetNodeId = actor.pathQueue[0] ?? actor.seatNodeId;
+          const returnSteps = returnPath.length > 1 ? returnPath.slice(1) : [actor.seatNodeId];
+          actor.pathQueue = returnSteps;
+          actor.targetNodeId = returnSteps[0];
           actor.pose = 'walking';
           actor.speed = BOT_RETURN_SPEED_MPS;
         }
@@ -393,30 +394,28 @@ export class MovementManager {
 
       // Stationary phase or eliminated bot: stop wandering and return smoothly to own seat if displaced
       if (!movementAllowed || !player.isAlive) {
-        if (actor.nodeId === actor.seatNodeId && actor.pathQueue.length === 0 && !actor.targetNodeId) {
+        if (this.isActorStationaryAtSeat(state, actor)) {
           const seatNode = state.graph.nodes[actor.seatNodeId];
           if (seatNode) {
-            const distFromSeat = Math.hypot(actor.x - seatNode.x, actor.z - seatNode.z);
-            if (distFromSeat <= ARRIVAL_EPSILON) {
-              actor.x = seatNode.x;
-              actor.z = seatNode.z;
-              actor.yaw = seatNode.yaw;
-              actor.pose = 'seated';
-              actor.speed = 0;
-              if (hasMaterialChange(actor)) {
-                actor.updatedAt = now;
-                markEmitted(actor);
-                updates.push(toPublicActor(actor));
-              }
-              continue;
+            actor.x = seatNode.x;
+            actor.z = seatNode.z;
+            actor.yaw = seatNode.yaw;
+            actor.pose = 'seated';
+            actor.speed = 0;
+            if (hasMaterialChange(actor)) {
+              actor.updatedAt = now;
+              markEmitted(actor);
+              updates.push(toPublicActor(actor));
             }
+            continue;
           }
         }
         // Still returning to seat along valid waypoints
         if (actor.pathQueue.length === 0 && !actor.targetNodeId) {
           const returnPath = findShortestWaypointPath(state.graph, actor.nodeId, actor.seatNodeId);
-          actor.pathQueue = returnPath.slice(1);
-          actor.targetNodeId = actor.pathQueue[0] ?? actor.seatNodeId;
+          const returnSteps = returnPath.length > 1 ? returnPath.slice(1) : [actor.seatNodeId];
+          actor.pathQueue = returnSteps;
+          actor.targetNodeId = returnSteps[0];
         }
         this.stepActorAlongPath(state, actor, BOT_RETURN_SPEED_MPS, dtSec, now, true);
         if (hasMaterialChange(actor)) {
@@ -446,6 +445,14 @@ export class MovementManager {
       ts: now,
       updates,
     };
+  }
+
+  private isActorStationaryAtSeat(state: RoomMovementState, actor: BotMovementInternal): boolean {
+    if (actor.nodeId !== actor.seatNodeId) return false;
+    if (actor.pathQueue.length > 0 || actor.targetNodeId !== null) return false;
+    const seatNode = state.graph.nodes[actor.seatNodeId];
+    if (!seatNode) return false;
+    return Math.hypot(actor.x - seatNode.x, actor.z - seatNode.z) <= ARRIVAL_EPSILON;
   }
 
   private ensureRoomState(room: MovementRoomLike, now: number): RoomMovementState {

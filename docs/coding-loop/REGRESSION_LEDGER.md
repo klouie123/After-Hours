@@ -288,4 +288,17 @@
 | Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.18s`, `server.js` `365.3kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-Didr6Rkc.js` (`21.92 kB`), `Game3DPage-C-Ap-CK-.js` (`39.08 kB`), `GothicManorCanvas-Cvqc7oKg.js` (`597.98 kB`); `index-s6skRYuM.js` (`1,099.15 kB`) |
 | 2D Entry Bundle Isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography\|buildManorWaypointGraph\|MOVEMENT_ALLOWED_PHASES\|applyMovementMessage' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | `VERIFIED` | `LobbyPage.tsx`, `GamePage.tsx`, `server/bots/*`, `game/*`, `supabase/migrations/*`, and `package.json` untouched |
 | Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)`, `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)` |
+| Live Browser WebGL / Mobile GPU / Live Supabase QA | Real Chrome/Safari WebGL, FPS & multi-client WS reconnect | **NOT RUN** | `UNKNOWN` | Headless container only; superseded by Stage 6D.1 verification below |
+
+---
+
+## Stage 6D.1 Phase-Transition No-Teleport Correction Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 205 test suites passed** | `VERIFIED` | `203` prior suites + `2` new Stage 6D.1 suites (`Stage 6D.1 (1)` mid-first-segment no-teleport coordinate verification & stationary seated control; `Stage 6D.1 (2)` multi-waypoint smooth return; plus strengthened `Stage 6D (6)` post-cleanup room guard) |
+| TypeScript & Applet Lint | `npm run lint` (`tsc --noEmit`) + `lint_applet` | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.40s`, `server.js` `365.8kb`) | `VERIFIED` | Lazy chunks unchanged: `Lobby3DPage-Didr6Rkc.js` (`21.92 kB`), `Game3DPage-C-Ap-CK-.js` (`39.08 kB`), `GothicManorCanvas-Cvqc7oKg.js` (`597.98 kB`); `index-s6skRYuM.js` (`1,099.15 kB`) |
+| 2D Entry Bundle Isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography\|buildManorWaypointGraph\|MOVEMENT_ALLOWED_PHASES\|applyMovementMessage' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | `VERIFIED` | `LobbyPage.tsx`, `GamePage.tsx`, `server/bots/*`, `game/*`, `supabase/migrations/*`, and `package.json` untouched |
+| Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)`, `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)` |
 | Live Browser WebGL / Mobile GPU / Live Supabase QA | Real Chrome/Safari WebGL, FPS & multi-client WS reconnect | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP** awaiting human approval before Stage 6E |

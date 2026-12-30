@@ -405,6 +405,8 @@ export function registerStage6dBotMovementTests(
     assert.equal(gm.getMovementManager().hasRoomState(room.id), false, 'Room cleanup must delete room movement state');
     gm.processMovement(room, 20_000);
     unsub();
+    assert.equal(gm.getMovementManager().hasRoomState(room.id), false, 'Cleaned-up room must stay deleted on subsequent ticks');
+    assert.equal(gm.getMovementSnapshot(room, 20_000), null, 'Cleaned-up room must not re-initialize snapshots');
     assert.equal(receivedAfterCleanup.length, 0);
   });
 
@@ -492,5 +494,196 @@ export function registerStage6dBotMovementTests(
     const game2d = fs.readFileSync('src/pages/GamePage.tsx', 'utf8');
     assert.equal(lobby2d.includes('manorMovement'), false);
     assert.equal(game2d.includes('manorMovement'), false);
+  });
+
+  // Stage 6D.1: Phase-transition no-teleport regression (actual intermediate coordinates)
+  test('Stage 6D.1 (1): Phase transition mid-first-segment preserves coordinates, cancels wander, and smoothly returns bot to seat', async () => {
+    const gm = new AfterHoursGameManager();
+    const { room, sessionToken } = gm.createRoom({
+      hostName: 'NoTeleHost',
+      hostAvatar: 'lantern',
+      preset: 6,
+      gameMode: '3d',
+    });
+    const hostSession = gm.authenticateToken(room.code, sessionToken)!;
+    await gm.fillBotsToMin(hostSession, { difficulty: 'NORMAL', personality: 'TALKATIVE' });
+    gm.startMatch(hostSession, 10_000);
+
+    room.phase = 'DISCUSSION';
+    room.dayNumber = 1;
+    room.phaseDeadlineAt = 180_000;
+
+    const mm = gm.getMovementManager();
+    const bots = Array.from(room.players.values()).filter((p) => p.isBot);
+    const walkingBot = bots[0];
+    const seatedBot = bots[1];
+    let now = Date.now() + 1000;
+    gm.getMovementSnapshot(room, now);
+    const graph = mm.getGraph(room.id)!;
+    const walkingSeatId = `seat_${walkingBot.seatIndex}`;
+    const walkingStandId = `stand_${walkingBot.seatIndex}`;
+    const seatNode = graph.nodes[walkingSeatId];
+    const standNode = graph.nodes[walkingStandId];
+    const seatedSeatNode = graph.nodes[`seat_${seatedBot.seatIndex}`];
+
+    // Confirm seatedBot stays untouched at its seat
+    const initialWalking = mm.getBotState(room.id, walkingBot.id)!;
+    assert.equal(initialWalking.nodeId, walkingSeatId);
+    assert.equal(initialWalking.x, seatNode.x);
+    assert.equal(initialWalking.z, seatNode.z);
+
+    // Begin walking from seat toward standing waypoint (and onward to promenade ring)
+    assert.equal(mm.assignDestination(room, walkingBot.id, 'ring_0', now), true);
+
+    // Take one step (0.5s * 1.35m/s = 0.675m) so bot is physically mid-segment
+    // while nodeId is STILL its seatNodeId (distance from seat to stand is ~1.15m)!
+    now += 500;
+    gm.processMovement(room, now);
+    const midSegment = mm.getBotState(room.id, walkingBot.id)!;
+    const midDistFromSeat = Math.hypot(midSegment.x - seatNode.x, midSegment.z - seatNode.z);
+    const midDistFromStand = Math.hypot(midSegment.x - standNode.x, midSegment.z - standNode.z);
+    assert.equal(midSegment.nodeId, walkingSeatId, 'Precondition: nodeId must still be seatNodeId during first segment');
+    assert.equal(midSegment.targetNodeId, walkingStandId, 'Precondition: targetNodeId must be standing waypoint');
+    assert.equal(midSegment.pose, 'walking');
+    assert.ok(midDistFromSeat > 0.4, `Precondition: bot must be physically displaced from seat (got ${midDistFromSeat.toFixed(3)}m)`);
+    assert.ok(midDistFromStand > 0.05, 'Precondition: bot must not have reached standing waypoint yet');
+
+    // Trigger phase transition to VOTING BEFORE bot reaches standing waypoint
+    room.phase = 'VOTING';
+    const transitionDelta = mm.onPhaseTransition(room, now);
+    assert.ok(transitionDelta !== null, 'Phase transition must emit updated actor states');
+
+    const rightAfterTransition = mm.getBotState(room.id, walkingBot.id)!;
+    assert.equal(rightAfterTransition.x, midSegment.x, 'x coordinate must NOT snap to seat on phase transition');
+    assert.equal(rightAfterTransition.z, midSegment.z, 'z coordinate must NOT snap to seat on phase transition');
+    assert.equal(rightAfterTransition.pose, 'walking', 'Displaced bot must remain walking during return');
+    assert.equal(rightAfterTransition.targetNodeId, walkingSeatId, 'Incompatible wander target must be replaced with assigned seat');
+
+    // Stationary bot at its seat must remain completely stationary & seated
+    const seatedAfterTransition = mm.getBotState(room.id, seatedBot.id)!;
+    assert.equal(seatedAfterTransition.pose, 'seated');
+    assert.equal(seatedAfterTransition.speed, 0);
+    assert.equal(seatedAfterTransition.targetNodeId, null);
+    assert.equal(seatedAfterTransition.x, seatedSeatNode.x);
+    assert.equal(seatedAfterTransition.z, seatedSeatNode.z);
+
+    // Advance in small 200ms steps (0.2s * 2.05m/s = 0.41m) to observe genuine intermediate return coordinates
+    let prevDist = midDistFromSeat;
+    let sawIntermediateReturn = false;
+    for (let i = 0; i < 12; i++) {
+      now += 200;
+      gm.processMovement(room, now);
+      const stepState = mm.getBotState(room.id, walkingBot.id)!;
+      const dist = Math.hypot(stepState.x - seatNode.x, stepState.z - seatNode.z);
+      assert.equal(
+        isValidManorPosition(graph, stepState.x, stepState.z, { allowSeatSlotIndex: walkingBot.seatIndex }),
+        true,
+        'Every return coordinate must stay within valid walkable bounds'
+      );
+      assert.ok(dist <= prevDist + 0.001, `Return distance must monotonically approach seat (${dist.toFixed(3)} > ${prevDist.toFixed(3)})`);
+      if (dist > 0.05 && dist < midDistFromSeat - 0.1) {
+        sawIntermediateReturn = true;
+        assert.equal(stepState.pose, 'walking');
+      }
+      prevDist = dist;
+    }
+
+    assert.equal(sawIntermediateReturn, true, 'Must observe actual intermediate coordinates returning smoothly to seat');
+    const settled = mm.getBotState(room.id, walkingBot.id)!;
+    assert.equal(settled.pose, 'seated', 'Bot must eventually sit cleanly at assigned seat');
+    assert.equal(settled.targetNodeId, null);
+    assert.equal(settled.speed, 0);
+    assert.ok(Math.hypot(settled.x - seatNode.x, settled.z - seatNode.z) < 0.01);
+
+    // Ensure zero further movement deltas once both bots are seated
+    const postDeltas: MovementServerMessage[] = [];
+    const unsub = gm.onMovementUpdate((rid, msg) => {
+      if (rid === room.id) postDeltas.push(msg);
+    });
+    for (let i = 0; i < 5; i++) {
+      now += 500;
+      gm.processMovement(room, now);
+    }
+    unsub();
+    assert.equal(postDeltas.length, 0, 'Once returned to seats, bots must remain stationary with zero deltas');
+  });
+
+  test('Stage 6D.1 (2): Bot interrupted farther along a multi-waypoint path returns smoothly via valid waypoints and sits', async () => {
+    const gm = new AfterHoursGameManager();
+    const { room, sessionToken } = gm.createRoom({
+      hostName: 'FarReturnHost',
+      hostAvatar: 'lantern',
+      preset: 6,
+      gameMode: '3d',
+    });
+    const hostSession = gm.authenticateToken(room.code, sessionToken)!;
+    await gm.fillBotsToMin(hostSession, { difficulty: 'NORMAL', personality: 'TALKATIVE' });
+    gm.startMatch(hostSession, 10_000);
+
+    room.phase = 'DISCUSSION';
+    room.dayNumber = 1;
+    room.phaseDeadlineAt = 180_000;
+
+    const mm = gm.getMovementManager();
+    const bot = Array.from(room.players.values()).find((p) => p.isBot)!;
+    let now = Date.now() + 1000;
+    const preSnap = mm.buildSnapshot(room, now)!;
+    assert.ok(preSnap.actors[bot.id]);
+    const graph = mm.getGraph(room.id)!;
+    const seatId = `seat_${bot.seatIndex}`;
+    const seatNode = graph.nodes[seatId];
+
+    // Send bot along multi-waypoint path past stand_* into promenade ring
+    assert.equal(mm.assignDestination(room, bot.id, 'ring_8', now), true);
+    for (let i = 0; i < 8; i++) {
+      now += 500;
+      gm.processMovement(room, now);
+    }
+
+    const farState = mm.getBotState(room.id, bot.id)!;
+    const farDist = Math.hypot(farState.x - seatNode.x, farState.z - seatNode.z);
+    assert.notEqual(farState.nodeId, seatId, 'Bot must have progressed past its seat node');
+    assert.ok(farDist > 1.0, `Bot must be well away from seat (got ${farDist.toFixed(3)}m)`);
+
+    // Also confirm a phase transition detected directly by tickRoom does NOT teleport
+    room.phase = 'NIGHT_ACTIONS';
+    now += 250;
+    gm.processMovement(room, now);
+    const onTransition = mm.getBotState(room.id, bot.id)!;
+    assert.equal(onTransition.x, farState.x, 'x must NOT teleport on multi-waypoint phase transition');
+    assert.equal(onTransition.z, farState.z, 'z must NOT teleport on multi-waypoint phase transition');
+    assert.equal(onTransition.pose, 'walking');
+    assert.notEqual(onTransition.targetNodeId, 'ring_8', 'Incompatible far wander target must be cancelled');
+
+    // Step smoothly back until seated; track intermediate waypoints & coordinate bounds
+    const maxStepPerTick = 2.05 * 0.6 + 0.05;
+    let prevX = onTransition.x;
+    let prevZ = onTransition.z;
+    let intermediateFrames = 0;
+    for (let i = 0; i < 30; i++) {
+      now += 350;
+      gm.processMovement(room, now);
+      const cur = mm.getBotState(room.id, bot.id)!;
+      const stepDelta = Math.hypot(cur.x - prevX, cur.z - prevZ);
+      assert.ok(stepDelta <= maxStepPerTick, `Step size must stay bounded (jumped ${stepDelta.toFixed(3)}m)`);
+      assert.equal(
+        isValidManorPosition(graph, cur.x, cur.z, { allowSeatSlotIndex: bot.seatIndex }),
+        true,
+        'Every intermediate return step must remain in valid manor bounds'
+      );
+      const dist = Math.hypot(cur.x - seatNode.x, cur.z - seatNode.z);
+      if (dist > 0.1 && cur.pose === 'walking') {
+        intermediateFrames += 1;
+      }
+      prevX = cur.x;
+      prevZ = cur.z;
+    }
+
+    assert.ok(intermediateFrames >= 2, 'Far return must traverse multiple smooth intermediate walking frames');
+    const finalState = mm.getBotState(room.id, bot.id)!;
+    assert.equal(finalState.pose, 'seated', 'Bot must return cleanly to seated pose');
+    assert.equal(finalState.targetNodeId, null);
+    assert.equal(finalState.speed, 0);
+    assert.ok(Math.hypot(finalState.x - seatNode.x, finalState.z - seatNode.z) < 0.01);
   });
 }

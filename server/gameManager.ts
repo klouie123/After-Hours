@@ -383,7 +383,7 @@ export class AfterHoursGameManager {
   }
 
   public getMovementSnapshot(room: ServerRoom, now = Date.now()): MovementSnapshotMessage | null {
-    if (room.settings.gameMode !== '3d') return null;
+    if (room.settings.gameMode !== '3d' || !this.roomsById.has(room.id)) return null;
     this.lastMovementPhaseByRoom.set(room.id, room.phase);
     return this.movementManager.buildSnapshot(room, now);
   }
@@ -396,7 +396,7 @@ export class AfterHoursGameManager {
   }
 
   private syncMovementPhase(room: ServerRoom, now = Date.now()): void {
-    if (room.settings.gameMode !== '3d') return;
+    if (room.settings.gameMode !== '3d' || !this.roomsById.has(room.id)) return;
     const prev = this.lastMovementPhaseByRoom.get(room.id);
     if (prev === room.phase) return;
     this.lastMovementPhaseByRoom.set(room.id, room.phase);
@@ -405,7 +405,7 @@ export class AfterHoursGameManager {
   }
 
   public processMovement(room: ServerRoom, now = Date.now()): void {
-    if (room.settings.gameMode !== '3d') return;
+    if (room.settings.gameMode !== '3d' || !this.roomsById.has(room.id)) return;
     if (room.pause.isPaused) {
       this.movementManager.onPauseChanged(room, now);
       return;
