@@ -352,3 +352,14 @@
 | 2D Entry Bundle Isolation | `grep -rnIE ... dist/assets/index-*.js` | **`ZERO MATCHES (CLEAN)`** | `VERIFIED` | Zero `WebGLRenderer`/`PerspectiveCamera`/`proceduralFoyer`/`proceduralBedroom`/`VirtualJoystick`/`LandscapeOrientationGate`/`NightSkillCardFlight`/`FOYER_OBSTACLES`/`BEDROOM_OBSTACLES`; `GamePage.tsx` and `LobbyPage.tsx` untouched |
 | Defects Caught & Fixed During Stage 7C | Test & runtime verification | **Fixed** | `VERIFIED` | (1) `MovementManager.validateDestination()` checked foyer placeholder bounds instead of `isValidBedroomPosition()` for bedroom actors; (2) `Game3DPage.tsx` `submitNightActionWithFlight` TDZ ordering below `runAction`; (3) `NightSkillCardFlight.tsx` JSDoc comment token wording; (4) Stage 7C test fixture alignment (`setReady`, `authenticateToken`, strict DTO fields) |
 | Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7D without explicit human approval** |
+
+---
+
+## Stage 7D-A *THE MANOR'S JUDGMENT* Architecture Audit Ledger (Read-Only)
+
+| Check / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- |
+| Application Source Code Integrity | **0 source files modified** | `VERIFIED` | Read-only audit: `src/`, `server/`, `game/`, `shared/`, `server.ts`, `tests/`, `supabase/`, and `package.json` untouched |
+| Stage 7D-A Audit Report | Created `docs/dual-mode-architecture/STAGE7D_A_THE_MANORS_JUDGMENT_ARCHITECTURE_AUDIT.md` | `VERIFIED` | Covers voting audit, 5s reveal vs. `executionDurationSec`, role-reveal preservation (supersedes `DEC-053`), stubby `0.9m` Foyer doors & overlapping lancet window, `isAlive`/`rig.isEliminated` lock, `VotingResultsModal` gating, fixed camera cut, pause/disconnect recovery, 33-case test plan, and staged Stage 7D plan |
+| Automated Tests / Lint / Build | **NOT RE-RUN (read-only docs turn)** | `VERIFIED` | Last verified code baseline remains Stage 7C (`253/253` suites, `tsc --noEmit` 0 errors, `npm run build` green, `ZERO MATCHES (CLEAN)` 2D bundle) |
+| Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7D without explicit human approval** |
