@@ -2,6 +2,9 @@ import crypto from 'node:crypto';
 import {
   normalizeGameMode,
   type AvatarId,
+  type BotDifficulty,
+  type BotLanguage,
+  type BotPersonality,
   type BotProfile,
   type CandidateVoteResultDTO,
   type ChatChannel,
@@ -10,6 +13,8 @@ import {
   type Faction,
   type GameMode,
   type GamePhase,
+  type HostBotConfigView,
+  type HostBotGuestConfig,
   type PrivateActionPrompt,
   type PrivateEvent,
   type PrivateRolePayload,
@@ -20,6 +25,19 @@ import {
   type VictorySummaryDTO,
   type VoteStatusDTO,
 } from '../shared/types.ts';
+import {
+  DEFAULT_BOT_DIFFICULTY,
+  DEFAULT_BOT_LANGUAGE,
+  defaultPersonalityForProfile,
+  deriveProfileFromPersonality,
+  isValidBotDifficulty,
+  isValidBotLanguage,
+  isValidBotPersonality,
+  normalizeBotDifficulty,
+  normalizeBotLanguage,
+  normalizeBotPersonality,
+  pickNextBotName,
+} from '../shared/botConfig.ts';
 import { buildBotObservation } from './bots/botObservation.ts';
 import { decideBotAction, drawBotThinkDelayMs } from './bots/botEngine.ts';
 import {
@@ -126,6 +144,8 @@ export interface ServerPlayer {
   eliminatedDay?: number;
   isBot?: boolean;
   botProfile?: BotProfile;
+  botDifficulty?: BotDifficulty;
+  botPersonality?: BotPersonality;
   botSeed?: number;
   botRngState?: number;
   disconnectedAt?: number | null;
@@ -175,6 +195,7 @@ export interface ServerRoom {
   hostDisconnectedAt: number | null;
   pendingAdvanceAfterSubmitTimer?: number | null;
   hasBotParticipants?: boolean;
+  botLanguage?: BotLanguage;
   abandonedVoterIds?: Set<string>;
   nightSkippedPromptIds?: Set<string>;
 }
@@ -358,13 +379,47 @@ export class AfterHoursGameManager {
       hostDisconnectedAt: room.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: room.pendingAdvanceAfterSubmitTimer ?? null,
       isQaBotMatch: Boolean(room.hasBotParticipants),
+      botLanguage: normalizeBotLanguage(room.botLanguage),
     };
   }
 
   private hydrateRoom(snapshot: PersistedRoomSnapshot): ServerRoom {
     const players = new Map<string, ServerPlayer>();
+    const usedNames = new Set<string>();
+    // Hydrate humans first so a human's display name always takes precedence on any legacy collision
     for (const p of snapshot.players) {
+      if (p.isBot) continue;
+      if (players.has(p.id)) continue;
+      usedNames.add(p.name.trim().toLowerCase());
       players.set(p.id, { ...p });
+    }
+    for (const p of snapshot.players) {
+      if (!p.isBot) continue;
+      if (players.has(p.id)) continue;
+      const profile: BotProfile =
+        p.botProfile === 'defensive' || p.botProfile === 'aggressive' || p.botProfile === 'random'
+          ? p.botProfile
+          : 'random';
+      const difficulty: BotDifficulty = normalizeBotDifficulty(p.botDifficulty);
+      const personality: BotPersonality = isValidBotPersonality(p.botPersonality)
+        ? p.botPersonality
+        : defaultPersonalityForProfile(profile);
+      let safeName = p.name;
+      if (!safeName.trim() || usedNames.has(safeName.trim().toLowerCase())) {
+        safeName = pickNextBotName(usedNames);
+      }
+      usedNames.add(safeName.trim().toLowerCase());
+      players.set(p.id, {
+        ...p,
+        name: safeName,
+        isBot: true,
+        isHost: false,
+        isReady: true,
+        isConnected: true,
+        botProfile: profile,
+        botDifficulty: difficulty,
+        botPersonality: personality,
+      });
     }
     const roles = new Map<string, AssignedRoleRecord>();
     for (const r of snapshot.roles) {
@@ -461,6 +516,7 @@ export class AfterHoursGameManager {
       hostDisconnectedAt: snapshot.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer,
       hasBotParticipants: Boolean(snapshot.isQaBotMatch),
+      botLanguage: normalizeBotLanguage(snapshot.botLanguage),
       nightSkippedPromptIds,
     };
   }
@@ -793,6 +849,7 @@ export class AfterHoursGameManager {
       idempotencyKeys: new Set(),
       hostDisconnectedAt: null,
       pendingAdvanceAfterSubmitTimer: null,
+      botLanguage: DEFAULT_BOT_LANGUAGE,
     };
     room.narratorHistory.push(room.narrator);
 
@@ -1056,16 +1113,64 @@ export class AfterHoursGameManager {
     return { ok: true };
   }
 
+  /** Safe read-only server configuration interface for Stage 6C conversational engine */
+  public getRoomBotConfig(room: ServerRoom): HostBotConfigView {
+    const bots: Record<string, HostBotGuestConfig> = {};
+    for (const p of room.players.values()) {
+      if (!p.isBot) continue;
+      const profile: BotProfile =
+        p.botProfile === 'defensive' || p.botProfile === 'aggressive' || p.botProfile === 'random'
+          ? p.botProfile
+          : 'random';
+      const difficulty: BotDifficulty = normalizeBotDifficulty(p.botDifficulty);
+      const personality: BotPersonality = isValidBotPersonality(p.botPersonality)
+        ? p.botPersonality
+        : defaultPersonalityForProfile(profile);
+      bots[p.id] = {
+        playerId: p.id,
+        difficulty,
+        personality,
+        profile,
+      };
+    }
+    return {
+      language: normalizeBotLanguage(room.botLanguage),
+      bots,
+    };
+  }
+
   private getNextBotName(room: ServerRoom): string {
-    const used = new Set(Array.from(room.players.values()).map((p) => p.name.toLowerCase()));
-    let n = 1;
-    while (used.has(`bot ${n}`)) n += 1;
-    return `Bot ${n}`;
+    const existingNames = Array.from(room.players.values()).map((p) => p.name);
+    return pickNextBotName(existingNames);
+  }
+
+  private isValidBotProfile(value: unknown): value is BotProfile {
+    return value === 'random' || value === 'defensive' || value === 'aggressive';
+  }
+
+  private resolveRequestedBotConfig(params: {
+    profile?: BotProfile;
+    difficulty?: BotDifficulty;
+    personality?: BotPersonality;
+  }): { ok: true; profile: BotProfile; difficulty: BotDifficulty; personality: BotPersonality } | { ok: false; status: number; error: string } {
+    if (params.profile !== undefined && !this.isValidBotProfile(params.profile)) {
+      return { ok: false, status: 400, error: 'Invalid bot profile.' };
+    }
+    if (params.difficulty !== undefined && !isValidBotDifficulty(params.difficulty)) {
+      return { ok: false, status: 400, error: 'Invalid bot difficulty.' };
+    }
+    if (params.personality !== undefined && !isValidBotPersonality(params.personality)) {
+      return { ok: false, status: 400, error: 'Invalid bot personality.' };
+    }
+    const difficulty = params.difficulty ?? DEFAULT_BOT_DIFFICULTY;
+    const personality = params.personality ?? defaultPersonalityForProfile(params.profile ?? 'random');
+    const profile = params.profile ?? deriveProfileFromPersonality(personality);
+    return { ok: true, profile, difficulty, personality };
   }
 
   private createBotPlayer(
     room: ServerRoom,
-    profile: BotProfile,
+    config: { profile: BotProfile; difficulty: BotDifficulty; personality: BotPersonality },
     now: number,
     seedOverride?: number
   ): ServerPlayer {
@@ -1079,8 +1184,13 @@ export class AfterHoursGameManager {
         ? seedOverride | 0
         : crypto.randomInt(1, 0x7fffffff);
 
+    let botId = crypto.randomUUID();
+    while (room.players.has(botId)) {
+      botId = crypto.randomUUID();
+    }
+
     return {
-      id: crypto.randomUUID(),
+      id: botId,
       name: this.getNextBotName(room),
       avatar: avatars[seatIndex % avatars.length],
       // Unrecoverable random hash — never issued to any client and rejected by authenticateToken
@@ -1093,7 +1203,9 @@ export class AfterHoursGameManager {
       joinedAt: now,
       lastSeenAt: now,
       isBot: true,
-      botProfile: profile,
+      botProfile: config.profile,
+      botDifficulty: config.difficulty,
+      botPersonality: config.personality,
       botSeed: seed,
       botRngState: seed,
     };
@@ -1101,7 +1213,14 @@ export class AfterHoursGameManager {
 
   public async addBots(
     session: AuthSession,
-    params: { profile: BotProfile; count?: number; seeds?: number[]; now?: number }
+    params: {
+      profile?: BotProfile;
+      difficulty?: BotDifficulty;
+      personality?: BotPersonality;
+      count?: number;
+      seeds?: number[];
+      now?: number;
+    }
   ): Promise<{ ok: true; addedBotIds: string[] } | { ok: false; status: number; error: string }> {
     if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
       return { ok: false, status: 403, error: 'Only the human room host can manage bot players.' };
@@ -1110,6 +1229,9 @@ export class AfterHoursGameManager {
     if (room.phase !== 'LOBBY') {
       return { ok: false, status: 400, error: 'Bot players can only be added in the lobby.' };
     }
+    const resolved = this.resolveRequestedBotConfig(params);
+    if (!resolved.ok) return resolved;
+
     const count = Math.max(1, Math.min(20, Math.floor(params.count ?? 1)));
     if (room.players.size + count > room.settings.maxPlayers) {
       return {
@@ -1123,7 +1245,8 @@ export class AfterHoursGameManager {
     const prevRevision = room.revision;
     const added: ServerPlayer[] = [];
     for (let i = 0; i < count; i++) {
-      const bot = this.createBotPlayer(room, params.profile, now + i, params.seeds?.[i]);
+      const bot = this.createBotPlayer(room, resolved, now + i, params.seeds?.[i]);
+      if (room.players.has(bot.id)) continue;
       room.players.set(bot.id, bot);
       added.push(bot);
     }
@@ -1146,7 +1269,12 @@ export class AfterHoursGameManager {
 
   public async fillBotsToMin(
     session: AuthSession,
-    params: { profile: BotProfile; now?: number }
+    params: {
+      profile?: BotProfile;
+      difficulty?: BotDifficulty;
+      personality?: BotPersonality;
+      now?: number;
+    }
   ): Promise<{ ok: true; addedBotIds: string[] } | { ok: false; status: number; error: string }> {
     if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
       return { ok: false, status: 403, error: 'Only the human room host can manage bot players.' };
@@ -1160,7 +1288,79 @@ export class AfterHoursGameManager {
     if (needed <= 0) {
       return { ok: true, addedBotIds: [] };
     }
-    return this.addBots(session, { profile: params.profile, count: needed, now: params.now });
+    return this.addBots(session, {
+      profile: params.profile,
+      difficulty: params.difficulty,
+      personality: params.personality,
+      count: needed,
+      now: params.now,
+    });
+  }
+
+  public async updateBotConfig(
+    session: AuthSession,
+    targetPlayerId: string,
+    patch: { profile?: BotProfile; difficulty?: BotDifficulty; personality?: BotPersonality }
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+      return { ok: false, status: 403, error: 'Only the human room host can manage bot players.' };
+    }
+    const room = session.room;
+    if (room.phase !== 'LOBBY') {
+      return { ok: false, status: 400, error: 'Bot settings can only be changed in the lobby.' };
+    }
+    const target = room.players.get(targetPlayerId);
+    if (!target) return { ok: false, status: 404, error: 'Bot player not found.' };
+    if (!target.isBot) return { ok: false, status: 400, error: 'Selected player is not a bot.' };
+
+    if (patch.profile !== undefined && !this.isValidBotProfile(patch.profile)) {
+      return { ok: false, status: 400, error: 'Invalid bot profile.' };
+    }
+    if (patch.difficulty !== undefined && !isValidBotDifficulty(patch.difficulty)) {
+      return { ok: false, status: 400, error: 'Invalid bot difficulty.' };
+    }
+    if (patch.personality !== undefined && !isValidBotPersonality(patch.personality)) {
+      return { ok: false, status: 400, error: 'Invalid bot personality.' };
+    }
+    if (patch.profile === undefined && patch.difficulty === undefined && patch.personality === undefined) {
+      return { ok: false, status: 400, error: 'No bot configuration changes provided.' };
+    }
+
+    const prevProfile = target.botProfile;
+    const prevDifficulty = target.botDifficulty;
+    const prevPersonality = target.botPersonality;
+    const prevRevision = room.revision;
+
+    if (patch.difficulty !== undefined) {
+      target.botDifficulty = patch.difficulty;
+    } else if (!isValidBotDifficulty(target.botDifficulty)) {
+      target.botDifficulty = DEFAULT_BOT_DIFFICULTY;
+    }
+
+    if (patch.personality !== undefined) {
+      target.botPersonality = patch.personality;
+      target.botProfile = patch.profile ?? deriveProfileFromPersonality(patch.personality);
+    } else if (patch.profile !== undefined) {
+      target.botProfile = patch.profile;
+      target.botPersonality = defaultPersonalityForProfile(patch.profile);
+    } else if (!isValidBotPersonality(target.botPersonality)) {
+      target.botPersonality = defaultPersonalityForProfile(target.botProfile ?? 'random');
+    }
+
+    room.revision += 1;
+
+    try {
+      await this.persistRoomStrict(room);
+    } catch {
+      target.botProfile = prevProfile;
+      target.botDifficulty = prevDifficulty;
+      target.botPersonality = prevPersonality;
+      room.revision = prevRevision;
+      return { ok: false, status: 500, error: 'Unable to update bot settings right now. Please try again.' };
+    }
+
+    this.broadcastRoom(room);
+    return { ok: true };
   }
 
   public async updateBotProfile(
@@ -1168,28 +1368,35 @@ export class AfterHoursGameManager {
     targetPlayerId: string,
     profile: BotProfile
   ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    return this.updateBotConfig(session, targetPlayerId, { profile });
+  }
+
+  public async updateBotLanguage(
+    session: AuthSession,
+    language: BotLanguage
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
     if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
       return { ok: false, status: 403, error: 'Only the human room host can manage bot players.' };
     }
     const room = session.room;
     if (room.phase !== 'LOBBY') {
-      return { ok: false, status: 400, error: 'Bot profiles can only be changed in the lobby.' };
+      return { ok: false, status: 400, error: 'Bot language can only be changed in the lobby.' };
     }
-    const target = room.players.get(targetPlayerId);
-    if (!target) return { ok: false, status: 404, error: 'Bot player not found.' };
-    if (!target.isBot) return { ok: false, status: 400, error: 'Selected player is not a bot.' };
+    if (!isValidBotLanguage(language)) {
+      return { ok: false, status: 400, error: 'Invalid bot language preference.' };
+    }
 
-    const prevProfile = target.botProfile;
+    const prevLanguage = room.botLanguage;
     const prevRevision = room.revision;
-    target.botProfile = profile;
+    room.botLanguage = language;
     room.revision += 1;
 
     try {
       await this.persistRoomStrict(room);
     } catch {
-      target.botProfile = prevProfile;
+      room.botLanguage = prevLanguage;
       room.revision = prevRevision;
-      return { ok: false, status: 500, error: 'Unable to update bot profile right now. Please try again.' };
+      return { ok: false, status: 500, error: 'Unable to update bot language right now. Please try again.' };
     }
 
     this.broadcastRoom(room);
@@ -2961,7 +3168,6 @@ export class AfterHoursGameManager {
     if (p.eliminatedDay !== undefined) pub.eliminatedDay = p.eliminatedDay;
     if (p.isBot) {
       pub.isBot = true;
-      pub.botProfile = p.botProfile ?? 'random';
     }
     if (room?.phase === 'ROLE_BRIEFING') {
       pub.briefingReady = p.isBot ? true : p.isReady;
@@ -3266,6 +3472,9 @@ export class AfterHoursGameManager {
       // Neutral boolean ONLY for the player who owns activePrompt (never exposed for others!)
       hasNightActionPending: Boolean(activePrompt && !activePrompt.submitted),
       isQaBotMatch: Boolean(room.hasBotParticipants),
+      ...(player && !isDisplayMode && !player.isBot && player.isHost
+        ? { hostBotConfig: this.getRoomBotConfig(room) }
+        : {}),
     };
   }
 }

@@ -1,14 +1,22 @@
 import { Crown, Check, Bot, Trash2, Flame, Clock, Skull, WifiOff, Heart } from 'lucide-react';
-import type { BotProfile, Faction, PrivateRolePayload, PublicPlayer } from '../../../shared/types.ts';
+import type {
+  BotDifficulty,
+  BotPersonality,
+  BotProfile,
+  Faction,
+  HostBotConfigView,
+  PrivateRolePayload,
+  PublicPlayer,
+} from '../../../shared/types.ts';
+import {
+  BOT_DIFFICULTIES,
+  BOT_DIFFICULTY_LABELS,
+  BOT_PERSONALITIES,
+  BOT_PERSONALITY_LABELS,
+} from '../../../shared/botConfig.ts';
 import { ROLE_REGISTRY } from '../../../game/roles/roleRegistry.ts';
 import { AvatarGlyph } from '../shared/AvatarGlyph.tsx';
 import { PixelPanel, StatusTag } from '../ui/PixelUI.tsx';
-
-const BOT_PROFILE_LABELS: Record<BotProfile, string> = {
-  random: 'Random',
-  defensive: 'Defensive',
-  aggressive: 'Aggressive',
-};
 
 export function PlayerListPanel({
   players,
@@ -17,6 +25,8 @@ export function PlayerListPanel({
   canTransferHost,
   onTransferHost,
   canManageBots,
+  hostBotConfig,
+  onUpdateBotConfig,
   onUpdateBotProfile,
   onRemoveBot,
   busy,
@@ -30,6 +40,11 @@ export function PlayerListPanel({
   canTransferHost: boolean;
   onTransferHost?: (playerId: string) => Promise<void>;
   canManageBots?: boolean;
+  hostBotConfig?: HostBotConfigView;
+  onUpdateBotConfig?: (
+    playerId: string,
+    patch: { profile?: BotProfile; difficulty?: BotDifficulty; personality?: BotPersonality }
+  ) => Promise<void>;
   onUpdateBotProfile?: (playerId: string, profile: BotProfile) => Promise<void>;
   onRemoveBot?: (playerId: string) => Promise<void>;
   busy?: boolean;
@@ -135,7 +150,7 @@ export function PlayerListPanel({
                     )}
                     {isBot && (
                       <StatusTag tone="neutral" icon={<Bot className="w-3 h-3 shrink-0" aria-hidden="true" />}>
-                        {BOT_PROFILE_LABELS[p.botProfile ?? 'random']} Bot
+                        BOT
                       </StatusTag>
                     )}
                   </div>
@@ -186,12 +201,46 @@ export function PlayerListPanel({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0 ml-auto">
-                {isLobby && canManageBots && isBot && onUpdateBotProfile && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0 ml-auto">
+                {isLobby && canManageBots && isBot && onUpdateBotConfig && hostBotConfig?.bots[p.id] && (
+                  <>
+                    <select
+                      aria-label={`${p.name} difficulty`}
+                      disabled={busy}
+                      value={hostBotConfig.bots[p.id].difficulty}
+                      onChange={(e) =>
+                        onUpdateBotConfig(p.id, { difficulty: e.target.value as BotDifficulty })
+                      }
+                      className="min-h-[44px] sm:min-h-[38px] px-2 py-1 rounded-[2px] bg-[#17191F] border-2 border-[#464652] text-xs text-[#F4ECDA] focus:border-[#D7B273] disabled:opacity-50"
+                    >
+                      {BOT_DIFFICULTIES.map((level) => (
+                        <option key={level} value={level}>
+                          {BOT_DIFFICULTY_LABELS[level]}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label={`${p.name} personality`}
+                      disabled={busy}
+                      value={hostBotConfig.bots[p.id].personality}
+                      onChange={(e) =>
+                        onUpdateBotConfig(p.id, { personality: e.target.value as BotPersonality })
+                      }
+                      className="min-h-[44px] sm:min-h-[38px] px-2 py-1 rounded-[2px] bg-[#17191F] border-2 border-[#464652] text-xs text-[#F4ECDA] focus:border-[#D7B273] disabled:opacity-50"
+                    >
+                      {BOT_PERSONALITIES.map((trait) => (
+                        <option key={trait} value={trait}>
+                          {BOT_PERSONALITY_LABELS[trait]}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
+                {isLobby && canManageBots && isBot && !onUpdateBotConfig && onUpdateBotProfile && (
                   <select
                     aria-label={`${p.name} profile`}
                     disabled={busy}
-                    value={p.botProfile ?? 'random'}
+                    value={hostBotConfig?.bots[p.id]?.profile ?? 'random'}
                     onChange={(e) => onUpdateBotProfile(p.id, e.target.value as BotProfile)}
                     className="min-h-[44px] sm:min-h-[38px] px-2.5 py-1 rounded-[2px] bg-[#17191F] border-2 border-[#464652] text-xs text-[#F4ECDA] focus:border-[#D7B273] disabled:opacity-50"
                   >

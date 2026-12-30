@@ -210,3 +210,31 @@
 | Production & Applet Build | `npm run build` + `compile_applet` tool | **Passed** (`dist/` `1.32s`, `server.js` `259.4kb`) | `VERIFIED` | `package.json` has no `compile_applet` npm script; verified via `compile_applet` platform tool. Lazy chunks: `Lobby3DPage-RLpfUX_S.js` (`23.39 kB`), `Game3DPage-ViopqCY8.js` (`38.96 kB`), `GothicManorCanvas-IYAPfNSy.js` (`584.42 kB`) |
 | 2D Entry Bundle & Page Isolation | `dist/assets/index-BKQdJqpU.js` symbol audit & source inspection | **Verified** | `VERIFIED` | `0` `WebGLRenderer`/`PerspectiveCamera` matches in `index-BKQdJqpU.js`; `game2dHas3dImport: false`, `lobby2dHas3dImport: false`; `GamePage.tsx`, `LobbyPage.tsx`, `server/*`, `game/*` untouched |
 | Live Browser / Physical Mobile Device QA | Real Chrome/Safari WebGL, virtual keyboard, touch drag | **NOT RUN** | `UNKNOWN` | Headless container only; no real browser/GPU device attached |
+
+---
+
+## Stage 5 3D Audio & Lighting Choreography Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 176 test suites passed** | `VERIFIED` | `171` prior suites + `5` Stage 5 suites (`tests/stage5AudioLightingChoreography.test.ts`): 12-phase lighting presets & non-flashing `EXECUTION` dip, `ManorEngine` damping & reduced motion, hidden-tab loop pause/resume & WebGL fallback, audio cue/ambience/pause/mute/hidden/dispose lifecycle, privacy/Display/2D isolation |
+| TypeScript & Applet Lint | `npm run lint` (`tsc --noEmit`) + `lint_applet` tool | **0 errors** | `VERIFIED` | Clean strict check across `src/`, `server/`, `game/`, `shared/`, and `tests/` |
+| Production & Applet Build | `npm run build` + `compile_applet` tool | **Passed** (`dist/` `1.40s`, `server.js` `259.4kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-DrQ1O-VD.js` (`23.76 kB`), `Game3DPage-DjuMVG4Q.js` (`39.00 kB`), `GothicManorCanvas-iV-yk7dJ.js` (`592.68 kB`) |
+| 2D Entry Bundle & Page Isolation | `dist/assets/index-qkaaOq9W.js` symbol audit & source inspection | **Verified** | `VERIFIED` | `0` `WebGLRenderer`/`PerspectiveCamera`/`RoomEnvironment`/`lightingChoreography`/`ManorEngine` symbols in `index-qkaaOq9W.js`; `LobbyPage.tsx`, `GamePage.tsx`, `server/*`, `game/*`, `shared/types.ts` untouched |
+| Protected Audio & Dist Sync | `diff -rq public/audio dist/audio` & SHA-256 test | **Intact** | `VERIFIED` | `32/32` human MP3s identical in `dist/audio`; `33/33` AI Charon MP3s verified via SHA-256 (`archive/narrator/ai-charon` differs from `dist/audio-ai` only by `README.md`) |
+| Live Browser WebGL / Audio / Mobile GPU QA | Real Chrome/Safari visual, speaker/headphone & FPS check | **NOT RUN** | `UNKNOWN` | Headless container only; requires human verification before public release |
+
+---
+
+## Stage 6B AI Bot Player System, Lobby Management & Identity Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 182 test suites passed** | `VERIFIED` | `176` prior suites + `6` Stage 6B suites (`tests/stage6bBotPlayerSystem.test.ts`): identity/20-player collision safety, host-only visibility & leakage prevention, 3 difficulties & 8 personalities + match lock + restart + cleanup, legacy Supabase hydration/deduplication/stripping, 2D/3D UI parity & `BOT` badge, live HTTP validation & impersonation guards |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production Build | `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `1.29s`, `server.js` `270.6kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-C19Fktab.js` (`21.86 kB`), `Game3DPage-hmP_RWwC.js` (`39.00 kB`), `GothicManorCanvas-Db1n0ed4.js` (`592.68 kB`); `index-hv0k8Gav.js` (`1,098.61 kB`) |
+| 2D Entry Bundle Isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | `VERIFIED` | `src/3d/*`, `GamePage.tsx`, `Game3DPage.tsx`, `server/bots/*`, and `supabase/migrations/*` untouched |
+| Platform Tools | `compile_applet` & `lint_applet` | **Passed (prior to final test-only tweak)** | `VERIFIED` | Final code & test file verified via `npm run lint`, `npm test`, and `npm run build` |
+| Non-Fatal Test Mock Log | Stage 6B (4) Supabase mock output | **`this.client.from(...).delete is not a function`** | `VERIFIED` | Mock builder stubbed `upsert` without `delete`; caught safely inside `persistRoom`; all assertions passed |
+| Live Browser / Mobile / Live Supabase QA | Real Chrome/Safari & live PostgreSQL instance | **NOT RUN** | `UNKNOWN` | Headless container only; requires human verification before Stage 6C / release |
+

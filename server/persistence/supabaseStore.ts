@@ -3,6 +3,9 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   normalizeGameMode,
   type AvatarId,
+  type BotDifficulty,
+  type BotLanguage,
+  type BotPersonality,
   type BotProfile,
   type ChatChannel,
   type ChatMessageDTO,
@@ -16,6 +19,12 @@ import {
   type VictorySummaryDTO,
   type VoteStatusDTO,
 } from '../../shared/types.ts';
+import {
+  defaultPersonalityForProfile,
+  isValidBotDifficulty,
+  isValidBotPersonality,
+  normalizeBotLanguage,
+} from '../../shared/botConfig.ts';
 import { ROLE_REGISTRY } from '../../game/roles/roleRegistry.ts';
 import {
   computeFavoriteRole,
@@ -79,17 +88,42 @@ export class SupabasePersistenceStore implements PersistenceRepository {
     const persistedSettings: Record<string, unknown> = { ...(snapshot.settings as unknown as Record<string, unknown>) };
     delete persistedSettings.qa_bots;
     delete persistedSettings.qa_bot_match;
+    delete persistedSettings.qa_bot_language;
     if (hasBots) {
-      const qaBots: Record<string, { profile: BotProfile; seed: number; rngState: number }> = {};
+      const qaBots: Record<
+        string,
+        {
+          profile: BotProfile;
+          difficulty: BotDifficulty;
+          personality: BotPersonality;
+          seed: number;
+          rngState: number;
+        }
+      > = {};
       for (const p of snapshot.players) {
         if (!p.isBot) continue;
+        const profile: BotProfile =
+          p.botProfile === 'defensive' || p.botProfile === 'aggressive' || p.botProfile === 'random'
+            ? p.botProfile
+            : 'random';
+        const difficulty: BotDifficulty = isValidBotDifficulty(p.botDifficulty)
+          ? p.botDifficulty
+          : 'NORMAL';
+        const personality: BotPersonality = isValidBotPersonality(p.botPersonality)
+          ? p.botPersonality
+          : defaultPersonalityForProfile(profile);
         qaBots[p.id] = {
-          profile: p.botProfile ?? 'random',
+          profile,
+          difficulty,
+          personality,
           seed: typeof p.botSeed === 'number' ? p.botSeed : 1,
           rngState: typeof p.botRngState === 'number' ? p.botRngState : (typeof p.botSeed === 'number' ? p.botSeed : 1),
         };
       }
       persistedSettings.qa_bots = qaBots;
+    }
+    if (snapshot.botLanguage !== undefined || hasBots) {
+      persistedSettings.qa_bot_language = normalizeBotLanguage(snapshot.botLanguage);
     }
     if (snapshot.isQaBotMatch) {
       persistedSettings.qa_bot_match = true;
@@ -484,16 +518,31 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         : {}) as Record<string, unknown>;
       const rawQaBots =
         rawSettings.qa_bots && typeof rawSettings.qa_bots === 'object'
-          ? (rawSettings.qa_bots as Record<string, { profile?: BotProfile; seed?: number; rngState?: number }>)
+          ? (rawSettings.qa_bots as Record<
+              string,
+              {
+                profile?: BotProfile;
+                difficulty?: BotDifficulty;
+                personality?: BotPersonality;
+                seed?: number;
+                rngState?: number;
+              }
+            >)
           : {};
+      const botLanguage: BotLanguage = normalizeBotLanguage(rawSettings.qa_bot_language);
       const isQaBotMatch = Boolean(rawSettings.qa_bot_match);
       const cleanSettings: Record<string, unknown> = { ...rawSettings };
       delete cleanSettings.qa_bots;
       delete cleanSettings.qa_bot_match;
+      delete cleanSettings.qa_bot_language;
       cleanSettings.gameMode = normalizeGameMode(rawSettings.gameMode);
 
-      const players: PersistedPlayer[] = (playersRes.data ?? []).map((p) => {
+      const seenPlayerIds = new Set<string>();
+      const players: PersistedPlayer[] = [];
+      for (const p of playersRes.data ?? []) {
         const pid = String(p.id);
+        if (seenPlayerIds.has(pid)) continue;
+        seenPlayerIds.add(pid);
         const botMeta = Object.prototype.hasOwnProperty.call(rawQaBots, pid) ? rawQaBots[pid] : undefined;
         const isBot = Boolean(botMeta);
         const botSeed = typeof botMeta?.seed === 'number' ? botMeta.seed : undefined;
@@ -504,7 +553,17 @@ export class SupabasePersistenceStore implements PersistenceRepository {
             : isBot
               ? 'random'
               : undefined;
-        return {
+        const botDifficulty: BotDifficulty | undefined = isBot
+          ? isValidBotDifficulty(botMeta?.difficulty)
+            ? botMeta.difficulty
+            : 'NORMAL'
+          : undefined;
+        const botPersonality: BotPersonality | undefined = isBot
+          ? isValidBotPersonality(botMeta?.personality)
+            ? botMeta.personality
+            : defaultPersonalityForProfile(botProfile ?? 'random')
+          : undefined;
+        players.push({
           id: pid,
           name: String(p.display_name),
           avatar: String(p.avatar) as AvatarId,
@@ -520,9 +579,9 @@ export class SupabasePersistenceStore implements PersistenceRepository {
           revealedFaction: p.revealed_faction ? (String(p.revealed_faction) as Faction) : undefined,
           eliminationReason: p.elimination_reason ?? undefined,
           eliminatedDay: typeof p.eliminated_day === 'number' ? p.eliminated_day : undefined,
-          ...(isBot ? { isBot: true, botProfile, botSeed, botRngState } : {}),
-        };
-      });
+          ...(isBot ? { isBot: true, botProfile, botDifficulty, botPersonality, botSeed, botRngState } : {}),
+        });
+      }
 
       const narratorHistory: PublicNarratorEvent[] = (eventsRes.data ?? []).map((ev) => ({
         id: String(ev.event_uid || ev.id),
@@ -594,6 +653,7 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         cameFromMorning: Boolean(sess.came_from_morning),
         settings: cleanSettings as unknown as RoomSettings,
         isQaBotMatch,
+        botLanguage,
         players,
         displayTokenHashes: (dispRes.data ?? []).map((d) => String(d.token_hash)),
         roles: (rolesRes.data ?? []).map((role) => {

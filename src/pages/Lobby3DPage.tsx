@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
-  Bot,
   Check,
   Copy,
   Info,
@@ -11,16 +10,23 @@ import {
   Play,
   RefreshCw,
   Settings,
-  UserPlus,
   Users,
 } from 'lucide-react';
 import type {
+  BotDifficulty,
+  BotLanguage,
+  BotPersonality,
   BotProfile,
   ChatChannel,
   ClientGameState,
   RoleId,
   RoomSettings,
 } from '../../shared/types.ts';
+import {
+  DEFAULT_BOT_DIFFICULTY,
+  DEFAULT_BOT_LANGUAGE,
+  DEFAULT_BOT_PERSONALITY,
+} from '../../shared/botConfig.ts';
 import type { ConnectionStatus } from '../services/realtime.ts';
 import { audioEngine } from '../services/audio.ts';
 import {
@@ -33,6 +39,7 @@ import type { ManorEngineStatusInfo } from '../3d/types.ts';
 import { GothicManorCanvas } from '../components/three/GothicManorCanvas.tsx';
 import { PlayerListPanel } from '../components/player/PlayerListPanel.tsx';
 import { HostSettingsPanel } from '../components/lobby/HostSettingsDrawer.tsx';
+import { BotGuestsPanel } from '../components/lobby/BotGuestsPanel.tsx';
 import { ChatPanel } from '../components/chat/ChatPanel.tsx';
 import { PixelButton, PixelDivider, PixelNotice, PixelPanel, StatusTag } from '../components/ui/PixelUI.tsx';
 
@@ -134,6 +141,8 @@ export function Lobby3DPage({
   onLeave,
   onAddBot,
   onFillBotsToMin,
+  onUpdateBotConfig,
+  onUpdateBotLanguage,
   onUpdateBotProfile,
   onRemoveBot,
 }: {
@@ -146,22 +155,42 @@ export function Lobby3DPage({
   onStartGame: () => Promise<void>;
   onSendChat: (channel: ChatChannel, body: string) => Promise<void>;
   onLeave: () => Promise<void>;
-  onAddBot?: (profile: BotProfile) => Promise<void>;
-  onFillBotsToMin?: (profile: BotProfile) => Promise<void>;
+  onAddBot?: (config: {
+    profile?: BotProfile;
+    difficulty?: BotDifficulty;
+    personality?: BotPersonality;
+  }) => Promise<void>;
+  onFillBotsToMin?: (config: {
+    profile?: BotProfile;
+    difficulty?: BotDifficulty;
+    personality?: BotPersonality;
+  }) => Promise<void>;
+  onUpdateBotConfig?: (
+    playerId: string,
+    patch: { profile?: BotProfile; difficulty?: BotDifficulty; personality?: BotPersonality }
+  ) => Promise<void>;
+  onUpdateBotLanguage?: (language: BotLanguage) => Promise<void>;
   onUpdateBotProfile?: (playerId: string, profile: BotProfile) => Promise<void>;
   onRemoveBot?: (playerId: string) => Promise<void>;
 }) {
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [tab, setTab] = useState<'players' | 'settings' | 'chat'>('players');
-  const [botProfile, setBotProfile] = useState<BotProfile>('random');
+  const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>(DEFAULT_BOT_DIFFICULTY);
+  const [botPersonality, setBotPersonality] = useState<BotPersonality>(DEFAULT_BOT_PERSONALITY);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [rendererStatus, setRendererStatus] = useState<ManorEngineStatusInfo>({ status: 'idle' });
+  const botLanguage: BotLanguage = state.hostBotConfig?.language ?? DEFAULT_BOT_LANGUAGE;
 
   useEffect(() => {
     audioEngine.setMuted(!state.settings.audioEnabled);
   }, [state.settings.audioEnabled]);
+
+  useEffect(() => {
+    audioEngine.applyPhaseAtmosphere('LOBBY', false);
+    audioEngine.syncAmbienceIfUnlocked();
+  }, []);
 
   useEffect(() => {
     const unlockOnce = () => {
@@ -169,6 +198,23 @@ export function Lobby3DPage({
     };
     window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
     return () => window.removeEventListener('pointerdown', unlockOnce);
+  }, []);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      audioEngine.setDocumentHidden(document.hidden);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      audioEngine.stopVoice();
+      audioEngine.stopAmbience();
+      audioEngine.clearPendingCues();
+      audioEngine.setDocumentHidden(false);
+    };
   }, []);
 
   useEffect(() => {
@@ -473,53 +519,35 @@ export function Lobby3DPage({
                 )}
               </div>
 
-              {/* Host-only QA Bot Management */}
+              {/* Host-only Bot Guests Management */}
               {isHost && !state.isDisplayMode && onAddBot && onFillBotsToMin && (
-                <PixelPanel tone="deep" className="shrink-0 p-2.5 sm:p-4 flex flex-wrap items-center justify-between gap-2.5 bg-[#17191F]/88">
-                  <div className="space-y-0.5 min-w-0">
-                    <div className="flex items-center gap-1.5 font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
-                      <Bot className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>QA Bot Players</span>
-                    </div>
-                    <p className="text-[11px] sm:text-xs text-[#A9A9B1] hidden sm:block">
-                      Bot matches are QA-only and cannot be archived or counted toward player stats.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
-                    <select
-                      aria-label="Default bot profile"
-                      disabled={busy}
-                      value={botProfile}
-                      onChange={(e) => setBotProfile(e.target.value as BotProfile)}
-                      className="min-h-[40px] sm:min-h-[38px] px-2 py-1 rounded-[2px] bg-[#17191F] border-2 border-[#464652] text-xs text-[#F4ECDA] focus:border-[#D7B273] disabled:opacity-50"
-                    >
-                      <option value="random">Random</option>
-                      <option value="defensive">Defensive</option>
-                      <option value="aggressive">Aggressive</option>
-                    </select>
-                    <PixelButton
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy || state.players.length >= state.settings.maxPlayers}
-                      onClick={() => void handleAction(() => onAddBot(botProfile))}
-                      className="whitespace-nowrap"
-                    >
-                      <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Add Bot</span>
-                    </PixelButton>
-                    {state.players.length < state.settings.minPlayers && (
-                      <PixelButton
-                        variant="primary"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => void handleAction(() => onFillBotsToMin(botProfile))}
-                        className="whitespace-nowrap"
-                      >
-                        Fill to {Math.min(state.settings.minPlayers, state.settings.maxPlayers)}
-                      </PixelButton>
-                    )}
-                  </div>
-                </PixelPanel>
+                <BotGuestsPanel
+                  playerCount={state.players.length}
+                  minPlayers={state.settings.minPlayers}
+                  maxPlayers={state.settings.maxPlayers}
+                  busy={busy}
+                  difficulty={botDifficulty}
+                  personality={botPersonality}
+                  language={botLanguage}
+                  onDifficultyChange={setBotDifficulty}
+                  onPersonalityChange={setBotPersonality}
+                  onLanguageChange={(lang) => {
+                    if (onUpdateBotLanguage) {
+                      void handleAction(() => onUpdateBotLanguage(lang));
+                    }
+                  }}
+                  onAddBot={() =>
+                    void handleAction(() =>
+                      onAddBot({ difficulty: botDifficulty, personality: botPersonality })
+                    )
+                  }
+                  onFillBotsToMin={() =>
+                    void handleAction(() =>
+                      onFillBotsToMin({ difficulty: botDifficulty, personality: botPersonality })
+                    )
+                  }
+                  panelClassName="bg-[#17191F]/88"
+                />
               )}
 
               <div
@@ -533,6 +561,12 @@ export function Lobby3DPage({
                   canTransferHost={isHost}
                   onTransferHost={(id) => handleAction(() => onTransferHost(id))}
                   canManageBots={isHost && !state.isDisplayMode}
+                  hostBotConfig={isHost ? state.hostBotConfig : undefined}
+                  onUpdateBotConfig={
+                    isHost && onUpdateBotConfig
+                      ? (id, patch) => handleAction(() => onUpdateBotConfig(id, patch))
+                      : undefined
+                  }
                   onUpdateBotProfile={
                     isHost && onUpdateBotProfile
                       ? (id, profile) => handleAction(() => onUpdateBotProfile(id, profile))

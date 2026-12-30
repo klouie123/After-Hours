@@ -1,6 +1,9 @@
 import type {
   ArchiveMatchSummary,
   AvatarId,
+  BotDifficulty,
+  BotLanguage,
+  BotPersonality,
   BotProfile,
   ChatChannel,
   ChatMessageDTO,
@@ -36,6 +39,8 @@ export interface PersistedPlayer {
   eliminatedDay?: number;
   isBot?: boolean;
   botProfile?: BotProfile;
+  botDifficulty?: BotDifficulty;
+  botPersonality?: BotPersonality;
   botSeed?: number;
   botRngState?: number;
 }
@@ -84,6 +89,7 @@ export interface PersistedRoomSnapshot {
   hostDisconnectedAt: number | null;
   pendingAdvanceAfterSubmitTimer: number | null;
   isQaBotMatch?: boolean;
+  botLanguage?: BotLanguage;
 }
 
 export interface VerifiedAuthUser {

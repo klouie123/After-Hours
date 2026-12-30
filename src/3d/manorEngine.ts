@@ -7,6 +7,11 @@ import {
   resolveManorQualityProfile,
   type WebGLProbeResult,
 } from './qualityProfile.ts';
+import {
+  computeExecutionAccentMultiplier,
+  resolveManorLightingPreset,
+  type ManorLightingPreset,
+} from './lightingChoreography.ts';
 import type {
   ManorEngineStatusInfo,
   ManorQualityProfile,
@@ -45,6 +50,24 @@ export interface ManorEngineDependencies {
 
 const _camTarget = new THREE.Vector3(0, 1.05, -0.3);
 const _camDesired = new THREE.Vector3(0, 4.7, 7.8);
+const _tmpColor = new THREE.Color();
+
+function dampColorHex(
+  current: THREE.Color,
+  targetHex: number,
+  lambda: number,
+  dtSec: number,
+  immediate: boolean
+): void {
+  if (immediate) {
+    current.setHex(targetHex);
+    return;
+  }
+  _tmpColor.setHex(targetHex);
+  current.r = THREE.MathUtils.damp(current.r, _tmpColor.r, lambda, dtSec);
+  current.g = THREE.MathUtils.damp(current.g, _tmpColor.g, lambda, dtSec);
+  current.b = THREE.MathUtils.damp(current.b, _tmpColor.b, lambda, dtSec);
+}
 
 function disposeMaterialTree(material: THREE.Material): void {
   const matRecord = material as unknown as Record<string, unknown>;
@@ -98,6 +121,10 @@ export class ManorEngine {
   private pausedRendering = false;
   private prefersReducedMotion = false;
   private sceneInput: ManorSceneInput;
+  private lastAppliedPhase: ManorSceneInput['phase'];
+  private targetLighting: ManorLightingPreset;
+  private executionAccentElapsedSec: number | null = null;
+  private lightingInitialized = false;
 
   private frameId = 0;
   private softwareTimerId = 0;
@@ -127,11 +154,19 @@ export class ManorEngine {
 
     this.prefersReducedMotion = this.readReducedMotion();
     this.quality = this.computeQualityProfile(false);
+    this.lastAppliedPhase = this.sceneInput.phase;
+    this.targetLighting = resolveManorLightingPreset(
+      this.sceneInput.phase,
+      this.sceneInput.isPaused
+    );
 
     // Core Three.js scene graph & atmosphere
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0d0f15);
-    this.scene.fog = new THREE.FogExp2(0x0d0f15, 0.036);
+    this.scene.background = new THREE.Color(this.targetLighting.backgroundColor);
+    this.scene.fog = new THREE.FogExp2(
+      this.targetLighting.backgroundColor,
+      this.targetLighting.fogDensity
+    );
 
     const { width, height } = this.measureSize();
     const aspect = height > 0 ? width / height : 16 / 9;
@@ -168,6 +203,14 @@ export class ManorEngine {
 
   public getCurrentPixelRatio(): number {
     return this.currentPixelRatio;
+  }
+
+  public getTargetLightingPreset(): ManorLightingPreset {
+    return this.targetLighting;
+  }
+
+  public getExecutionAccentElapsedSec(): number | null {
+    return this.executionAccentElapsedSec;
   }
 
   public start(): ManorEngineStatusInfo {
@@ -293,14 +336,18 @@ export class ManorEngine {
   public setReducedMotion(enabled: boolean): void {
     if (this.disposed) return;
     this.prefersReducedMotion = enabled;
+    if (enabled) {
+      this.executionAccentElapsedSec = null;
+    }
     this.applySceneInput(this.sceneInput);
     if (enabled) {
       const { width, height } = this.measureSize();
       const aspect = height > 0 ? width / height : 16 / 9;
       this.applyCameraPreset(aspect, true, 0);
+      this.applyLightingStep(0, true);
     }
     if (this.statusInfo.status === 'ready') {
-      this.renderFrame();
+      this.renderFrame(0);
     }
   }
 
@@ -414,40 +461,123 @@ export class ManorEngine {
     // Keep table cleanly proportioned inside the seat ring
     this.manor.setTableRadius(seatRadius - 0.72);
 
-    // Subtle decorative phase atmosphere (zero private data)
-    switch (input.phase) {
-      case 'NIGHT_INTRO':
-      case 'NIGHT_ACTIONS':
-      case 'NIGHT_RESOLUTION':
-        this.manor.hemiLight.intensity = 0.44;
-        this.manor.keyLight.intensity = 0.92;
-        this.manor.rimLight.intensity = 0.95;
-        this.manor.candelabraGlowLight.intensity = 2.6;
-        this.manor.chandelierLight.intensity = 0.85;
-        break;
-      case 'VOTING':
-      case 'EXECUTION':
-        this.manor.hemiLight.intensity = 0.56;
-        this.manor.keyLight.intensity = 1.25;
-        this.manor.rimLight.intensity = 0.65;
-        this.manor.candelabraGlowLight.intensity = 2.4;
-        this.manor.chandelierLight.intensity = 1.35;
-        break;
-      case 'MORNING_ANNOUNCEMENT':
-      case 'DISCUSSION':
-        this.manor.hemiLight.intensity = 0.68;
-        this.manor.keyLight.intensity = 1.45;
-        this.manor.rimLight.intensity = 0.68;
-        this.manor.candelabraGlowLight.intensity = 2.1;
-        this.manor.chandelierLight.intensity = 1.45;
-        break;
-      default:
-        this.manor.hemiLight.intensity = 0.62;
-        this.manor.keyLight.intensity = 1.35;
-        this.manor.rimLight.intensity = 0.72;
-        this.manor.candelabraGlowLight.intensity = 2.35;
-        this.manor.chandelierLight.intensity = 1.25;
-        break;
+    const phaseChanged = input.phase !== this.lastAppliedPhase;
+    this.lastAppliedPhase = input.phase;
+
+    this.targetLighting = resolveManorLightingPreset(input.phase, input.isPaused);
+
+    // Trigger one-shot gentle EXECUTION accent ONLY on live transitions (never on initial mount/reconnect)
+    if (this.lightingInitialized && phaseChanged) {
+      if (input.phase === 'EXECUTION' && !input.isPaused && !this.prefersReducedMotion) {
+        this.executionAccentElapsedSec = 0;
+      } else {
+        this.executionAccentElapsedSec = null;
+      }
+    } else if (input.isPaused || this.prefersReducedMotion) {
+      this.executionAccentElapsedSec = null;
+    }
+
+    // Snap immediately on first hydration, under reduced motion, or while engine is paused/headless
+    const snapImmediately =
+      !this.lightingInitialized ||
+      this.prefersReducedMotion ||
+      this.statusInfo.status !== 'ready';
+    this.applyLightingStep(0, snapImmediately);
+    this.lightingInitialized = true;
+  }
+
+  private applyLightingStep(dtSec: number, immediate: boolean): void {
+    const preset = this.targetLighting;
+    const lambda = preset.dampLambda;
+
+    if (!immediate && this.executionAccentElapsedSec !== null && !this.sceneInput.isPaused) {
+      this.executionAccentElapsedSec += dtSec;
+      if (this.executionAccentElapsedSec >= 1.8) {
+        this.executionAccentElapsedSec = null;
+      }
+    }
+
+    const accentScale = computeExecutionAccentMultiplier(
+      this.executionAccentElapsedSec,
+      this.prefersReducedMotion || this.sceneInput.isPaused
+    );
+
+    const targetKey = preset.keyIntensity * accentScale;
+    const targetChandelier = preset.chandelierIntensity * accentScale;
+    const targetCandelabra =
+      preset.candelabraIntensity * (1 + (1 - accentScale) * 0.28);
+
+    if (immediate) {
+      this.manor.hemiLight.intensity = preset.hemiIntensity;
+      this.manor.keyLight.intensity = targetKey;
+      this.manor.rimLight.intensity = preset.rimIntensity;
+      this.manor.candelabraGlowLight.intensity = targetCandelabra;
+      this.manor.chandelierLight.intensity = targetChandelier;
+      this.manor.windowGlassMat.emissiveIntensity = preset.windowEmissiveIntensity;
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.density = preset.fogDensity;
+      }
+    } else {
+      this.manor.hemiLight.intensity = THREE.MathUtils.damp(
+        this.manor.hemiLight.intensity,
+        preset.hemiIntensity,
+        lambda,
+        dtSec
+      );
+      this.manor.keyLight.intensity = THREE.MathUtils.damp(
+        this.manor.keyLight.intensity,
+        targetKey,
+        lambda,
+        dtSec
+      );
+      this.manor.rimLight.intensity = THREE.MathUtils.damp(
+        this.manor.rimLight.intensity,
+        preset.rimIntensity,
+        lambda,
+        dtSec
+      );
+      this.manor.candelabraGlowLight.intensity = THREE.MathUtils.damp(
+        this.manor.candelabraGlowLight.intensity,
+        targetCandelabra,
+        lambda,
+        dtSec
+      );
+      this.manor.chandelierLight.intensity = THREE.MathUtils.damp(
+        this.manor.chandelierLight.intensity,
+        targetChandelier,
+        lambda,
+        dtSec
+      );
+      this.manor.windowGlassMat.emissiveIntensity = THREE.MathUtils.damp(
+        this.manor.windowGlassMat.emissiveIntensity,
+        preset.windowEmissiveIntensity,
+        lambda,
+        dtSec
+      );
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.density = THREE.MathUtils.damp(
+          this.scene.fog.density,
+          preset.fogDensity,
+          lambda,
+          dtSec
+        );
+      }
+    }
+
+    dampColorHex(this.manor.hemiLight.color, preset.hemiSkyColor, lambda, dtSec, immediate);
+    dampColorHex(this.manor.hemiLight.groundColor, preset.hemiGroundColor, lambda, dtSec, immediate);
+    dampColorHex(this.manor.keyLight.color, preset.keyColor, lambda, dtSec, immediate);
+    dampColorHex(this.manor.rimLight.color, preset.rimColor, lambda, dtSec, immediate);
+    dampColorHex(this.manor.candelabraGlowLight.color, preset.candelabraColor, lambda, dtSec, immediate);
+    dampColorHex(this.manor.chandelierLight.color, preset.chandelierColor, lambda, dtSec, immediate);
+    dampColorHex(this.manor.windowGlassMat.emissive, preset.windowEmissiveColor, lambda, dtSec, immediate);
+    dampColorHex(this.manor.flameMat.color, preset.flameColor, lambda, dtSec, immediate);
+
+    if (this.scene.background instanceof THREE.Color) {
+      dampColorHex(this.scene.background, preset.backgroundColor, lambda, dtSec, immediate);
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.copy(this.scene.background);
+      }
     }
   }
 
@@ -480,15 +610,22 @@ export class ManorEngine {
     const motionActive = !this.prefersReducedMotion && !this.sceneInput.isPaused;
     if (motionActive) {
       this.elapsedSec += dtSec;
+      const amp = this.targetLighting.flameBreathAmplitude;
       // Subtle restrained candle breath (never strobing)
       for (const f of this.manor.flames) {
         const wave = Math.sin(this.elapsedSec * 4.2 + f.phaseOffset);
-        f.mesh.scale.y = f.baseScaleY * (1 + wave * 0.075);
-        f.mesh.position.y = f.baseY + wave * 0.004;
+        f.mesh.scale.y = f.baseScaleY * (1 + wave * amp);
+        f.mesh.position.y = f.baseY + wave * (amp * 0.05);
       }
       this.characters.animateIdle(this.elapsedSec, false, false);
     }
 
+    // Smoothly damp lighting toward active phase mood (snap immediately only under reduced motion)
+    if (this.prefersReducedMotion) {
+      this.applyLightingStep(0, true);
+    } else if (dtSec > 0) {
+      this.applyLightingStep(dtSec, false);
+    }
     this.applyCameraPreset(this.camera.aspect, dtSec === 0, dtSec);
     this.renderer.render(this.scene, this.camera);
   }

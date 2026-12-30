@@ -51,6 +51,34 @@ export function normalizeGameMode(mode: unknown): GameMode {
 
 export type BotProfile = 'random' | 'defensive' | 'aggressive';
 
+export type BotDifficulty = 'EASY' | 'NORMAL' | 'HARD';
+
+export type BotPersonality =
+  | 'QUIET'
+  | 'TALKATIVE'
+  | 'SUSPICIOUS'
+  | 'DEFENSIVE'
+  | 'ANALYTICAL'
+  | 'MANIPULATIVE'
+  | 'FRIENDLY'
+  | 'UNPREDICTABLE';
+
+export type BotLanguage = 'ENGLISH' | 'FILIPINO';
+
+/** Host-only view of an individual bot guest's private configuration */
+export interface HostBotGuestConfig {
+  playerId: string;
+  difficulty: BotDifficulty;
+  personality: BotPersonality;
+  profile: BotProfile;
+}
+
+/** Host-only bot configuration block — NEVER sent to guests, bots, or Display mode */
+export interface HostBotConfigView {
+  language: BotLanguage;
+  bots: Record<string, HostBotGuestConfig>;
+}
+
 export type AvatarId =
   | 'lantern'
   | 'mask'
@@ -146,9 +174,8 @@ export interface PublicPlayer {
   revealedFaction?: Faction;
   eliminationReason?: 'night_attack' | 'day_vote' | 'bodyguard_sacrifice';
   eliminatedDay?: number;
-  /** Read-only indicator for host-controlled QA bot players */
+  /** Explicit server-assigned indicator for Bot Guests (never inferred from name) */
   isBot?: boolean;
-  botProfile?: BotProfile;
   /** True only when formally removed from the current voting round after disconnect grace expiry */
   votingAbandoned?: boolean;
   /** True when the player has explicitly confirmed ready during ROLE_BRIEFING */
@@ -381,6 +408,8 @@ export interface ClientGameState {
   hasNightActionPending: boolean;
   /** Read-only server-managed latch indicating this room/session started a QA bot match */
   isQaBotMatch?: boolean;
+  /** Strictly populated ONLY for the authorized human room host; omitted for guests, bots, and Display mode */
+  hostBotConfig?: HostBotConfigView;
 }
 
 export interface ArchiveMatchSummary {

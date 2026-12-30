@@ -152,10 +152,13 @@ export class AfterHoursAudioEngine {
   private blockedVoiceEvent: PublicNarratorEvent | null = null;
   private prefs: AudioPreferences = loadPrefs();
   private muted = false;
+  private documentHidden = false;
+  private wasAmbienceRunningBeforeHidden = false;
   private currentPhase: GamePhase = 'LOBBY';
   private currentPaused = false;
   private playedEventIds = new Set<string>();
   private missingAssetPaths = new Set<string>();
+  private pendingCueTimers = new Set<ReturnType<typeof setTimeout>>();
   private prefListeners = new Set<(prefs: AudioPreferences) => void>();
 
   public getPreferences(): AudioPreferences {
@@ -365,8 +368,68 @@ export class AfterHoursAudioEngine {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
+    if (muted) {
+      this.clearPendingCues();
+    }
     this.syncVoiceGain();
     this.syncMixerLevels();
+  }
+
+  public setDocumentHidden(hidden: boolean): void {
+    if (this.documentHidden === hidden) return;
+    this.documentHidden = hidden;
+    if (hidden) {
+      this.clearPendingCues();
+      this.stopVoice();
+      this.wasAmbienceRunningBeforeHidden = this.ambientGain !== null;
+      this.stopAmbience();
+      if (this.ctx && this.ctx.state === 'running' && typeof this.ctx.suspend === 'function') {
+        void this.ctx.suspend().catch(() => {});
+      }
+      return;
+    }
+
+    if (this.ctx && this.ctx.state === 'suspended' && !this.muted) {
+      void this.ctx.resume().catch(() => {});
+    }
+    if (this.wasAmbienceRunningBeforeHidden && !this.muted && this.prefs.ambienceEnabled) {
+      this.wasAmbienceRunningBeforeHidden = false;
+      this.startAmbience();
+    } else {
+      this.wasAmbienceRunningBeforeHidden = false;
+    }
+  }
+
+  public isDocumentHidden(): boolean {
+    return this.documentHidden;
+  }
+
+  public hasActiveAmbience(): boolean {
+    return this.ambientGain !== null;
+  }
+
+  public syncAmbienceIfUnlocked(): void {
+    if (this.documentHidden || this.muted || !this.prefs.ambienceEnabled) return;
+    if (this.ctx && this.ctx.state === 'running' && !this.ambientGain) {
+      this.startAmbience();
+    } else {
+      this.syncMixerLevels();
+    }
+  }
+
+  public clearPendingCues(): void {
+    for (const timer of this.pendingCueTimers) {
+      clearTimeout(timer);
+    }
+    this.pendingCueTimers.clear();
+  }
+
+  public dispose(): void {
+    this.clearPendingCues();
+    this.stopVoice();
+    this.stopAmbience();
+    this.documentHidden = false;
+    this.wasAmbienceRunningBeforeHidden = false;
   }
 
   public setSfxEnabled(enabled: boolean): void {
@@ -418,7 +481,7 @@ export class AfterHoursAudioEngine {
   }
 
   public startAmbience(): void {
-    if (this.muted || !this.prefs.ambienceEnabled) return;
+    if (this.documentHidden || this.muted || !this.prefs.ambienceEnabled) return;
     const ctx = this.ensureContext();
     const out = this.masterLimiter ?? ctx?.destination;
     if (!ctx || !out || this.ambientGain) {
@@ -574,7 +637,7 @@ export class AfterHoursAudioEngine {
       return false;
     }
 
-    if (this.muted || !this.prefs.voiceEnabled) {
+    if (this.muted || this.documentHidden || !this.prefs.voiceEnabled) {
       this.playedEventIds.add(event.id);
       return false;
     }
@@ -657,8 +720,26 @@ export class AfterHoursAudioEngine {
     }
   }
 
+  private scheduleTone(
+    delayMs: number,
+    freq: number,
+    duration: number,
+    baseGain: number,
+    type: OscillatorType
+  ): void {
+    if (this.muted || this.documentHidden || !this.prefs.sfxEnabled || this.prefs.sfxVolume <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.pendingCueTimers.delete(timer);
+      if (this.muted || this.documentHidden || !this.prefs.sfxEnabled) return;
+      this.playTone(freq, duration, baseGain, type);
+    }, delayMs);
+    this.pendingCueTimers.add(timer);
+  }
+
   private playTone(freq: number, duration: number, baseGain = 0.8, type: OscillatorType = 'sine'): void {
-    if (this.muted || !this.prefs.sfxEnabled || this.prefs.sfxVolume <= 0) return;
+    if (this.muted || this.documentHidden || !this.prefs.sfxEnabled || this.prefs.sfxVolume <= 0) return;
     const ctx = this.ensureContext();
     const out = this.sfxBus ?? ctx?.destination;
     if (!ctx || !out) return;
@@ -684,23 +765,84 @@ export class AfterHoursAudioEngine {
   /** Strictly neutral transition chime — safe for shared display and night turns */
   public playNeutralTransition(): void {
     this.playTone(196, 1.25, 0.24, 'sine');
-    setTimeout(() => this.playTone(293.66, 1.5, 0.16, 'triangle'), 160);
+    this.scheduleTone(160, 293.66, 1.5, 0.16, 'triangle');
   }
 
   public playPauseCue(): void {
     this.playTone(261.63, 0.85, 0.22, 'sine');
-    setTimeout(() => this.playTone(220, 1.1, 0.18, 'sine'), 130);
+    this.scheduleTone(130, 220, 1.1, 0.18, 'sine');
   }
 
   public playRevealChord(): void {
     this.playTone(146.83, 1.7, 0.26, 'triangle');
     this.playTone(220, 1.7, 0.18, 'sine');
-    setTimeout(() => this.playTone(261.63, 1.6, 0.16, 'sine'), 120);
+    this.scheduleTone(120, 261.63, 1.6, 0.16, 'sine');
   }
 
   public playExecutionImpact(): void {
     this.playTone(110, 0.85, 0.34, 'triangle');
     this.playTone(73.42, 1.1, 0.24, 'sine');
+  }
+
+  /** Subtle restrained suspense cue for role assignment and briefing (neutral, zero role info). */
+  public playSuspenseCue(): void {
+    this.playTone(146.83, 1.1, 0.18, 'sine');
+    this.scheduleTone(190, 174.61, 1.25, 0.12, 'triangle');
+  }
+
+  /** Descending atmospheric cue for nightfall transitions (neutral, zero role info). */
+  public playNightfallCue(): void {
+    this.playTone(196, 1.2, 0.2, 'sine');
+    this.scheduleTone(180, 146.83, 1.5, 0.16, 'sine');
+  }
+
+  /** Restrained tension cue when opening secret council ballots. */
+  public playVotingTensionCue(): void {
+    this.playTone(164.81, 0.9, 0.2, 'triangle');
+    this.scheduleTone(200, 155.56, 1.15, 0.14, 'sine');
+  }
+
+  /** Dignified warm conclusion chord for GAME_OVER (distinct from Morning reveal, single phrase). */
+  public playVictoryChord(): void {
+    this.playTone(196, 1.8, 0.22, 'triangle');
+    this.scheduleTone(110, 246.94, 1.8, 0.16, 'sine');
+    this.scheduleTone(220, 293.66, 2.0, 0.16, 'sine');
+  }
+
+  /**
+   * Public-only phase audio cue choreography.
+   * Identical across all clients and Shared Display; never encodes secret roles/actions/targets.
+   */
+  public playPhaseCue(phase: GamePhase): void {
+    switch (phase) {
+      case 'ROLE_ASSIGNMENT':
+      case 'ROLE_BRIEFING':
+        this.playSuspenseCue();
+        break;
+      case 'NIGHT_INTRO':
+        this.playNightfallCue();
+        break;
+      case 'MORNING_ANNOUNCEMENT':
+        this.playRevealChord();
+        break;
+      case 'VOTING':
+        this.playVotingTensionCue();
+        break;
+      case 'EXECUTION':
+        this.playExecutionImpact();
+        break;
+      case 'GAME_OVER':
+        this.playVictoryChord();
+        break;
+      case 'LOBBY':
+      case 'DISCUSSION':
+      case 'NIGHT_ACTIONS':
+      case 'NIGHT_RESOLUTION':
+      case 'VICTORY_CHECK':
+      default:
+        this.playNeutralTransition();
+        break;
+    }
   }
 
   public playTick(): void {
@@ -715,7 +857,7 @@ export class AfterHoursAudioEngine {
   public playTestSfx(): void {
     this.unlock();
     this.playTone(329.63, 0.45, 0.26, 'triangle');
-    setTimeout(() => this.playTone(440, 0.55, 0.2, 'sine'), 110);
+    this.scheduleTone(110, 440, 0.55, 0.2, 'sine');
   }
 
   /** One-tap narrator audition using a verified recording strictly in the active language. */

@@ -150,18 +150,28 @@ export function registerStage4ThreeGameplayHudTests(test: TestFn): void {
         ...makePlayers(3),
         {
           id: 'bot-1',
-          name: 'Bot Bell',
+          name: 'Victor',
           avatar: 'owl',
           isHost: false,
           isReady: true,
           isAlive: true,
           isConnected: true,
           isBot: true,
-          botProfile: 'defensive',
           seatIndex: 3,
           joinedAt: 2_000,
         },
       ],
+      hostBotConfig: {
+        language: 'ENGLISH',
+        bots: {
+          'bot-1': {
+            playerId: 'bot-1',
+            difficulty: 'NORMAL',
+            personality: 'DEFENSIVE',
+            profile: 'defensive',
+          },
+        },
+      },
       chat: {
         lobby: [
           {
@@ -188,8 +198,9 @@ export function registerStage4ThreeGameplayHudTests(test: TestFn): void {
     assert.equal(hostHtml.includes('backdrop-blur'), false);
     assert.equal(hostHtml.includes('Host Lobby · 3D Chamber'), true);
     assert.equal(hostHtml.includes('Match Configuration'), true);
-    assert.equal(hostHtml.includes('QA Bot Players'), true);
-    assert.equal(hostHtml.includes('Add Bot'), true);
+    assert.equal(hostHtml.includes('Bot Guests'), true);
+    assert.equal(hostHtml.includes('Add Bot Guest'), true);
+    assert.equal(hostHtml.includes('QA Bot Players'), false);
     assert.equal(hostHtml.includes('Fill to'), true);
     assert.equal(hostHtml.includes('Make Host'), true);
     assert.equal(hostHtml.includes('Start Match'), true);
@@ -206,6 +217,7 @@ export function registerStage4ThreeGameplayHudTests(test: TestFn): void {
     assert.equal(guestHtml.includes('Match Overview'), true);
     assert.equal(guestHtml.includes('Mark Ready'), true);
     assert.equal(guestHtml.includes('Match Configuration'), false);
+    assert.equal(guestHtml.includes('Bot Guests'), false);
     assert.equal(guestHtml.includes('QA Bot Players'), false);
     assert.equal(guestHtml.includes('Start Match'), false);
     assert.equal(guestHtml.includes('Make Host'), false);

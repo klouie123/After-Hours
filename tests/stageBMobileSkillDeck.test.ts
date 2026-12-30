@@ -206,7 +206,7 @@ export function registerStageBMobileSkillDeckTests(
       })
     );
     assert.equal(hostHtml.includes('Host Settings'), true);
-    assert.equal(hostHtml.includes('QA Bot Players'), true);
+    assert.equal(hostHtml.includes('Bot Guests'), true);
     assert.equal(hostHtml.includes('Start Match'), true);
     assert.equal(hostHtml.includes('data-lobby-roster-scroll="true"'), true);
 
@@ -236,7 +236,7 @@ export function registerStageBMobileSkillDeckTests(
     assert.equal(guestHtml.includes('Room Info'), true);
     assert.equal(guestHtml.includes('Match Overview'), true);
     assert.equal(guestHtml.includes('Host Settings'), false, 'Guest must never render Host Settings');
-    assert.equal(guestHtml.includes('QA Bot Players'), false, 'Guest must never render QA Bot controls');
+    assert.equal(guestHtml.includes('Bot Guests'), false, 'Guest must never render Bot Guests controls');
     assert.equal(guestHtml.includes('Start Match'), false, 'Guest must never render Start Match');
   });
 

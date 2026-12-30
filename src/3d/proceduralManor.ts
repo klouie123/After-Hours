@@ -15,6 +15,8 @@ export interface ProceduralManorHandle {
   keyLight: THREE.DirectionalLight;
   rimLight: THREE.DirectionalLight;
   hemiLight: THREE.HemisphereLight;
+  windowGlassMat: THREE.MeshStandardMaterial;
+  flameMat: THREE.MeshBasicMaterial;
   flames: CandleFlameHandle[];
   setTableRadius: (radius: number) => void;
   setShadowsEnabled: (enabled: boolean) => void;
@@ -492,6 +494,8 @@ export function buildProceduralGothicManor(options?: {
     keyLight,
     rimLight,
     hemiLight,
+    windowGlassMat,
+    flameMat,
     flames,
     setTableRadius: (radius: number) => {
       const clamped = Math.max(2.25, Math.min(3.15, radius));

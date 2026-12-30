@@ -217,6 +217,7 @@ export function Game3DPage({
 
   useEffect(() => {
     audioEngine.applyPhaseAtmosphere(state.phase, state.pause.isPaused);
+    audioEngine.syncAmbienceIfUnlocked();
   }, [state.phase, state.pause.isPaused]);
 
   useEffect(() => {
@@ -231,13 +232,7 @@ export function Game3DPage({
     if (phaseChanged) {
       prevPhaseRef.current = state.phase;
       if (!pauseChanged) {
-        if (state.phase === 'GAME_OVER' || state.phase === 'MORNING_ANNOUNCEMENT') {
-          audioEngine.playRevealChord();
-        } else if (state.phase === 'EXECUTION') {
-          audioEngine.playExecutionImpact();
-        } else {
-          audioEngine.playNeutralTransition();
-        }
+        audioEngine.playPhaseCue(state.phase);
       }
       // Privacy resets on VOTING and ROLE_BRIEFING must execute unconditionally,
       // even when an input or textarea currently holds focus.
@@ -362,9 +357,19 @@ export function Game3DPage({
   useEffect(() => {
     const onVisibility = () => {
       if (document.hidden) setIsRoleRevealed(false);
+      audioEngine.setDocumentHidden(document.hidden);
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      audioEngine.stopVoice();
+      audioEngine.stopAmbience();
+      audioEngine.clearPendingCues();
+      audioEngine.setDocumentHidden(false);
+    };
   }, []);
 
   const isHost = Boolean(!state.isDisplayMode && state.self?.isHost);

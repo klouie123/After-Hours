@@ -170,20 +170,23 @@ export function registerBotPlayerTests(test: TestFn): void {
     assert.equal(dispAdd.ok, false);
     if (!dispAdd.ok) assert.equal(dispAdd.status, 403);
 
-    // Add Bot 1 and update profile
+    // Add Victor and update profile
     const added1 = await gm.addBots(hostSession, { profile: 'defensive', count: 1, seeds: [101] });
     assert.equal(added1.ok, true);
     if (!added1.ok) return;
     const bot1 = room.players.get(added1.addedBotIds[0])!;
-    assert.equal(bot1.name, 'Bot 1');
+    assert.equal(bot1.name, 'Victor');
     assert.equal(bot1.isBot, true);
     assert.equal(bot1.botProfile, 'defensive');
+    assert.equal(bot1.botDifficulty, 'NORMAL');
+    assert.equal(bot1.botPersonality, 'DEFENSIVE');
 
     const upd = await gm.updateBotProfile(hostSession, bot1.id, 'aggressive');
     assert.equal(upd.ok, true);
     assert.equal(room.players.get(bot1.id)?.botProfile, 'aggressive');
+    assert.equal(room.players.get(bot1.id)?.botPersonality, 'SUSPICIOUS');
 
-    // Fill to min (6) -> adds 3 more bots (Host + Human2 + Bot 1 + 3 = 6)
+    // Fill to min (6) -> adds 3 more bots (Host + Human2 + Victor + 3 = 6)
     const filled = await gm.fillBotsToMin(hostSession, { profile: 'random' });
     assert.equal(filled.ok, true);
     assert.equal(room.players.size, 6);
@@ -191,7 +194,7 @@ export function registerBotPlayerTests(test: TestFn): void {
       Array.from(room.players.values())
         .filter((p) => p.isBot)
         .map((p) => p.name),
-      ['Bot 1', 'Bot 2', 'Bot 3', 'Bot 4']
+      ['Victor', 'Elena', 'Marcus', 'Isabella']
     );
 
     // Persistence failure on addBots rolls back cleanly and emits NO false state update
@@ -923,18 +926,29 @@ export function registerBotPlayerTests(test: TestFn): void {
     const assertBot1Intact = async (label: string) => {
       const memBot = room.players.get(bot1Id);
       assert.ok(memBot, `${label}: bot1 must exist in memory`);
-      assert.equal(memBot.name, 'Bot 1');
+      assert.equal(memBot.name, 'Victor');
       assert.equal(memBot.botProfile, 'defensive');
+      assert.equal(memBot.botDifficulty, 'NORMAL');
+      assert.equal(memBot.botPersonality, 'DEFENSIVE');
       assert.equal(memBot.botSeed, 101);
       assert.equal(memBot.botRngState, 987654);
 
       const dbPlayer = db.room_players.get(bot1Id);
       assert.ok(dbPlayer, `${label}: bot1 row must exist in room_players`);
-      assert.equal(dbPlayer.display_name, 'Bot 1');
+      assert.equal(dbPlayer.display_name, 'Victor');
 
       const dbRoom = db.rooms.get(room.id)!;
-      const qaBots = ((dbRoom.settings as Row).qa_bots ?? {}) as Record<string, { profile: string; seed: number; rngState: number }>;
-      assert.deepEqual(qaBots[bot1Id], { profile: 'defensive', seed: 101, rngState: 987654 });
+      const qaBots = ((dbRoom.settings as Row).qa_bots ?? {}) as Record<
+        string,
+        { profile: string; difficulty: string; personality: string; seed: number; rngState: number }
+      >;
+      assert.deepEqual(qaBots[bot1Id], {
+        profile: 'defensive',
+        difficulty: 'NORMAL',
+        personality: 'DEFENSIVE',
+        seed: 101,
+        rngState: 987654,
+      });
 
       // Simulated server recovery
       const recMgr = new AfterHoursGameManager(makeSupaStore());
@@ -943,8 +957,10 @@ export function registerBotPlayerTests(test: TestFn): void {
       const recBot = recRoom.players.get(bot1Id);
       assert.ok(recBot, `${label}: bot1 must survive server recovery`);
       assert.equal(recBot.isBot, true);
-      assert.equal(recBot.name, 'Bot 1');
+      assert.equal(recBot.name, 'Victor');
       assert.equal(recBot.botProfile, 'defensive');
+      assert.equal(recBot.botDifficulty, 'NORMAL');
+      assert.equal(recBot.botPersonality, 'DEFENSIVE');
       assert.equal(recBot.botSeed, 101);
       assert.equal(recBot.botRngState, 987654);
     };

@@ -777,6 +777,18 @@ app.post('/api/rooms/transfer-host', (req, res) => {
 });
 
 const botProfileSchema = z.enum(['random', 'defensive', 'aggressive']);
+const botDifficultySchema = z.enum(['EASY', 'NORMAL', 'HARD']);
+const botPersonalitySchema = z.enum([
+  'QUIET',
+  'TALKATIVE',
+  'SUSPICIOUS',
+  'DEFENSIVE',
+  'ANALYTICAL',
+  'MANIPULATIVE',
+  'FRIENDLY',
+  'UNPREDICTABLE',
+]);
+const botLanguageSchema = z.enum(['ENGLISH', 'FILIPINO']);
 
 app.post('/api/rooms/bots/add', async (req, res) => {
   const session = requireAuth(req, res);
@@ -796,7 +808,9 @@ app.post('/api/rooms/bots/add', async (req, res) => {
   }
   const parsed = z
     .object({
-      profile: botProfileSchema.default('random'),
+      profile: botProfileSchema.optional(),
+      difficulty: botDifficultySchema.optional(),
+      personality: botPersonalitySchema.optional(),
       count: z.number().int().min(1).max(20).optional(),
     })
     .safeParse(req.body ?? {});
@@ -825,8 +839,14 @@ app.post('/api/rooms/bots/fill', async (req, res) => {
   ) {
     return;
   }
-  const parsed = z.object({ profile: botProfileSchema.default('random') }).safeParse(req.body ?? {});
-  if (!parsed.success) return res.status(400).json({ error: 'Invalid bot profile.' });
+  const parsed = z
+    .object({
+      profile: botProfileSchema.optional(),
+      difficulty: botDifficultySchema.optional(),
+      personality: botPersonalitySchema.optional(),
+    })
+    .safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid bot configuration.' });
   const result = await manager.fillBotsToMin(session, parsed.data);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.status(200).json({
@@ -854,11 +874,47 @@ app.post('/api/rooms/bots/update', async (req, res) => {
   const parsed = z
     .object({
       playerId: z.string().min(1).max(128),
-      profile: botProfileSchema,
+      profile: botProfileSchema.optional(),
+      difficulty: botDifficultySchema.optional(),
+      personality: botPersonalitySchema.optional(),
     })
+    .refine(
+      (data) =>
+        data.profile !== undefined ||
+        data.difficulty !== undefined ||
+        data.personality !== undefined,
+      { message: 'At least one bot setting is required.' }
+    )
     .safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: 'Invalid bot update request.' });
-  const result = await manager.updateBotProfile(session, parsed.data.playerId, parsed.data.profile);
+  const result = await manager.updateBotConfig(session, parsed.data.playerId, {
+    profile: parsed.data.profile,
+    difficulty: parsed.data.difficulty,
+    personality: parsed.data.personality,
+  });
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
+});
+
+app.post('/api/rooms/bots/language', async (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
+    return res.status(403).json({ error: 'Only the human room host can manage bot players.' });
+  }
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameMutation,
+      `mut:${session.player.id}`,
+      'Too many bot management requests. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
+  const parsed = z.object({ language: botLanguageSchema }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid bot language preference.' });
+  const result = await manager.updateBotLanguage(session, parsed.data.language);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });

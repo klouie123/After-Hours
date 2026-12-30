@@ -26,6 +26,8 @@ import { registerStage2DualModeTests } from './stage2DualMode.test.ts';
 import { registerStage3ThreeEngineTests } from './stage3ThreeEngine.test.ts';
 import { registerStage4ThreeGameplayHudTests } from './stage4ThreeGameplayHud.test.ts';
 import { registerStage4PrivacyLifecycleTests } from './stage4PrivacyLifecycle.test.ts';
+import { registerStage5AudioLightingChoreographyTests } from './stage5AudioLightingChoreography.test.ts';
+import { registerStage6bBotPlayerSystemTests } from './stage6bBotPlayerSystem.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -3049,6 +3051,8 @@ registerStage2DualModeTests(test);
 registerStage3ThreeEngineTests(test);
 registerStage4ThreeGameplayHudTests(test);
 registerStage4PrivacyLifecycleTests(test);
+registerStage5AudioLightingChoreographyTests(test);
+registerStage6bBotPlayerSystemTests(test);
 
 (async () => {
   for (const item of queue) {

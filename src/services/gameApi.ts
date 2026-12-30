@@ -1,4 +1,14 @@
-import type { AvatarId, ChatChannel, ClientGameState, GameMode, RoomSettings } from '../../shared/types.ts';
+import type {
+  AvatarId,
+  BotDifficulty,
+  BotLanguage,
+  BotPersonality,
+  BotProfile,
+  ChatChannel,
+  ClientGameState,
+  GameMode,
+  RoomSettings,
+} from '../../shared/types.ts';
 import { buildApiUrl } from './apiConfig.ts';
 
 // Session token held in JS memory ONLY (never stored in localStorage/sessionStorage).
@@ -416,31 +426,54 @@ export const gameApi = {
   },
 
   async addBots(
-    profile: 'random' | 'defensive' | 'aggressive',
+    config:
+      | BotProfile
+      | { profile?: BotProfile; difficulty?: BotDifficulty; personality?: BotPersonality },
     count = 1
   ): Promise<{ state: ClientGameState; addedBotIds: string[] }> {
+    const body = typeof config === 'string' ? { profile: config, count } : { ...config, count };
     return apiFetch('/api/rooms/bots/add', {
       method: 'POST',
-      body: JSON.stringify({ profile, count }),
+      body: JSON.stringify(body),
     });
   },
 
   async fillBotsToMin(
-    profile: 'random' | 'defensive' | 'aggressive'
+    config:
+      | BotProfile
+      | { profile?: BotProfile; difficulty?: BotDifficulty; personality?: BotPersonality }
   ): Promise<{ state: ClientGameState; addedBotIds: string[] }> {
+    const body = typeof config === 'string' ? { profile: config } : config;
     return apiFetch('/api/rooms/bots/fill', {
       method: 'POST',
-      body: JSON.stringify({ profile }),
+      body: JSON.stringify(body),
+    });
+  },
+
+  async updateBotConfig(
+    playerId: string,
+    patch: { profile?: BotProfile; difficulty?: BotDifficulty; personality?: BotPersonality }
+  ): Promise<{ state: ClientGameState }> {
+    return apiFetch('/api/rooms/bots/update', {
+      method: 'POST',
+      body: JSON.stringify({ playerId, ...patch }),
     });
   },
 
   async updateBotProfile(
     playerId: string,
-    profile: 'random' | 'defensive' | 'aggressive'
+    profile: BotProfile
   ): Promise<{ state: ClientGameState }> {
     return apiFetch('/api/rooms/bots/update', {
       method: 'POST',
       body: JSON.stringify({ playerId, profile }),
+    });
+  },
+
+  async updateBotLanguage(language: BotLanguage): Promise<{ state: ClientGameState }> {
+    return apiFetch('/api/rooms/bots/language', {
+      method: 'POST',
+      body: JSON.stringify({ language }),
     });
   },
 

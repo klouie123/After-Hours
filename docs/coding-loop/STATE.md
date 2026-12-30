@@ -29,7 +29,10 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Dual-Mode 2D/3D — Stage 2 Contract, Entry Flow & Mode-Locked Plumbing** | `GameMode = '2d' \| '3d'`, server validation & post-creation immutability, defensive `'2d'` legacy hydration, Mobile/Desktop 2D/3D lobby selection, lazy `Lobby3DPage`/`Game3DPage` Stage 2 placeholders, `LobbyPage`/`GamePage` untouched, +7 test suites | **COMPLETE (verified)** | Unlocked Stage 3 |
 | **Dual-Mode 2D/3D — Stage 3 Three.js Engine & Procedural Gothic Manor** | Direct `three` (`^0.188.0`) `ManorEngine`, adaptive mobile/desktop/software quality & WebGL context-loss fallback, procedural gothic manor chamber, deterministic `6–20` seated public-only silhouettes, `<GothicManorCanvas />` behind `Lobby3DPage`/`Game3DPage`, +5 test suites | **COMPLETE (verified)** | Unlocked Stage 4 |
 | **Dual-Mode 2D/3D — Stage 4 3D Gameplay HUD Parity & Interaction Integration** | Full 2D `LobbyPage`/`GamePage` + Shared Display HUD parity layered cleanly over `<GothicManorCanvas />` inside `Lobby3DPage`/`Game3DPage` (`backdrop-blur` omitted, optional transparency props preserving 2D byte-for-byte), role/vote/chat/pause/victory parity, +6 test suites | **COMPLETE (verified)** | Superseded by Privacy Correction |
-| **Dual-Mode 2D/3D — Stage 4 Privacy Correction** | Removed `isTyping` guard & decoupled `pauseChanged`/`phaseChanged` in `Game3DPage.tsx` so `VOTING`/`ROLE_BRIEFING` always reset `isRoleRevealed`, close overlays, clear selected player, and return mobile focus to `story`; +6 `jsdom` + React 19 `createRoot`/`act` lifecycle tests | **COMPLETE (verified · Stage 5 locked)** | **HARD STOP — Awaiting Stage 5 Approval** |
+| **Dual-Mode 2D/3D — Stage 4 Privacy Correction** | Removed `isTyping` guard & decoupled `pauseChanged`/`phaseChanged` in `Game3DPage.tsx` so `VOTING`/`ROLE_BRIEFING` always reset `isRoleRevealed`, close overlays, clear selected player, and return mobile focus to `story`; +6 `jsdom` + React 19 `createRoot`/`act` lifecycle tests | **COMPLETE (verified)** | Unlocked Stage 5 |
+| **Dual-Mode 2D/3D — Stage 5 3D Audio & Lighting Choreography** | Phase-locked 5-light/window/flame/fog damping (`lightingChoreography.ts`, `manorEngine.ts`, `proceduralManor.ts`), non-flashing `1.8s` `EXECUTION` dip, unified public-only `audioEngine.playPhaseCue`, tracked cue timers, hidden-tab audio/voice silence & restore, unmount cleanup (`Lobby3DPage.tsx`, `Game3DPage.tsx`), +5 test suites | **COMPLETE (verified · Stage 5 of 5)** | Unlocked Stage 6 |
+| **Stage 6A — AI Bots, Social Interaction & 3D Movement Audit** | Read-only architecture audit under `docs/dual-mode-architecture/STAGE6A_AI_BOTS_MOVEMENT_ARCHITECTURE_AUDIT.md` | **COMPLETE (audit delivered)** | Unlocked Stage 6B |
+| **Stage 6B — AI Bot Player System, Lobby Management & Identity** | Shared `shared/botConfig.ts` (20-name atmospheric pool, `EASY\|NORMAL\|HARD`, 8 personalities, `ENGLISH\|FILIPINO`), host-only `BotGuestsPanel.tsx` (`"Bot Guests"`), persistent `BOT` badge, `PublicPlayer` stripped of `botProfile`, host-only `ClientGameState.hostBotConfig`, zero-migration `rooms.settings` JSONB persistence, `getRoomBotConfig()` server hook, `isQaBotMatch` archive block preserved, +6 test suites | **COMPLETE (verified locally)** | **HARD STOP — Awaiting approval before Stage 6C** |
 
 ---
 
@@ -41,14 +44,14 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 
 ---
 
-## Last Verified Snapshot (`Stage 4 Privacy Correction` Gate)
+## Last Verified Snapshot (`Stage 6B AI Bot Player System` Gate)
 Verified via local execution:
-- `npm test` (`tsx tests/runAllTests.ts`): **All 171 test suites passed** (`165` prior + `6` `jsdom` + React 19 `createRoot`/`act` lifecycle tests in `tests/stage4PrivacyLifecycle.test.ts`).
-- `npm run lint` (`tsc --noEmit`) + `lint_applet`: **0 errors**.
-- `compile_applet` + `npm run build`: **Succeeded** (`dist/` `1.32s`; `index-BKQdJqpU.js` `1,091.32 kB` contains **0** `WebGLRenderer`/`PerspectiveCamera` symbols; lazy chunks `GothicManorCanvas-IYAPfNSy.js` `584.42 kB`, `Lobby3DPage-RLpfUX_S.js` `23.39 kB`, `Game3DPage-ViopqCY8.js` `38.96 kB`; `server.js` `259.4kb`).
-- `32/32` protected MP3 human audio baseline (`16` EN, `16` FIL): intact and identical in `dist/audio`.
-- `33/33` preserved AI Charon audio SHA-256 baseline (`17` EN, `16` FIL): verified and mirrored in `public/audio-ai/` & `dist/audio-ai/` (`13` pending quota).
-- Live browser WebGL / mobile touch / physical device QA: **NOT RUN** (headless container only).
+- `npm test` (`tsx tests/runAllTests.ts`): **All 182 test suites passed** (`176` prior + `6` Stage 6B suites in `tests/stage6bBotPlayerSystem.test.ts`).
+- `npm run lint` (`tsc --noEmit`): **0 errors**.
+- `npm run build`: **Succeeded** (`dist/` `1.29s`; `index-hv0k8Gav.js` `1,098.61 kB` contains **0** `WebGLRenderer`/`PerspectiveCamera`/`lightingChoreography` symbols; lazy chunks `GothicManorCanvas-Db1n0ed4.js` `592.68 kB`, `Lobby3DPage-C19Fktab.js` `21.86 kB`, `Game3DPage-hmP_RWwC.js` `39.00 kB`; `server.js` `270.6kb`).
+- `compile_applet` & `lint_applet`: **Passed** earlier in the session prior to final test-only assertion tweak in `tests/stage6bBotPlayerSystem.test.ts`.
+- `32/32` protected MP3 human audio baseline (`16` EN, `16` FIL) & `33/33` preserved AI Charon audio baseline: untouched in Stage 6B.
+- Live browser WebGL / physical device / live Supabase PostgreSQL QA: **NOT RUN** (headless container only).
 
 ---
 
@@ -59,7 +62,7 @@ Verified via local execution:
 - `src/services/phaseDeadlineReconciler.ts` + `src/App.tsx`: `D-01` bounded phase-deadline reconciliation and stale-revision guards intact.
 - `src/components/shared/CountdownTimer.tsx`: Single `useServerCountdown` timing source preserved (`sharedRemainingMs` passed cleanly into `NightActionPanel`).
 - `src/components/roles/PrivateRoleCard.tsx`: WebKit-safe 3D flip (`.backface-hidden` free of `overflow-*`), DOM-empty secret content when concealed, mandatory re-concealment on overlay close / tab switch / `VOTING` / `ROLE_BRIEFING` / `visibilitychange`.
-- `src/services/audio.ts`, `src/services/audioRegistry.ts`, `src/services/narrationLocalization.ts`, `public/audio/*`: Strictly read-only; `32/32` checksums preserved.
+- `src/services/audioRegistry.ts`, `src/services/narrationLocalization.ts`, `public/audio/*`: Strictly read-only; `32/32` human MP3 checksums preserved. `src/services/audio.ts` extended compatibly in Stage 5 for neutral phase cues, timer tracking, and hidden-tab silence/stop.
 - Security: Zero privileged Supabase keys in `src/` or `VITE_*`; `three` + `@types/three` isolated exclusively to `src/3d/*` and lazy 3D chunks (`LobbyPage`/`GamePage`/2D bundles untouched).
 
 ---

@@ -662,12 +662,59 @@ function AfterHoursApp() {
         },
         onSendChat: (channel: ChatChannel, body: string) => gameApi.sendChat(channel, body),
         onLeave: handleLeave,
-        onAddBot: async (profile: 'random' | 'defensive' | 'aggressive') => {
-          const res = await gameApi.addBots(profile, 1);
+        onAddBot: async (config: {
+          profile?: 'random' | 'defensive' | 'aggressive';
+          difficulty?: 'EASY' | 'NORMAL' | 'HARD';
+          personality?:
+            | 'QUIET'
+            | 'TALKATIVE'
+            | 'SUSPICIOUS'
+            | 'DEFENSIVE'
+            | 'ANALYTICAL'
+            | 'MANIPULATIVE'
+            | 'FRIENDLY'
+            | 'UNPREDICTABLE';
+        }) => {
+          const res = await gameApi.addBots(config, 1);
           applyAuthoritativeState(res.state);
         },
-        onFillBotsToMin: async (profile: 'random' | 'defensive' | 'aggressive') => {
-          const res = await gameApi.fillBotsToMin(profile);
+        onFillBotsToMin: async (config: {
+          profile?: 'random' | 'defensive' | 'aggressive';
+          difficulty?: 'EASY' | 'NORMAL' | 'HARD';
+          personality?:
+            | 'QUIET'
+            | 'TALKATIVE'
+            | 'SUSPICIOUS'
+            | 'DEFENSIVE'
+            | 'ANALYTICAL'
+            | 'MANIPULATIVE'
+            | 'FRIENDLY'
+            | 'UNPREDICTABLE';
+        }) => {
+          const res = await gameApi.fillBotsToMin(config);
+          applyAuthoritativeState(res.state);
+        },
+        onUpdateBotConfig: async (
+          playerId: string,
+          patch: {
+            profile?: 'random' | 'defensive' | 'aggressive';
+            difficulty?: 'EASY' | 'NORMAL' | 'HARD';
+            personality?:
+              | 'QUIET'
+              | 'TALKATIVE'
+              | 'SUSPICIOUS'
+              | 'DEFENSIVE'
+              | 'ANALYTICAL'
+              | 'MANIPULATIVE'
+              | 'FRIENDLY'
+              | 'UNPREDICTABLE';
+          }
+        ) => {
+          const res = await gameApi.updateBotConfig(playerId, patch);
+          applyAuthoritativeState(res.state);
+        },
+        onUpdateBotLanguage: async (language: 'ENGLISH' | 'FILIPINO') => {
+          const res = await gameApi.updateBotLanguage(language);
           applyAuthoritativeState(res.state);
         },
         onUpdateBotProfile: async (playerId: string, profile: 'random' | 'defensive' | 'aggressive') => {

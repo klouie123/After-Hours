@@ -110,7 +110,7 @@ export function PlayerDetailOverlay({
           )}
           {isBot && (
             <StatusTag tone="neutral" icon={<Bot className="w-3 h-3" aria-hidden="true" />}>
-              Bot ({player.botProfile ?? 'random'})
+              BOT
             </StatusTag>
           )}
           {!isBot && (
