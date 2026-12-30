@@ -27,8 +27,16 @@ import {
 } from '../components/three/GothicManorCanvas.tsx';
 import { VirtualJoystick } from '../components/three/VirtualJoystick.tsx';
 import { LandscapeOrientationGate } from '../components/three/LandscapeOrientationGate.tsx';
+import {
+  NightCutoffClosedBanner,
+  NightSkillCardFlight,
+  type SkillCardFlightState,
+} from '../components/three/NightSkillCardFlight.tsx';
 import { useHumanMovement, type SendMovementInputFn } from '../hooks/useHumanMovement.ts';
-import { isMovementAllowedInPhase } from '../../shared/manorMovement.ts';
+import {
+  NIGHT_ACTION_CUTOFF_MS,
+  isMovementAllowedInPhase,
+} from '../../shared/manorMovement.ts';
 import { CinematicNarrator } from '../components/narrator/CinematicNarrator.tsx';
 import { PrivateRoleCard } from '../components/roles/PrivateRoleCard.tsx';
 import { NightActionPanel } from '../components/player/NightActionPanel.tsx';
@@ -164,6 +172,12 @@ export function Game3DPage({
   const [dismissedNoticeIds, setDismissedNoticeIds] = useState<ReadonlySet<string>>(
     () => new Set()
   );
+  const [skillFlight, setSkillFlight] = useState<SkillCardFlightState | null>(null);
+  const [skillPulseTrigger, setSkillPulseTrigger] = useState<{
+    seq: number;
+    kind: 'primary' | 'skip';
+  } | null>(null);
+  const flightSeqRef = useRef(0);
 
   const sceneInput = useMemo(() => buildPublicManorSceneInput(state), [
     state.roomCode,
@@ -215,6 +229,13 @@ export function Game3DPage({
     }
   );
 
+  const nightCutoffClosed = Boolean(
+    state.phase === 'NIGHT_ACTIONS' &&
+      !state.pause.isPaused &&
+      remainingMs !== null &&
+      remainingMs <= NIGHT_ACTION_CUTOFF_MS
+  );
+
   const movementActive = Boolean(
     !state.isDisplayMode &&
       state.self &&
@@ -226,6 +247,24 @@ export function Game3DPage({
     enabled: movementActive,
     onSendInput: onSendMovementInput,
   });
+
+  const clearSkillFlight = useCallback((seq: number) => {
+    setSkillFlight((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  useEffect(() => {
+    if (nightCutoffClosed) {
+      setTargetOverlayOpen(false);
+      setArmedCardKey(null);
+      setPendingSkipConfirm(false);
+    }
+  }, [nightCutoffClosed]);
+
+  useEffect(() => {
+    if (state.phase !== 'NIGHT_ACTIONS') {
+      setSkillFlight(null);
+    }
+  }, [state.phase]);
 
   useEffect(() => {
     audioEngine.setMuted(muted);
@@ -426,6 +465,32 @@ export function Game3DPage({
     }
   };
 
+  const submitNightActionWithFlight = async (
+    promptId: string,
+    title: string,
+    targetId: string | null,
+    message?: string,
+    skip?: boolean
+  ): Promise<boolean> => {
+    if (nightCutoffClosed) {
+      setMobileFeedbackMessage('Submissions closed for the final 10 seconds before dawn.');
+      return false;
+    }
+    const seq = ++flightSeqRef.current;
+    const kind: 'primary' | 'skip' = skip ? 'skip' : 'primary';
+    setSkillFlight({ seq, title, kind, status: 'pending' });
+    const ok = await runAction('nightAction', () =>
+      onSubmitAction(promptId, targetId, message, skip)
+    );
+    if (ok) {
+      setSkillFlight({ seq, title, kind, status: 'confirmed' });
+      setSkillPulseTrigger({ seq, kind });
+    } else {
+      setSkillFlight({ seq, title, kind, status: 'rejected' });
+    }
+    return ok;
+  };
+
   // --- Shared Display Mode (TV / Laptop / Tablet — strictly public, live 3D chamber!) ---
   if (state.isDisplayMode) {
     return (
@@ -537,10 +602,15 @@ export function Game3DPage({
             serverTime={state.serverTime}
             isPaused={state.pause.isPaused}
             sharedRemainingMs={remainingMs}
+            submissionCutoffMs={NIGHT_ACTION_CUTOFF_MS}
             submitting={isBusy('nightAction')}
             onSubmit={(targetId, message, skip) =>
-              runAction('nightAction', () =>
-                onSubmitAction(activePrompt.promptId, targetId, message, skip)
+              submitNightActionWithFlight(
+                activePrompt.promptId,
+                activePrompt.title,
+                targetId,
+                message,
+                skip
               )
             }
           />
@@ -1128,6 +1198,7 @@ export function Game3DPage({
         stagedTargetName: mobileStagedTargetName,
         pendingSkipConfirm,
         pendingAbstainConfirm,
+        submissionClosed: nightCutoffClosed,
       })
     : [];
 
@@ -1135,17 +1206,27 @@ export function Game3DPage({
     mobileDeckCards.find((c) => c.requiresTarget && !c.disabled) ?? null;
 
   const mobileSkillDeckSlot = showMobileInteractiveDeck ? (
-    <SkillDeck
-      state={state}
-      armedCardKey={armedCardKey}
-      stagedTargetName={mobileStagedTargetName}
-      pendingSkipConfirm={pendingSkipConfirm}
-      pendingAbstainConfirm={pendingAbstainConfirm}
-      draggingCardKey={dragState?.isDragging ? dragState.cardKey : null}
-      layout="showcase"
-      onPressCard={handlePressSkillCard}
-      onCardPointerDown={(card, e) => startCardPointerDown(card.key, card.title, e)}
-    />
+    <div className="space-y-1.5">
+      {nightCutoffClosed && (
+        <NightCutoffClosedBanner
+          remainingLabel={
+            remainingMs !== null ? `${Math.max(0, Math.ceil(remainingMs / 1000))}s` : undefined
+          }
+        />
+      )}
+      <SkillDeck
+        state={state}
+        armedCardKey={armedCardKey}
+        stagedTargetName={mobileStagedTargetName}
+        pendingSkipConfirm={pendingSkipConfirm}
+        pendingAbstainConfirm={pendingAbstainConfirm}
+        draggingCardKey={dragState?.isDragging ? dragState.cardKey : null}
+        submissionClosed={nightCutoffClosed}
+        layout="showcase"
+        onPressCard={handlePressSkillCard}
+        onCardPointerDown={(card, e) => startCardPointerDown(card.key, card.title, e)}
+      />
+    </div>
   ) : undefined;
 
   const mobileConfirmDockSlot =
@@ -1166,8 +1247,12 @@ export function Game3DPage({
         onConfirmNightAction={async (targetId, message) => {
           const prompt = state.activePrompt;
           if (!prompt) return false;
-          const ok = await runAction('nightAction', () =>
-            onSubmitAction(prompt.promptId, targetId, message, false)
+          const ok = await submitNightActionWithFlight(
+            prompt.promptId,
+            prompt.title,
+            targetId,
+            message,
+            false
           );
           if (ok) {
             setArmedCardKey(null);
@@ -1179,8 +1264,12 @@ export function Game3DPage({
         onConfirmSkipTonight={async () => {
           const prompt = state.activePrompt;
           if (!prompt) return false;
-          const ok = await runAction('nightAction', () =>
-            onSubmitAction(prompt.promptId, null, undefined, true)
+          const ok = await submitNightActionWithFlight(
+            prompt.promptId,
+            'Skip Tonight',
+            null,
+            undefined,
+            true
           );
           if (ok) {
             setPendingSkipConfirm(false);
@@ -1219,6 +1308,7 @@ export function Game3DPage({
         isPaused={state.pause.isPaused}
         submitting={isBusy('nightAction') || isBusy('vote')}
         feedbackMessage={mobileFeedbackMessage}
+        submissionClosed={nightCutoffClosed}
       />
     ) : undefined;
 
@@ -1309,7 +1399,9 @@ export function Game3DPage({
         sceneInput={sceneInput}
         onStatusChange={setRendererStatus}
         registerMovementHandler={registerMovementHandler}
+        skillPulseTrigger={skillPulseTrigger}
       />
+      <NightSkillCardFlight flight={skillFlight} onClear={clearSkillFlight} />
       <LandscapeOrientationGate />
       <VirtualJoystick active={movementActive} onMove={setJoystickVector} />
 
@@ -1587,8 +1679,12 @@ export function Game3DPage({
               onConfirmNightAction={async (targetId, message) => {
                 const prompt = state.activePrompt;
                 if (!prompt) return false;
-                const ok = await runAction('nightAction', () =>
-                  onSubmitAction(prompt.promptId, targetId, message, false)
+                const ok = await submitNightActionWithFlight(
+                  prompt.promptId,
+                  prompt.title,
+                  targetId,
+                  message,
+                  false
                 );
                 if (ok) {
                   setArmedCardKey(null);
@@ -1599,8 +1695,12 @@ export function Game3DPage({
               onConfirmSkipTonight={async () => {
                 const prompt = state.activePrompt;
                 if (!prompt) return false;
-                const ok = await runAction('nightAction', () =>
-                  onSubmitAction(prompt.promptId, null, undefined, true)
+                const ok = await submitNightActionWithFlight(
+                  prompt.promptId,
+                  'Skip Tonight',
+                  null,
+                  undefined,
+                  true
                 );
                 if (ok) {
                   setPendingSkipConfirm(false);

@@ -1,8 +1,11 @@
 import * as THREE from 'three';
 import type { AvatarId } from '../../shared/types.ts';
 import {
+  BED_MATTRESS_TOP_Y,
+  BEDROOM_BED_ANCHOR,
+  isBedroomZone,
   normalizeAngleDelta,
-  type ActiveStage7BZone,
+  type ActiveSceneZone,
   type MovementActorState,
   type MovementPose,
   type MovementServerMessage,
@@ -215,25 +218,70 @@ export class CouncilCharacterManager {
 
   private readonly playerCloakMats = new Map<string, THREE.MeshStandardMaterial>();
   private shadowsEnabled = false;
-  private activeZone: ActiveStage7BZone = 'council';
+  private activeZone: ActiveSceneZone = 'council';
+  private localPlayerId: string | null = null;
+  private readonly pulseRingGeo = new THREE.RingGeometry(0.42, 0.56, 28);
+  private readonly pulseRingMat = new THREE.MeshBasicMaterial({
+    color: 0xd7b273,
+    transparent: true,
+    opacity: 0,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  private readonly pulseRing: THREE.Mesh;
+  private pulseElapsedSec: number | null = null;
 
   constructor(shadowsEnabled = false) {
     this.root.name = 'CouncilCharacters';
     this.chairsRoot.name = 'CouncilChairs';
     this.avatarsRoot.name = 'CouncilAvatars';
-    this.root.add(this.chairsRoot, this.avatarsRoot);
+    this.pulseRing = new THREE.Mesh(this.pulseRingGeo, this.pulseRingMat);
+    this.pulseRing.name = 'LocalSkillPulseRing';
+    this.pulseRing.rotation.x = -Math.PI / 2;
+    this.pulseRing.visible = false;
+    this.root.add(this.chairsRoot, this.avatarsRoot, this.pulseRing);
     this.shadowsEnabled = shadowsEnabled;
   }
 
-  public setActiveZone(zone: ActiveStage7BZone): void {
+  public setLocalPlayerId(playerId: string | null): void {
+    this.localPlayerId = playerId;
+    this.refreshZoneVisibility();
+  }
+
+  public setActiveZone(zone: ActiveSceneZone): void {
     this.activeZone = zone;
-    this.chairsRoot.visible = zone === 'council';
-    for (const rig of this.avatarRigs) {
-      rig.group.visible = zone === 'council' ? true : !rig.isEliminated;
+    this.refreshZoneVisibility();
+    if (zone !== 'bedroom') {
+      this.pulseElapsedSec = null;
+      this.pulseRing.visible = false;
+      this.pulseRingMat.opacity = 0;
     }
   }
 
-  public getActiveZone(): ActiveStage7BZone {
+  private refreshZoneVisibility(): void {
+    this.chairsRoot.visible = this.activeZone === 'council';
+    for (const rig of this.avatarRigs) {
+      if (this.activeZone === 'council') {
+        rig.group.visible = true;
+      } else if (this.activeZone === 'foyer') {
+        rig.group.visible = !rig.isEliminated;
+      } else {
+        // Strict bedroom isolation: show ONLY the authenticated living owner's avatar.
+        rig.group.visible = Boolean(
+          this.localPlayerId && rig.playerId === this.localPlayerId && !rig.isEliminated
+        );
+      }
+    }
+  }
+
+  public triggerLocalSkillPulse(kind: 'primary' | 'skip' = 'primary'): void {
+    if (this.activeZone !== 'bedroom' || !this.localPlayerId) return;
+    this.pulseRingMat.color.setHex(kind === 'skip' ? 0x8a8f9c : 0xd7b273);
+    this.pulseElapsedSec = 0;
+    this.pulseRing.visible = true;
+  }
+
+  public getActiveZone(): ActiveSceneZone {
     return this.activeZone;
   }
 
@@ -291,6 +339,7 @@ export class CouncilCharacterManager {
     if (signature !== this.lastSignature) {
       this.rebuildCharacters(ordered, transforms, phase);
       this.lastSignature = signature;
+      this.refreshZoneVisibility();
     }
 
     if (reducedMotion) {
@@ -318,16 +367,18 @@ export class CouncilCharacterManager {
           this.applyActorTarget(rig, actor, reducedMotion);
         }
       }
-      // Return any player absent from the snapshot smoothly back to their own seat
-      for (const rig of this.avatarRigs) {
-        if (!seen.has(rig.playerId)) {
-          this.lastMovementByPlayerId.delete(rig.playerId);
-          rig.targetX = rig.seatX;
-          rig.targetZ = rig.seatZ;
-          rig.targetYaw = rig.seatYaw;
-          rig.pose = 'seated';
-          rig.speed = 0;
-          if (reducedMotion) this.snapRigToTarget(rig);
+      // Return any player absent from the snapshot smoothly back to their own seat (outside bedroom)
+      if (this.activeZone !== 'bedroom') {
+        for (const rig of this.avatarRigs) {
+          if (!seen.has(rig.playerId)) {
+            this.lastMovementByPlayerId.delete(rig.playerId);
+            rig.targetX = rig.seatX;
+            rig.targetZ = rig.seatZ;
+            rig.targetYaw = rig.seatYaw;
+            rig.pose = 'seated';
+            rig.speed = 0;
+            if (reducedMotion) this.snapRigToTarget(rig);
+          }
         }
       }
       return;
@@ -382,12 +433,32 @@ export class CouncilCharacterManager {
       if (rig.isEliminated) {
         // Eliminated players always stay seated and still at their chair
         rig.group.position.set(rig.seatX, rig.seatY, rig.seatZ);
-        rig.group.rotation.y = rig.seatYaw;
+        rig.group.rotation.set(0, rig.seatYaw, 0);
         this.applyPoseGeometry(rig, 'seated', 0);
         continue;
       }
 
-      const groundY = this.activeZone === 'foyer' ? 0 : rig.seatY;
+      if (this.activeZone === 'bedroom' && rig.pose === 'sleeping') {
+        rig.walkPhase = 0;
+        const breath = Math.sin(elapsedSec * 1.45 + rig.phaseOffset) * 0.012;
+        rig.group.position.set(
+          BEDROOM_BED_ANCHOR.x,
+          BED_MATTRESS_TOP_Y + 0.16 + breath,
+          BEDROOM_BED_ANCHOR.z - 0.85
+        );
+        // Supine pitch so torso & head rest squarely on north pillows and feet extend south
+        rig.group.rotation.set(Math.PI / 2, 0, 0);
+        this.applyPoseGeometry(rig, 'sleeping', 0);
+        rig.headGroup.rotation.set(0, 0, 0);
+        if (rig.readyFlame) {
+          rig.readyFlame.scale.y = 1;
+        }
+        continue;
+      }
+
+      rig.group.rotation.x = 0;
+      rig.group.rotation.z = 0;
+      const groundY = this.activeZone === 'foyer' || this.activeZone === 'bedroom' ? 0 : rig.seatY;
 
       if (dtSec > 0) {
         rig.group.position.x = THREE.MathUtils.damp(
@@ -414,7 +485,7 @@ export class CouncilCharacterManager {
         (rig.pose === 'walking' && rig.speed > 0.08) || distToTarget > 0.08;
       const effectivePose: MovementPose = isMoving
         ? 'walking'
-        : this.activeZone === 'foyer'
+        : this.activeZone === 'foyer' || this.activeZone === 'bedroom'
           ? 'standing'
           : rig.pose;
 
@@ -441,6 +512,31 @@ export class CouncilCharacterManager {
         rig.readyFlame.scale.y = 1 + Math.sin(elapsedSec * 5.2 + rig.phaseOffset) * 0.08;
       }
     }
+
+    // Update lightweight local bedroom skill-card pulse ring
+    if (this.pulseElapsedSec !== null && this.activeZone === 'bedroom' && this.localPlayerId) {
+      this.pulseElapsedSec += dtSec;
+      const duration = 0.95;
+      if (this.pulseElapsedSec >= duration) {
+        this.pulseElapsedSec = null;
+        this.pulseRing.visible = false;
+        this.pulseRingMat.opacity = 0;
+      } else {
+        const t = this.pulseElapsedSec / duration;
+        const localRig = this.avatarRigById.get(this.localPlayerId);
+        if (localRig) {
+          const isSleeping = localRig.pose === 'sleeping';
+          this.pulseRing.position.set(
+            isSleeping ? BEDROOM_BED_ANCHOR.x : localRig.group.position.x,
+            isSleeping ? BED_MATTRESS_TOP_Y + 0.34 : 0.08,
+            isSleeping ? BEDROOM_BED_ANCHOR.z - 0.1 : localRig.group.position.z
+          );
+        }
+        const scale = 0.85 + t * 1.45;
+        this.pulseRing.scale.set(scale, scale, 1);
+        this.pulseRingMat.opacity = (1 - t) * 0.78;
+      }
+    }
   }
 
   public animateIdle(elapsedSec: number, paused: boolean, reducedMotion: boolean): void {
@@ -462,8 +558,12 @@ export class CouncilCharacterManager {
       return;
     }
 
-    // Ignore updates belonging to the opposite zone so stale packets never jump across scenes
-    if (actor.zone !== this.activeZone) {
+    // Ignore updates belonging to another scene zone so stale packets never jump across scenes
+    const matchesActiveZone =
+      this.activeZone === 'bedroom'
+        ? isBedroomZone(actor.zone) && rig.playerId === this.localPlayerId
+        : actor.zone === this.activeZone;
+    if (!matchesActiveZone) {
       return;
     }
 
@@ -479,13 +579,24 @@ export class CouncilCharacterManager {
   }
 
   private snapRigToTarget(rig: AvatarRig): void {
-    const groundY = this.activeZone === 'foyer' ? 0 : rig.seatY;
+    if (this.activeZone === 'bedroom' && rig.pose === 'sleeping' && !rig.isEliminated) {
+      rig.group.position.set(
+        BEDROOM_BED_ANCHOR.x,
+        BED_MATTRESS_TOP_Y + 0.16,
+        BEDROOM_BED_ANCHOR.z - 0.85
+      );
+      rig.group.rotation.set(Math.PI / 2, 0, 0);
+      rig.walkPhase = 0;
+      this.applyPoseGeometry(rig, 'sleeping', 0);
+      return;
+    }
+    const groundY = this.activeZone === 'foyer' || this.activeZone === 'bedroom' ? 0 : rig.seatY;
     rig.group.position.set(rig.targetX, groundY, rig.targetZ);
-    rig.group.rotation.y = rig.targetYaw;
+    rig.group.rotation.set(0, rig.targetYaw, 0);
     rig.walkPhase = 0;
     const pose: MovementPose = rig.isEliminated
       ? 'seated'
-      : this.activeZone === 'foyer' && rig.pose === 'seated'
+      : (this.activeZone === 'foyer' || this.activeZone === 'bedroom') && rig.pose === 'seated'
         ? 'standing'
         : rig.pose;
     this.applyPoseGeometry(rig, pose, 0);
@@ -493,19 +604,31 @@ export class CouncilCharacterManager {
 
   private applyPoseGeometry(rig: AvatarRig, pose: MovementPose, swing: number): void {
     const seated = pose === 'seated';
+    const sleeping = pose === 'sleeping';
     rig.seatedPose.visible = seated;
     rig.standingPose.visible = !seated;
     rig.headGroup.position.y = seated ? 1.24 : 1.44;
-    if (!seated) {
+    if (sleeping) {
+      rig.leftLegPivot.rotation.x = 0;
+      rig.rightLegPivot.rotation.x = 0;
+      rig.leftArmPivot.rotation.x = 0.06;
+      rig.rightArmPivot.rotation.x = 0.06;
+      rig.leftArmPivot.rotation.z = 0.14;
+      rig.rightArmPivot.rotation.z = -0.14;
+    } else if (!seated) {
       rig.leftLegPivot.rotation.x = swing;
       rig.rightLegPivot.rotation.x = -swing;
       rig.leftArmPivot.rotation.x = -swing * 0.65;
       rig.rightArmPivot.rotation.x = swing * 0.65;
+      rig.leftArmPivot.rotation.z = 0;
+      rig.rightArmPivot.rotation.z = 0;
     } else {
       rig.leftLegPivot.rotation.x = 0;
       rig.rightLegPivot.rotation.x = 0;
       rig.leftArmPivot.rotation.x = 0;
       rig.rightArmPivot.rotation.x = 0;
+      rig.leftArmPivot.rotation.z = 0;
+      rig.rightArmPivot.rotation.z = 0;
     }
   }
 
@@ -815,5 +938,7 @@ export class CouncilCharacterManager {
     this.teaCupGeo.dispose();
     this.teaWaxGeo.dispose();
     this.teaFlameGeo.dispose();
+    this.pulseRingGeo.dispose();
+    this.pulseRingMat.dispose();
   }
 }

@@ -11,10 +11,12 @@ export function GothicManorCanvas({
   sceneInput,
   onStatusChange,
   registerMovementHandler,
+  skillPulseTrigger,
 }: {
   sceneInput: ManorSceneInput;
   onStatusChange?: (info: ManorEngineStatusInfo) => void;
   registerMovementHandler?: MovementHandlerRegistrar;
+  skillPulseTrigger?: { seq: number; kind: 'primary' | 'skip' } | null;
 }) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ManorEngine | null>(null);
@@ -57,6 +59,11 @@ export function GothicManorCanvas({
   useEffect(() => {
     engineRef.current?.updateScene(sceneInput);
   }, [sceneInput]);
+
+  useEffect(() => {
+    if (!skillPulseTrigger) return;
+    engineRef.current?.triggerSkillCardPulse(skillPulseTrigger.kind);
+  }, [skillPulseTrigger]);
 
   return (
     <div

@@ -81,12 +81,11 @@ export function registerStage7bMultiZoneMovementTests(
     const hostAfterLobbyWalk = mm.getActorState(room.id, host.id)!;
     assert.ok(hostAfterLobbyWalk.z < hostStart.z - 0.5, 'Human avatar must move north on server in LOBBY');
 
-    // Prohibited phases reject human input strictly
+    // Prohibited council-seated phases reject human input strictly
+    // Note: NIGHT_INTRO (bedroom roaming) and NIGHT_ACTIONS (sleeping) are tested in Stage 7C.
     const prohibited: GamePhase[] = [
       'ROLE_ASSIGNMENT',
       'ROLE_BRIEFING',
-      'NIGHT_INTRO',
-      'NIGHT_ACTIONS',
       'DISCUSSION',
       'VOTING',
       'EXECUTION',

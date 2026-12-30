@@ -19,6 +19,7 @@ export function NightActionPanel({
   onSubmit,
   submitting,
   sharedRemainingMs,
+  submissionCutoffMs = 0,
 }: {
   prompt: PrivateActionPrompt;
   serverTime: number;
@@ -26,6 +27,7 @@ export function NightActionPanel({
   onSubmit: (targetId: string | null, message?: string, skip?: boolean) => Promise<boolean | void>;
   submitting: boolean;
   sharedRemainingMs?: number | null;
+  submissionCutoffMs?: number;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(prompt.submittedTargetId ?? null);
   const [tipMessage, setTipMessage] = useState(prompt.submittedMessage ?? '');
@@ -46,9 +48,15 @@ export function NightActionPanel({
   );
   const remainingMs = sharedRemainingMs !== undefined ? sharedRemainingMs : fallbackRemainingMs;
   const isExpired = !isPaused && remainingMs !== null && remainingMs <= 0;
+  const isCutoffClosed =
+    !isPaused &&
+    submissionCutoffMs > 0 &&
+    remainingMs !== null &&
+    remainingMs > 0 &&
+    remainingMs <= submissionCutoffMs;
   const isLowTime = !isPaused && remainingMs !== null && remainingMs > 0 && remainingMs <= 10000;
   const isSkipped = Boolean(prompt.skipped);
-  const controlsDisabled = submitting || isPaused || isExpired || isSkipped;
+  const controlsDisabled = submitting || isPaused || isExpired || isCutoffClosed || isSkipped;
 
   const hasPendingConfirmation = Boolean(prompt.submitted && !isSkipped);
   const confirmedTarget = hasPendingConfirmation && prompt.submittedTargetId
@@ -213,9 +221,14 @@ export function NightActionPanel({
         </div>
       )}
 
-      {isExpired && (
-        <PixelNotice tone="brass" icon={<AlertTriangle className="w-4 h-4 text-[#D7B273]" aria-hidden="true" />}>
-          This night action has expired or is no longer available.
+      {(isExpired || isCutoffClosed) && (
+        <PixelNotice
+          tone={isCutoffClosed ? 'error' : 'brass'}
+          icon={<AlertTriangle className={`w-4 h-4 ${isCutoffClosed ? 'text-[#EE8C93]' : 'text-[#D7B273]'}`} aria-hidden="true" />}
+        >
+          {isCutoffClosed
+            ? 'Submissions closed for the final 10 seconds before dawn.'
+            : 'This night action has expired or is no longer available.'}
         </PixelNotice>
       )}
 

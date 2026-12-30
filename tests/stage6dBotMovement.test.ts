@@ -135,13 +135,11 @@ export function registerStage6dBotMovementTests(
       assert.equal(validDest.ok, true, `${phase} must permit moving to a valid foyer waypoint`);
     }
 
-    // Stationary phases (Council Chamber seated): DISCUSSION + all other active/end phases
+    // Stationary phases (Council Chamber seated): DISCUSSION + all other council/end phases
+    // Note: NIGHT_INTRO (bedroom roaming) and NIGHT_ACTIONS/NIGHT_RESOLUTION (sleeping in bed) moved to private bedrooms in Stage 7C.
     const stationary: GamePhase[] = [
       'ROLE_ASSIGNMENT',
       'ROLE_BRIEFING',
-      'NIGHT_INTRO',
-      'NIGHT_ACTIONS',
-      'NIGHT_RESOLUTION',
       'DISCUSSION',
       'VOTING',
       'EXECUTION',
@@ -646,7 +644,7 @@ export function registerStage6dBotMovementTests(
     assert.ok(farDist > 1.0, `Bot must be well away from seat (got ${farDist.toFixed(3)}m)`);
 
     // Also confirm a phase transition detected directly by tickRoom does NOT teleport
-    room.phase = 'NIGHT_ACTIONS';
+    room.phase = 'VOTING';
     now += 250;
     gm.processMovement(room, now);
     const onTransition = mm.getBotState(room.id, bot.id)!;

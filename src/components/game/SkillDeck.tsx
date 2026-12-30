@@ -29,6 +29,7 @@ export function buildSkillDeckCards(
     stagedTargetName?: string | null;
     pendingSkipConfirm?: boolean;
     pendingAbstainConfirm?: boolean;
+    submissionClosed?: boolean;
   }
 ): SkillCardModel[] {
   const cards: SkillCardModel[] = [];
@@ -37,6 +38,8 @@ export function buildSkillDeckCards(
   const ux = deriveRoleUxState(state);
   const prompt = state.activePrompt;
   const paused = state.pause.isPaused;
+  const cutoffClosed = Boolean(opts.submissionClosed && state.phase === 'NIGHT_ACTIONS');
+  const nightControlsLocked = paused || cutoffClosed;
   const alive = Boolean(state.self?.isAlive);
 
   if (state.phase === 'NIGHT_ACTIONS') {
@@ -84,7 +87,11 @@ export function buildSkillDeckCards(
           key: cardKey,
           archetype,
           title: prompt.title,
-          subtitle: armed
+          subtitle: cutoffClosed
+            ? confirmed
+              ? 'Sealed · Resolving at dawn'
+              : 'Submissions closed (final 10s)'
+            : armed
             ? prompt.requiresTarget
               ? 'Select target or drag'
               : 'Tap Confirm below'
@@ -95,16 +102,16 @@ export function buildSkillDeckCards(
             : prompt.requiresTarget
             ? 'Tap or drag to target'
             : 'Self action ready',
-          badgeText: confirmed ? 'Confirmed' : usesBadge,
-          requiresTarget: prompt.requiresTarget,
-          disabled: paused,
+          badgeText: cutoffClosed ? (confirmed ? 'Sealed' : 'Closed') : confirmed ? 'Confirmed' : usesBadge,
+          requiresTarget: cutoffClosed ? false : prompt.requiresTarget,
+          disabled: nightControlsLocked,
           confirmed,
-          armed,
-          tone: armed || confirmed ? 'brass' : ux.nightOneTruceActive ? 'crimson' : 'slate',
+          armed: cutoffClosed ? false : armed,
+          tone: cutoffClosed ? 'muted' : armed || confirmed ? 'brass' : ux.nightOneTruceActive ? 'crimson' : 'slate',
           kind: 'primary',
           roleId: role?.roleId,
           abilityText: prompt.instruction || ux.abilitySummary,
-          restrictionText: ux.shortRestrictionTag,
+          restrictionText: cutoffClosed ? 'Final 10s Cutoff' : ux.shortRestrictionTag,
         });
 
         if (prompt.allowsSkip) {
@@ -112,15 +119,19 @@ export function buildSkillDeckCards(
             key: `night:${prompt.promptId}:skip`,
             archetype: 'skip',
             title: 'Skip Tonight',
-            subtitle: opts.pendingSkipConfirm ? 'Confirm in dock below' : 'Forgo ability cleanly',
-            badgeText: 'Final',
+            subtitle: cutoffClosed
+              ? 'Submissions closed (final 10s)'
+              : opts.pendingSkipConfirm
+              ? 'Confirm in dock below'
+              : 'Forgo ability cleanly',
+            badgeText: cutoffClosed ? 'Closed' : 'Final',
             requiresTarget: false,
-            disabled: paused,
-            armed: Boolean(opts.pendingSkipConfirm),
-            tone: 'crimson',
+            disabled: nightControlsLocked,
+            armed: cutoffClosed ? false : Boolean(opts.pendingSkipConfirm),
+            tone: cutoffClosed ? 'muted' : 'crimson',
             kind: 'skip',
             abilityText: 'Forgo using your night ability during this round.',
-            restrictionText: 'Cannot undo once passed',
+            restrictionText: cutoffClosed ? 'Final 10s Cutoff' : 'Cannot undo once passed',
           });
         }
       }
@@ -464,6 +475,7 @@ export function SkillDeck({
   pendingSkipConfirm,
   pendingAbstainConfirm,
   draggingCardKey,
+  submissionClosed = false,
   layout = 'showcase',
   onPressCard,
   onCardPointerDown,
@@ -474,6 +486,7 @@ export function SkillDeck({
   pendingSkipConfirm?: boolean;
   pendingAbstainConfirm?: boolean;
   draggingCardKey?: string | null;
+  submissionClosed?: boolean;
   layout?: 'compact' | 'showcase';
   onPressCard: (card: SkillCardModel) => void;
   onCardPointerDown?: (card: SkillCardModel, e: ReactPointerEvent<HTMLButtonElement>) => void;
@@ -483,6 +496,7 @@ export function SkillDeck({
     stagedTargetName,
     pendingSkipConfirm,
     pendingAbstainConfirm,
+    submissionClosed,
   });
 
   if (cards.length === 0) return null;

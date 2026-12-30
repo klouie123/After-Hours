@@ -3,6 +3,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { CouncilCharacterManager } from './councilCharacters.ts';
 import { buildProceduralGothicManor, type ProceduralManorHandle } from './proceduralManor.ts';
 import { buildProceduralGrandFoyer, type ProceduralFoyerHandle } from './proceduralFoyer.ts';
+import { buildProceduralPrivateBedroom, type ProceduralBedroomHandle } from './proceduralBedroom.ts';
 import {
   detectWebGLSupport,
   resolveManorQualityProfile,
@@ -19,9 +20,11 @@ import type {
   ManorSceneInput,
 } from './types.ts';
 import {
+  BED_MATTRESS_TOP_Y,
+  BEDROOM_BED_ANCHOR,
   computeCouncilCameraFraming,
-  getZoneForPhase,
-  type ActiveStage7BZone,
+  getSceneZoneForPhase,
+  type ActiveSceneZone,
   type MovementServerMessage,
 } from '../../shared/manorMovement.ts';
 
@@ -119,6 +122,7 @@ export class ManorEngine {
   public readonly camera: THREE.PerspectiveCamera;
   public readonly manor: ProceduralManorHandle;
   public readonly foyer: ProceduralFoyerHandle;
+  public readonly bedroom: ProceduralBedroomHandle;
   public readonly characters: CouncilCharacterManager;
 
   private renderer: ManorRendererLike | null = null;
@@ -130,7 +134,7 @@ export class ManorEngine {
   private prefersReducedMotion = false;
   private sceneInput: ManorSceneInput;
   private lastAppliedPhase: ManorSceneInput['phase'];
-  private activeZone: ActiveStage7BZone;
+  private activeZone: ActiveSceneZone;
   private targetLighting: ManorLightingPreset;
   private executionAccentElapsedSec: number | null = null;
   private lightingInitialized = false;
@@ -164,7 +168,7 @@ export class ManorEngine {
     this.prefersReducedMotion = this.readReducedMotion();
     this.quality = this.computeQualityProfile(false);
     this.lastAppliedPhase = this.sceneInput.phase;
-    this.activeZone = getZoneForPhase(this.sceneInput.phase);
+    this.activeZone = this.resolveActiveSceneZone(this.sceneInput);
     this.targetLighting = resolveManorLightingPreset(
       this.sceneInput.phase,
       this.sceneInput.isPaused
@@ -194,6 +198,12 @@ export class ManorEngine {
     });
     this.scene.add(this.foyer.root);
 
+    this.bedroom = buildProceduralPrivateBedroom({
+      shadowsEnabled: this.quality.shadowsEnabled,
+      shadowMapSize: this.quality.shadowMapSize,
+    });
+    this.scene.add(this.bedroom.root);
+
     this.characters = new CouncilCharacterManager(this.quality.shadowsEnabled);
     this.scene.add(this.characters.root);
 
@@ -201,8 +211,26 @@ export class ManorEngine {
     this.applyCameraPreset(aspect, true, 0);
   }
 
-  public getActiveZone(): ActiveStage7BZone {
+  public getActiveZone(): ActiveSceneZone {
     return this.activeZone;
+  }
+
+  public triggerSkillCardPulse(kind: 'primary' | 'skip' = 'primary'): void {
+    if (this.disposed || this.prefersReducedMotion || this.sceneInput.isPaused) return;
+    this.characters.triggerLocalSkillPulse(kind);
+    if (this.statusInfo.status === 'ready') {
+      this.renderFrame();
+    }
+  }
+
+  private resolveActiveSceneZone(input: ManorSceneInput): ActiveSceneZone {
+    const localId = !input.isDisplayMode ? input.localPlayerId ?? null : null;
+    const localPlayer = localId ? input.players.find((p) => p.id === localId) ?? null : null;
+    const isAlive = localPlayer ? Boolean(localPlayer.isAlive) : false;
+    return getSceneZoneForPhase(input.phase, {
+      isAlive,
+      isDisplayMode: Boolean(input.isDisplayMode || !localId),
+    });
   }
 
   public getStatus(): ManorEngineStatusInfo {
@@ -248,6 +276,7 @@ export class ManorEngine {
     this.quality = this.computeQualityProfile(probe.isSoftwareGl);
     this.manor.setShadowsEnabled(this.quality.shadowsEnabled);
     this.foyer.setShadowsEnabled(this.quality.shadowsEnabled);
+    this.bedroom.setShadowsEnabled(this.quality.shadowsEnabled);
     this.characters.setShadowsEnabled(this.quality.shadowsEnabled);
 
     try {
@@ -479,11 +508,14 @@ export class ManorEngine {
   }
 
   private applySceneInput(input: ManorSceneInput): void {
-    const nextZone = getZoneForPhase(input.phase);
+    const localId = !input.isDisplayMode ? input.localPlayerId ?? null : null;
+    const nextZone = this.resolveActiveSceneZone(input);
     const zoneChanged = nextZone !== this.activeZone;
     this.activeZone = nextZone;
     this.manor.root.visible = nextZone === 'council';
     this.foyer.root.visible = nextZone === 'foyer';
+    this.bedroom.root.visible = nextZone === 'bedroom';
+    this.characters.setLocalPlayerId(localId);
     this.characters.setActiveZone(nextZone);
 
     const seatRadius = this.characters.updatePlayers(
@@ -634,6 +666,45 @@ export class ManorEngine {
       return;
     }
 
+    if (this.activeZone === 'bedroom') {
+      const targetFov = aspect < 1 ? 52 : 44;
+      if (this.camera.fov !== targetFov) {
+        this.camera.fov = targetFov;
+        this.camera.updateProjectionMatrix();
+      }
+
+      if (this.sceneInput.phase === 'NIGHT_INTRO') {
+        const localId = !this.sceneInput.isDisplayMode ? this.sceneInput.localPlayerId ?? null : null;
+        const focus = localId ? this.characters.getAvatarPosition(localId) : null;
+        if (focus) {
+          _camTarget.set(focus.x * 0.55, 0.95, focus.z * 0.45 - 0.55);
+          _camDesired.set(
+            THREE.MathUtils.clamp(focus.x * 0.52, -2.5, 2.5),
+            4.55,
+            THREE.MathUtils.clamp(focus.z * 0.35 + 4.35, 2.8, 5.5)
+          );
+        } else {
+          _camTarget.set(0, 0.95, -0.8);
+          _camDesired.set(0, 4.65, 4.65);
+        }
+      } else {
+        // NIGHT_ACTIONS / NIGHT_RESOLUTION: calm bedside framing on the sleeping avatar
+        _camTarget.set(BEDROOM_BED_ANCHOR.x + 0.15, BED_MATTRESS_TOP_Y + 0.15, BEDROOM_BED_ANCHOR.z - 0.25);
+        _camDesired.set(aspect < 1 ? 0.0 : -1.85, 3.15, 0.85);
+      }
+
+      if (immediate) {
+        this.camera.position.copy(_camDesired);
+      } else {
+        const lambda = 4.2;
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, lambda, dtSec);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, lambda, dtSec);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, lambda, dtSec);
+      }
+      this.camera.lookAt(_camTarget);
+      return;
+    }
+
     // Grand Foyer camera: elevated 3/4 follow on local player, or sweeping overview for Display Mode
     const targetFov = aspect < 1 ? 54 : 46;
     if (this.camera.fov !== targetFov) {
@@ -672,7 +743,12 @@ export class ManorEngine {
     if (motionActive) {
       this.elapsedSec += dtSec;
       const amp = this.targetLighting.flameBreathAmplitude;
-      const activeFlames = this.activeZone === 'foyer' ? this.foyer.flames : this.manor.flames;
+      const activeFlames =
+        this.activeZone === 'foyer'
+          ? this.foyer.flames
+          : this.activeZone === 'bedroom'
+            ? this.bedroom.flames
+            : this.manor.flames;
       for (const f of activeFlames) {
         const wave = Math.sin(this.elapsedSec * 4.2 + f.phaseOffset);
         f.mesh.scale.y = f.baseScaleY * (1 + wave * amp);
@@ -680,6 +756,9 @@ export class ManorEngine {
       }
       if (this.activeZone === 'foyer') {
         this.foyer.fireplaceLight.intensity = 2.55 + Math.sin(this.elapsedSec * 6.5) * 0.16;
+      } else if (this.activeZone === 'bedroom') {
+        this.bedroom.candleLight.intensity = 1.85 + Math.sin(this.elapsedSec * 5.1) * 0.12;
+        this.bedroom.hearthLight.intensity = 1.45 + Math.sin(this.elapsedSec * 6.8 + 0.9) * 0.14;
       }
       this.characters.animateMovement(dtSec, this.elapsedSec, false, false);
     } else if (this.prefersReducedMotion) {

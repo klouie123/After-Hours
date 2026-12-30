@@ -85,6 +85,7 @@ export function ActionConfirmDock({
   submitting,
   feedbackMessage,
   nightAllyWarning,
+  submissionClosed = false,
 }: {
   prompt: PrivateActionPrompt | null;
   stagedTargetId: string | null;
@@ -109,17 +110,19 @@ export function ActionConfirmDock({
   submitting: boolean;
   feedbackMessage?: string | null;
   nightAllyWarning?: string | null;
+  submissionClosed?: boolean;
 }) {
   // Priority 1: Night Action prompt
   if (prompt) {
     const isExpired = !isPaused && remainingMs !== null && remainingMs <= 0;
+    const isCutoffClosed = Boolean(submissionClosed && !isPaused && !isExpired);
     const guard = resolveNightDockActionState({
       prompt,
       stagedTargetId,
       tipMessage,
       submitting,
       isPaused,
-      isExpired,
+      isExpired: isExpired || isCutoffClosed,
     });
 
     const stagedPlayer = stagedTargetId
@@ -245,9 +248,12 @@ export function ActionConfirmDock({
           />
         )}
 
-        {isExpired && (
-          <PixelNotice tone="brass" icon={<AlertTriangle className="w-3.5 h-3.5 text-[#D7B273]" aria-hidden="true" />}>
-            Night window closing...
+        {(isExpired || isCutoffClosed) && (
+          <PixelNotice
+            tone={isCutoffClosed ? 'error' : 'brass'}
+            icon={<AlertTriangle className={`w-3.5 h-3.5 ${isCutoffClosed ? 'text-[#EE8C93]' : 'text-[#D7B273]'}`} aria-hidden="true" />}
+          >
+            {isCutoffClosed ? 'Final 10s — Submissions closed' : 'Night window closing...'}
           </PixelNotice>
         )}
 

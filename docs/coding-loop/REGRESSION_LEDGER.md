@@ -339,3 +339,16 @@
 | Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `2.17s`, `server.js` `388.6kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-DTdXmYDZ.js` (`22.28 kB`), `Game3DPage-Dul8nZPj.js` (`39.53 kB`), `useHumanMovement-BPoNY8Iq.js` (`617.04 kB`); `index-Dvl8qDwd.js` (`1,099.69 kB`) |
 | 2D Entry Bundle Isolation | `grep -oE ... dist/assets/index-*.js` | **Clean (0 runtime symbols)** | `VERIFIED` | Zero `WebGLRenderer`/`PerspectiveCamera`/`proceduralFoyer`/`VirtualJoystick`/`LandscapeOrientationGate`/`FOYER_OBSTACLES`/`lightingChoreography`/`buildManorWaypointGraph`/`MOVEMENT_ALLOWED_PHASES`/`applyMovementMessage`; only Vite preload string `"assets/useHumanMovement-BPoNY8Iq.js"` |
 | Real-Device / GPU WebGL / Live Supabase QA | Android Chrome, iOS Safari, orientation lock, GPU visual framing, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7C without explicit human approval** |
+
+---
+
+## Stage 7C Private Bedrooms, Nightfall Exploration & Night Action Experience Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 253 test suites passed** | `VERIFIED` | `245` prior suites + `8` Stage 7C suites (`tests/stage7cPrivateBedroomsAndNight.test.ts`); updated legacy `NIGHT_INTRO`/`NIGHT_ACTIONS` council-only assertions in `stage6dBotMovement.test.ts`, `stage6eFinalBotIntegration.test.ts`, and `stage7bMultiZoneMovement.test.ts` |
+| TypeScript & Applet Lint | `lint_applet` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.28s`, `server.js` `410.0kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-CcGcgzhe.js` (`22.29 kB`), `Game3DPage-B5IdWPUw.js` (`44.40 kB`), `useHumanMovement-SRoWPREn.js` (`631.80 kB`); `index-sMqbk_Qp.js` (`1,100.30 kB`) |
+| 2D Entry Bundle Isolation | `grep -rnIE ... dist/assets/index-*.js` | **`ZERO MATCHES (CLEAN)`** | `VERIFIED` | Zero `WebGLRenderer`/`PerspectiveCamera`/`proceduralFoyer`/`proceduralBedroom`/`VirtualJoystick`/`LandscapeOrientationGate`/`NightSkillCardFlight`/`FOYER_OBSTACLES`/`BEDROOM_OBSTACLES`; `GamePage.tsx` and `LobbyPage.tsx` untouched |
+| Defects Caught & Fixed During Stage 7C | Test & runtime verification | **Fixed** | `VERIFIED` | (1) `MovementManager.validateDestination()` checked foyer placeholder bounds instead of `isValidBedroomPosition()` for bedroom actors; (2) `Game3DPage.tsx` `submitNightActionWithFlight` TDZ ordering below `runAction`; (3) `NightSkillCardFlight.tsx` JSDoc comment token wording; (4) Stage 7C test fixture alignment (`setReady`, `authenticateToken`, strict DTO fields) |
+| Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7D without explicit human approval** |

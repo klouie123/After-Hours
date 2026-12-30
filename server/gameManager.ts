@@ -38,10 +38,11 @@ import {
   normalizeBotPersonality,
   pickNextBotName,
 } from '../shared/botConfig.ts';
-import type {
-  MovementInputMessage,
-  MovementServerMessage,
-  MovementSnapshotMessage,
+import {
+  NIGHT_ACTION_CUTOFF_MS,
+  type MovementInputMessage,
+  type MovementServerMessage,
+  type MovementSnapshotMessage,
 } from '../shared/manorMovement.ts';
 import { MovementManager } from './movementManager.ts';
 import { buildBotObservation } from './bots/botObservation.ts';
@@ -178,6 +179,7 @@ interface NightQueueItem {
 export interface ServerRoom {
   id: string;
   sessionId: string;
+  matchId?: string;
   code: string;
   createdAt: number;
   phase: GamePhase;
@@ -973,6 +975,7 @@ export class AfterHoursGameManager {
     const room: ServerRoom = {
       id: roomId,
       sessionId,
+      matchId: this.nextId('match'),
       code,
       createdAt: now,
       phase: 'LOBBY',
@@ -1891,6 +1894,8 @@ export class AfterHoursGameManager {
     room.chat.ghost = [];
     room.dayNumber = 1;
     room.cameFromMorning = false;
+    room.matchId = this.nextId('match');
+    this.movementManager.resetMatchBedrooms(room.id, room.matchId);
 
     assertTransition(room.phase, 'ROLE_ASSIGNMENT');
     room.phase = 'ROLE_ASSIGNMENT';
@@ -1930,6 +1935,8 @@ export class AfterHoursGameManager {
     room.victory = null;
     room.pendingAdvanceAfterSubmitTimer = null;
     // NOTE: Do NOT clear room.hasBotParticipants because room.sessionId is reused across restarts.
+    room.matchId = this.nextId('match');
+    this.movementManager.resetMatchBedrooms(room.id, room.matchId);
     this.clearBotSchedulesForRoom(room.id);
 
     for (const p of room.players.values()) {
@@ -2104,11 +2111,6 @@ export class AfterHoursGameManager {
       return { ok: false, status: 403, error: 'No active night action is assigned to you right now.' };
     }
 
-    // Shared simultaneous night deadline (inclusive)
-    if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
-      return { ok: false, status: 408, error: 'The window for this action has expired.' };
-    }
-
     const idempotencyKey =
       typeof payload.idempotencyKey === 'string' && payload.idempotencyKey.trim().length > 0
         ? payload.idempotencyKey.trim()
@@ -2117,11 +2119,31 @@ export class AfterHoursGameManager {
       ? `${room.id}:${player.id}:${idempotencyKey}`
       : null;
 
+    // Preserve accepted pre-cutoff retries safely without reopening the submission window.
     if (idempotencyKey && room.idempotencyKeys.has(idempotencyKey)) {
       return { ok: true };
     }
     if (inFlightLockKey && this.inFlightNightActionKeys.has(inFlightLockKey)) {
       return { ok: true };
+    }
+
+    // Shared simultaneous night deadline (inclusive).
+    if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
+      return { ok: false, status: 408, error: 'The window for this action has expired.' };
+    }
+
+    // Stage 7C: Server-authoritative final 10-second submission cutoff for 3D matches.
+    // Preserves 2D gameplay and existing 2D UI unchanged.
+    if (
+      room.settings.gameMode === '3d' &&
+      room.phaseDeadlineAt !== null &&
+      now >= room.phaseDeadlineAt - NIGHT_ACTION_CUTOFF_MS
+    ) {
+      return {
+        ok: false,
+        status: 408,
+        error: 'Night action submissions closed for the final 10 seconds before dawn.',
+      };
     }
 
     if (inFlightLockKey) {
@@ -2725,7 +2747,13 @@ export class AfterHoursGameManager {
 
     if (room.phase === 'NIGHT_ACTIONS') {
       const deadlineAt = room.phaseDeadlineAt;
-      if (deadlineAt !== null && now >= deadlineAt) return;
+      const submissionCutoffAt =
+        deadlineAt !== null
+          ? room.settings.gameMode === '3d'
+            ? deadlineAt - NIGHT_ACTION_CUTOFF_MS
+            : deadlineAt
+          : null;
+      if (submissionCutoffAt !== null && now >= submissionCutoffAt) return;
       const skippedPrompts = this.getNightSkippedPromptIds(room);
 
       const eligibleBotItems = room.nightQueue.filter((item) => {
@@ -2755,7 +2783,9 @@ export class AfterHoursGameManager {
           bot.botRngState = delayDraw.nextRngState;
           const desiredAt = now + delayDraw.delayMs;
           const scheduledAt =
-            deadlineAt !== null ? Math.min(desiredAt, Math.max(now, deadlineAt - 1000)) : desiredAt;
+            submissionCutoffAt !== null
+              ? Math.min(desiredAt, Math.max(now, submissionCutoffAt - 1000))
+              : desiredAt;
           sched = {
             actionKey,
             scheduledAt,
@@ -2770,7 +2800,13 @@ export class AfterHoursGameManager {
 
         try {
           if (room.phase !== 'NIGHT_ACTIONS' || room.pause.isPaused || !bot.isAlive) continue;
-          if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt) {
+          const latestCutoff =
+            room.phaseDeadlineAt !== null
+              ? room.settings.gameMode === '3d'
+                ? room.phaseDeadlineAt - NIGHT_ACTION_CUTOFF_MS
+                : room.phaseDeadlineAt
+              : null;
+          if (latestCutoff !== null && now >= latestCutoff) {
             sched.status = 'permanent_failed';
             sched.lastErrorKind = 'permanent';
             continue;

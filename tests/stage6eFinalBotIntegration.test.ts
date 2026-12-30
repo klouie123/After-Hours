@@ -1428,13 +1428,17 @@ export function registerStage6eFinalBotIntegrationTests(test: TestFn): void {
       mm.onPhaseTransition(room, 50_000);
       assert.equal(
         isMovementAllowedInPhase(phase),
-        phase === 'LOBBY' || phase === 'MORNING_ANNOUNCEMENT'
+        phase === 'LOBBY' || phase === 'MORNING_ANNOUNCEMENT' || phase === 'NIGHT_INTRO'
       );
       for (let i = 1; i <= 20; i++) {
         mm.tickRoom(room, 50_000 + i * 500);
       }
       const snap = mm.buildSnapshot(room, 60_000)!;
-      if (phase !== 'LOBBY' && phase !== 'MORNING_ANNOUNCEMENT') {
+      if (phase === 'NIGHT_INTRO' || phase === 'NIGHT_ACTIONS' || phase === 'NIGHT_RESOLUTION') {
+        // Default/public snapshot must NEVER expose private bedroom actors
+        assert.equal(snap.zone, 'council', `Public snapshot for ${phase} must stay in council`);
+        assert.equal(Object.keys(snap.actors).length, 0, `Public snapshot for ${phase} must hide bedrooms`);
+      } else if (phase !== 'LOBBY' && phase !== 'MORNING_ANNOUNCEMENT') {
         assert.equal(snap.zone, 'council', `Phase ${phase} must use council zone`);
         for (const actor of Object.values(snap.actors)) {
           assert.equal(actor.zone, 'council', `Phase ${phase} must place actor ${actor.id} in council`);

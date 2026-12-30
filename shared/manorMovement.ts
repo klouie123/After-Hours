@@ -8,7 +8,7 @@ import type { GamePhase } from './types.ts';
  * - Carries zero private roles, factions, targets, actions, or bot reasoning.
  */
 
-export type MovementPose = 'seated' | 'standing' | 'walking';
+export type MovementPose = 'seated' | 'standing' | 'walking' | 'sleeping';
 
 export type WaypointKind =
   | 'seat'
@@ -19,17 +19,26 @@ export type WaypointKind =
   | 'foyer_lounge'
   | 'foyer_stair'
   | 'foyer_entry'
-  | 'foyer_passage';
+  | 'foyer_passage'
+  | 'bedroom_floor'
+  | 'bedroom_bed';
 
 /**
  * Authoritative zone membership for every 3D actor.
- * Only `'foyer'` and `'council'` are active in Stage 7B.
- * `'bedroom:<playerId>'` and `'ghost_realm'` are reserved and enforced
- * by server-side authorization filtering for future stages.
+ * Active in Stage 7C: `'foyer'`, `'council'`, and `'bedroom:<roomId>:<matchId>:<playerId>'`
+ * (legacy `'bedroom:<playerId>'` is also recognized by authorization helpers).
+ * `'ghost_realm'` remains reserved and strictly filtered for future stages.
  */
 export type ManorZone = 'foyer' | 'council' | `bedroom:${string}` | 'ghost_realm';
 
 export type ActiveStage7BZone = 'foyer' | 'council';
+export type ActiveSceneZone = 'foyer' | 'council' | 'bedroom';
+
+/**
+ * Server-authoritative final submission cutoff for 3D Night Actions (ms before dawn deadline).
+ * New submissions and Skip requests are strictly rejected when `now >= phaseDeadlineAt - NIGHT_ACTION_CUTOFF_MS`.
+ */
+export const NIGHT_ACTION_CUTOFF_MS = 10_000;
 
 export interface FoyerRectObstacle {
   id: string;
@@ -83,7 +92,7 @@ export interface MovementActorState {
 export interface MovementSnapshotMessage {
   type: 'movement:snapshot';
   roomId: string;
-  zone: ActiveStage7BZone;
+  zone: ManorZone;
   ts: number;
   actors: Record<string, MovementActorState>;
 }
@@ -109,12 +118,16 @@ export interface MovementInputMessage {
 }
 
 /**
- * Stage 7B free-roam phases: Grand Foyer exploration for living humans and bots.
+ * Free-roam phases:
+ * - LOBBY & MORNING_ANNOUNCEMENT: Grand Foyer exploration for living humans and bots.
+ * - NIGHT_INTRO: Private bedroom exploration for each living participant in their own bedroom only.
+ * NIGHT_ACTIONS places living actors automatically into bed (`pose: 'sleeping'`, movement disabled).
  * DISCUSSION seats all living participants in the Council Chamber.
  */
 export const MOVEMENT_ALLOWED_PHASES: ReadonlySet<GamePhase> = new Set<GamePhase>([
   'LOBBY',
   'MORNING_ANNOUNCEMENT',
+  'NIGHT_INTRO',
 ]);
 
 export function isMovementAllowedInPhase(phase: GamePhase): boolean {
@@ -122,14 +135,44 @@ export function isMovementAllowedInPhase(phase: GamePhase): boolean {
 }
 
 /**
- * Maps every game phase to its authoritative Stage 7B active manor zone.
+ * Maps every game phase to its public manor zone (`'foyer'` or `'council'`).
+ * During `NIGHT_INTRO` and `NIGHT_ACTIONS`, living players enter their private bedroom
+ * while Display Mode and eliminated spectators remain in `'council'`.
  */
 export function getZoneForPhase(phase: GamePhase): ActiveStage7BZone {
   return phase === 'LOBBY' || phase === 'MORNING_ANNOUNCEMENT' ? 'foyer' : 'council';
 }
 
+/**
+ * Maps every game phase to the viewer's rendered 3D scene zone.
+ * Display Mode and eliminated viewers never enter private bedrooms during night phases.
+ */
+export function getSceneZoneForPhase(
+  phase: GamePhase,
+  options?: { isAlive?: boolean; isDisplayMode?: boolean }
+): ActiveSceneZone {
+  if (phase === 'LOBBY' || phase === 'MORNING_ANNOUNCEMENT') {
+    return 'foyer';
+  }
+  if (
+    phase === 'NIGHT_INTRO' ||
+    phase === 'NIGHT_ACTIONS' ||
+    phase === 'NIGHT_RESOLUTION'
+  ) {
+    if (options && (options.isDisplayMode || options.isAlive === false)) {
+      return 'council';
+    }
+    return 'bedroom';
+  }
+  return 'council';
+}
+
 export function isRestrictedZone(zone: ManorZone): boolean {
   return zone === 'ghost_realm' || zone.startsWith('bedroom:');
+}
+
+export function isBedroomZone(zone: ManorZone | string): zone is `bedroom:${string}` {
+  return typeof zone === 'string' && zone.startsWith('bedroom:');
 }
 
 export function isActiveStage7BZone(zone: string): zone is ActiveStage7BZone {
@@ -137,18 +180,59 @@ export function isActiveStage7BZone(zone: string): zone is ActiveStage7BZone {
 }
 
 /**
+ * Builds a deterministic, room-and-match-scoped private bedroom zone identifier.
+ * Format: `bedroom:<roomId>:<matchId>:<playerId>`
+ */
+export function buildBedroomZoneId(
+  roomId: string,
+  matchId: string,
+  playerId: string
+): `bedroom:${string}` {
+  const safeRoom = roomId.replace(/:/g, '_');
+  const safeMatch = matchId.replace(/:/g, '_');
+  const safePlayer = playerId.replace(/:/g, '_');
+  return `bedroom:${safeRoom}:${safeMatch}:${safePlayer}`;
+}
+
+export interface ParsedBedroomZone {
+  roomId: string | null;
+  matchId: string | null;
+  ownerId: string;
+}
+
+/**
+ * Parses both room+match-scoped (`bedroom:<roomId>:<matchId>:<playerId>`)
+ * and legacy (`bedroom:<playerId>`) private bedroom identifiers.
+ * Rejects empty segments or malformed multi-colon spoofing attempts.
+ */
+export function parseBedroomZone(zone: string): ParsedBedroomZone | null {
+  if (!zone.startsWith('bedroom:')) return null;
+  const rest = zone.slice('bedroom:'.length);
+  if (!rest) return null;
+  const parts = rest.split(':');
+  if (parts.length === 1) {
+    return parts[0] ? { roomId: null, matchId: null, ownerId: parts[0] } : null;
+  }
+  if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+    return { roomId: parts[0], matchId: parts[1], ownerId: parts[2] };
+  }
+  return null;
+}
+
+/**
  * Server-side authorization gate determining whether a given viewer socket may
  * receive movement coordinates for an actor currently residing in `actorZone`.
  *
  * - Public zones (`'foyer'`, `'council'`) are visible to authenticated room clients.
- * - `'bedroom:<ownerId>'` is strictly private to `ownerId` only (never shared displays or others).
+ * - `'bedroom:...'` is strictly private to its exact owner within matching room/match (never shared displays or others).
  * - `'ghost_realm'` is strictly private to eliminated players (never living players or shared displays).
  */
 export function canViewerObserveActor(
   viewerPlayerId: string | null,
   isViewerAlive: boolean,
   isDisplayMode: boolean,
-  actorZone: ManorZone
+  actorZone: ManorZone,
+  scope?: { roomId?: string; matchId?: string }
 ): boolean {
   if (actorZone === 'foyer' || actorZone === 'council') {
     return true;
@@ -159,8 +243,16 @@ export function canViewerObserveActor(
   }
   if (actorZone.startsWith('bedroom:')) {
     if (isDisplayMode || !viewerPlayerId) return false;
-    const ownerId = actorZone.slice('bedroom:'.length);
-    return ownerId.length > 0 && ownerId === viewerPlayerId;
+    const parsed = parseBedroomZone(actorZone);
+    if (!parsed) return false;
+    if (scope?.roomId && parsed.roomId && parsed.roomId !== scope.roomId.replace(/:/g, '_')) {
+      return false;
+    }
+    if (scope?.matchId && parsed.matchId && parsed.matchId !== scope.matchId.replace(/:/g, '_')) {
+      return false;
+    }
+    const safeViewer = viewerPlayerId.replace(/:/g, '_');
+    return parsed.ownerId === viewerPlayerId || parsed.ownerId === safeViewer;
   }
   return false;
 }
@@ -643,6 +735,9 @@ export function isValidManorPosition(
   if (graph.zone === 'foyer') {
     return isValidFoyerPosition(x, z);
   }
+  if (isBedroomZone(graph.zone)) {
+    return isValidBedroomPosition(x, z);
+  }
 
   const r = Math.hypot(x, z);
   if (r > graph.outerWallRadius - 1.1) return false;
@@ -714,4 +809,139 @@ export function findShortestWaypointPath(
   }
 
   return [];
+}
+
+// --- Shared Private Bedroom Constants (1:1 single source of truth with src/3d/proceduralBedroom.ts) ---
+export const BEDROOM_HALF_WIDTH = 5.2;
+export const BEDROOM_HALF_DEPTH = 4.6;
+export const BEDROOM_ACTOR_RADIUS = 0.36;
+export const BED_MATTRESS_TOP_Y = 0.62;
+
+export const BEDROOM_WALKABLE_BOUNDS = {
+  minX: -BEDROOM_HALF_WIDTH + 0.45,
+  maxX: BEDROOM_HALF_WIDTH - 0.45,
+  minZ: -BEDROOM_HALF_DEPTH + 0.45,
+  maxZ: BEDROOM_HALF_DEPTH - 0.45,
+} as const;
+
+export const BEDROOM_OBSTACLES: ReadonlyArray<FoyerRectObstacle> = [
+  // Four-poster gothic bed against north wall
+  { id: 'bed', minX: -1.35, maxX: 1.35, minZ: -4.25, maxZ: -1.65, height: 2.35 },
+  // Matching bedside nightstands
+  { id: 'nightstand_west', minX: -2.35, maxX: -1.55, minZ: -4.1, maxZ: -3.25, height: 0.72 },
+  { id: 'nightstand_east', minX: 1.55, maxX: 2.35, minZ: -4.1, maxZ: -3.25, height: 0.72 },
+  // Carved oak wardrobe on west wall
+  { id: 'wardrobe', minX: -5.1, maxX: -4.05, minZ: -1.25, maxZ: 1.35, height: 2.45 },
+  // Writing desk & chair on east wall
+  { id: 'desk', minX: 3.65, maxX: 5.05, minZ: -1.1, maxZ: 1.2, height: 0.85 },
+  // Hope chest in south-west corner
+  { id: 'chest', minX: -4.25, maxX: -2.35, minZ: 3.15, maxZ: 4.15, height: 0.72 },
+  // Small private stone hearth in south-east corner
+  { id: 'hearth', minX: 2.15, maxX: 4.15, minZ: 3.35, maxZ: 4.45, height: 2.15 },
+];
+
+export const BEDROOM_BED_ANCHOR = {
+  nodeId: 'bed_sleep',
+  x: 0.0,
+  z: -2.95,
+  /** Facing south (toward foot of bed) while supine; head rests on north pillow. */
+  yaw: 0.0,
+  mattressTopY: BED_MATTRESS_TOP_Y,
+  pillowZ: -3.72,
+} as const;
+
+export const BEDROOM_SPAWN_POS = {
+  nodeId: 'bedroom_spawn',
+  x: 0.0,
+  z: 1.9,
+  yaw: Math.PI,
+} as const;
+
+export const BEDROOM_WAYPOINTS: ReadonlyArray<ManorWaypointNode> = [
+  { id: 'bed_sleep', kind: 'bedroom_bed', x: BEDROOM_BED_ANCHOR.x, z: BEDROOM_BED_ANCHOR.z, yaw: BEDROOM_BED_ANCHOR.yaw, neighbors: ['bedroom_center'] },
+  { id: 'bedroom_spawn', kind: 'bedroom_floor', x: 0.0, z: 1.9, yaw: Math.PI, neighbors: ['bedroom_center', 'bedroom_south_west', 'bedroom_south_east'] },
+  { id: 'bedroom_center', kind: 'bedroom_floor', x: 0.0, z: 0.35, yaw: Math.PI, neighbors: ['bedroom_spawn', 'bedroom_west', 'bedroom_east', 'bedroom_north_west', 'bedroom_north_east'] },
+  { id: 'bedroom_west', kind: 'bedroom_floor', x: -2.2, z: 0.35, yaw: -Math.PI * 0.5, neighbors: ['bedroom_center', 'bedroom_south_west', 'bedroom_north_west'] },
+  { id: 'bedroom_east', kind: 'bedroom_floor', x: 2.1, z: 0.35, yaw: Math.PI * 0.5, neighbors: ['bedroom_center', 'bedroom_south_east', 'bedroom_north_east'] },
+  { id: 'bedroom_south_west', kind: 'bedroom_floor', x: -2.0, z: 2.0, yaw: Math.PI * 0.75, neighbors: ['bedroom_spawn', 'bedroom_west'] },
+  { id: 'bedroom_south_east', kind: 'bedroom_floor', x: 1.9, z: 2.0, yaw: -Math.PI * 0.75, neighbors: ['bedroom_spawn', 'bedroom_east'] },
+  { id: 'bedroom_north_west', kind: 'bedroom_floor', x: -2.2, z: -1.0, yaw: Math.PI * 0.2, neighbors: ['bedroom_center', 'bedroom_west', 'bedroom_bedside_west'] },
+  { id: 'bedroom_north_east', kind: 'bedroom_floor', x: 2.1, z: -1.0, yaw: -Math.PI * 0.2, neighbors: ['bedroom_center', 'bedroom_east', 'bedroom_bedside_east'] },
+  { id: 'bedroom_bedside_west', kind: 'bedroom_floor', x: -1.95, z: -2.25, yaw: Math.PI * 0.5, neighbors: ['bedroom_north_west'] },
+  { id: 'bedroom_bedside_east', kind: 'bedroom_floor', x: 1.95, z: -2.25, yaw: -Math.PI * 0.5, neighbors: ['bedroom_north_east'] },
+];
+
+export const BEDROOM_ROAM_NODE_IDS: readonly string[] = BEDROOM_WAYPOINTS
+  .filter((n) => n.kind === 'bedroom_floor')
+  .map((n) => n.id);
+
+export function buildBedroomWaypointGraph(): ManorWaypointGraph {
+  const nodes: Record<string, ManorWaypointNode> = {};
+  for (const raw of BEDROOM_WAYPOINTS) {
+    nodes[raw.id] = {
+      ...raw,
+      neighbors: raw.neighbors.slice(),
+    };
+  }
+  return {
+    zone: 'foyer', // Base public type preserved; bedroom checks use BEDROOM_WAYPOINTS directly.
+    playerCount: 1,
+    seatRadius: 0,
+    tableRadius: 0,
+    daisRadius: 0,
+    pillarRingRadius: 0,
+    outerWallRadius: BEDROOM_HALF_WIDTH,
+    nodes,
+    seatNodeIds: [],
+    standNodeIds: BEDROOM_ROAM_NODE_IDS.slice(),
+    ringNodeIds: BEDROOM_ROAM_NODE_IDS.slice(),
+    alcoveNodeIds: [],
+  };
+}
+
+export function isValidBedroomPosition(x: number, z: number): boolean {
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+  if (
+    x < BEDROOM_WALKABLE_BOUNDS.minX ||
+    x > BEDROOM_WALKABLE_BOUNDS.maxX ||
+    z < BEDROOM_WALKABLE_BOUNDS.minZ ||
+    z > BEDROOM_WALKABLE_BOUNDS.maxZ
+  ) {
+    return false;
+  }
+  for (const obs of BEDROOM_OBSTACLES) {
+    if (
+      x > obs.minX - BEDROOM_ACTOR_RADIUS &&
+      x < obs.maxX + BEDROOM_ACTOR_RADIUS &&
+      z > obs.minZ - BEDROOM_ACTOR_RADIUS &&
+      z < obs.maxZ + BEDROOM_ACTOR_RADIUS
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Resolves a human or bot movement step inside a private bedroom with axis-sliding
+ * obstacle collisions and strict wall clamping so actors never clip furniture or leave the room.
+ */
+export function clampAndSlideBedroomStep(
+  curX: number,
+  curZ: number,
+  nextX: number,
+  nextZ: number
+): { x: number; z: number } {
+  const cx = clamp(nextX, BEDROOM_WALKABLE_BOUNDS.minX, BEDROOM_WALKABLE_BOUNDS.maxX);
+  const cz = clamp(nextZ, BEDROOM_WALKABLE_BOUNDS.minZ, BEDROOM_WALKABLE_BOUNDS.maxZ);
+  if (isValidBedroomPosition(cx, cz)) {
+    return { x: cx, z: cz };
+  }
+  if (isValidBedroomPosition(cx, curZ)) {
+    return { x: cx, z: curZ };
+  }
+  if (isValidBedroomPosition(curX, cz)) {
+    return { x: curX, z: cz };
+  }
+  return { x: curX, z: curZ };
 }

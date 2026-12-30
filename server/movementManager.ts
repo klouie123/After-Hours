@@ -1,24 +1,33 @@
 import type { GamePhase } from '../shared/types.ts';
 import {
+  BEDROOM_BED_ANCHOR,
+  BEDROOM_ROAM_NODE_IDS,
+  BEDROOM_SPAWN_POS,
   FOYER_ACTOR_RADIUS,
   HUMAN_ACCEL_MPS2,
   HUMAN_DECEL_MPS2,
   HUMAN_MAX_SPEED_MPS,
   MANOR_MIN_ACTOR_SEPARATION,
+  buildBedroomWaypointGraph,
+  buildBedroomZoneId,
   buildFoyerWaypointGraph,
   buildManorWaypointGraph,
   canViewerObserveActor,
+  clampAndSlideBedroomStep,
   clampAndSlideFoyerStep,
   computeDirectionYaw,
   computeFoyerSpawnPosition,
   findNearestWaypointId,
   findShortestWaypointPath,
   getZoneForPhase,
+  isBedroomZone,
   isMovementAllowedInPhase,
+  isValidBedroomPosition,
   isValidFoyerPosition,
   isValidManorPosition,
   isValidWaypointId,
   normalizeAngleDelta,
+  parseBedroomZone,
   type ActiveStage7BZone,
   type ManorWaypointGraph,
   type ManorZone,
@@ -36,6 +45,7 @@ import {
  */
 export interface MovementRoomLike {
   id: string;
+  matchId?: string;
   phase: GamePhase;
   settings: {
     gameMode: '2d' | '3d';
@@ -86,12 +96,24 @@ interface ActorMovementInternal {
   lastEmittedTargetNodeId: string | null;
 }
 
+export interface BedroomAssignment {
+  bedroomId: `bedroom:${string}`;
+  zone: `bedroom:${string}`;
+  roomId: string;
+  matchId: string;
+  playerId: string;
+  createdAt: number;
+}
+
 interface RoomMovementState {
   roomId: string;
+  matchId: string;
   rosterSignature: string;
   activeZone: ActiveStage7BZone;
   councilGraph: ManorWaypointGraph;
   foyerGraph: ManorWaypointGraph;
+  bedroomGraph: ManorWaypointGraph;
+  bedrooms: Map<string, BedroomAssignment>;
   lastPhase: GamePhase;
   wasPaused: boolean;
   lastTickAtMs: number;
@@ -163,7 +185,19 @@ function hasMaterialChange(actor: ActorMovementInternal): boolean {
 }
 
 function getGraphForZone(state: RoomMovementState, zone: ManorZone): ManorWaypointGraph {
-  return zone === 'foyer' ? state.foyerGraph : state.councilGraph;
+  if (zone === 'foyer') return state.foyerGraph;
+  if (isBedroomZone(zone)) return state.bedroomGraph;
+  return state.councilGraph;
+}
+
+function isNightBedroomPhase(phase: GamePhase): boolean {
+  return phase === 'NIGHT_INTRO' || phase === 'NIGHT_ACTIONS' || phase === 'NIGHT_RESOLUTION';
+}
+
+function resolveMatchId(room: MovementRoomLike): string {
+  return typeof room.matchId === 'string' && room.matchId.trim().length > 0
+    ? room.matchId.trim()
+    : 'm1';
 }
 
 function sanitizeInputVector(rawDx: unknown, rawDz: unknown): { dx: number; dz: number } | null {
@@ -222,6 +256,68 @@ export class MovementManager {
     const state = this.rooms.get(roomId);
     if (!state) return;
     state.actors.delete(botId);
+    state.bedrooms.delete(botId);
+  }
+
+  public getBedroomAssignment(roomId: string, playerId: string): BedroomAssignment | null {
+    const rec = this.rooms.get(roomId)?.bedrooms.get(playerId);
+    return rec ? { ...rec } : null;
+  }
+
+  public getAllBedroomAssignments(roomId: string): BedroomAssignment[] {
+    const state = this.rooms.get(roomId);
+    if (!state) return [];
+    return Array.from(state.bedrooms.values()).map((rec) => ({ ...rec }));
+  }
+
+  /**
+   * Server-side authorization check for any direct bedroom access attempt.
+   * Strictly rejects Display Mode, eliminated players, unauthorized players, and cross-room/cross-match IDs.
+   */
+  public requestBedroomAccess(
+    room: MovementRoomLike,
+    viewerPlayerId: string | null,
+    requestedBedroomId: string,
+    isDisplayMode: boolean
+  ): { ok: true; assignment: BedroomAssignment } | { ok: false; reason: string } {
+    if (room.settings.gameMode !== '3d') {
+      return { ok: false, reason: 'Bedrooms are only available in 3D mode.' };
+    }
+    if (isDisplayMode || !viewerPlayerId) {
+      return { ok: false, reason: 'Display mode and unauthenticated sockets cannot access private bedrooms.' };
+    }
+    const player = room.players.get(viewerPlayerId);
+    if (!player || !player.isAlive) {
+      return { ok: false, reason: 'Only living participants may access their assigned private bedroom.' };
+    }
+    const state = this.rooms.get(room.id);
+    if (!state) {
+      return { ok: false, reason: 'Room movement state not initialized.' };
+    }
+    const assignment = state.bedrooms.get(viewerPlayerId);
+    if (!assignment) {
+      return { ok: false, reason: 'No bedroom is currently assigned to you.' };
+    }
+    if (requestedBedroomId !== assignment.bedroomId) {
+      return { ok: false, reason: 'Access to another participant or match bedroom is forbidden.' };
+    }
+    const parsed = parseBedroomZone(requestedBedroomId);
+    if (
+      !parsed ||
+      parsed.ownerId !== viewerPlayerId.replace(/:/g, '_') ||
+      (parsed.roomId !== null && parsed.roomId !== state.roomId.replace(/:/g, '_')) ||
+      (parsed.matchId !== null && parsed.matchId !== state.matchId.replace(/:/g, '_'))
+    ) {
+      return { ok: false, reason: 'Invalid or unauthorized bedroom identifier.' };
+    }
+    return { ok: true, assignment: { ...assignment } };
+  }
+
+  public resetMatchBedrooms(roomId: string, newMatchId: string): void {
+    const state = this.rooms.get(roomId);
+    if (!state) return;
+    state.matchId = newMatchId;
+    state.bedrooms.clear();
   }
 
   public cleanupRoom(roomId: string): void {
@@ -261,7 +357,7 @@ export class MovementManager {
 
   /**
    * Filters any outbound `movement:snapshot` or `movement:delta` message strictly
-   * against the recipient socket's identity, living status, and display-mode role.
+   * against the recipient socket's identity, living status, room/match scope, and display-mode role.
    */
   public filterMessageForViewer(
     room: MovementRoomLike,
@@ -270,27 +366,37 @@ export class MovementManager {
     isDisplayMode: boolean
   ): MovementServerMessage | null {
     if (room.settings.gameMode !== '3d') return null;
+    const state = this.rooms.get(room.id);
+    const scope = {
+      roomId: room.id,
+      matchId: state?.matchId ?? resolveMatchId(room),
+    };
     const viewer = viewerPlayerId ? room.players.get(viewerPlayerId) ?? null : null;
-    const isViewerAlive = viewer ? Boolean(viewer.isAlive) : true;
+    const isViewerAlive = viewer ? Boolean(viewer.isAlive) : false;
 
     if (message.type === 'movement:snapshot') {
       const filteredActors: Record<string, MovementActorState> = {};
       for (const [id, actor] of Object.entries(message.actors)) {
-        if (canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, actor.zone)) {
+        if (canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, actor.zone, scope)) {
           filteredActors[id] = actor;
         }
       }
+      const resolvedZone: ManorZone =
+        isBedroomZone(message.zone) &&
+        !canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, message.zone, scope)
+          ? 'council'
+          : message.zone;
       return {
         type: 'movement:snapshot',
         roomId: message.roomId,
-        zone: message.zone,
+        zone: resolvedZone,
         ts: message.ts,
         actors: filteredActors,
       };
     }
 
     const filteredUpdates = message.updates.filter((actor) =>
-      canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, actor.zone)
+      canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, actor.zone, scope)
     );
     if (filteredUpdates.length === 0) return null;
     return {
@@ -303,6 +409,8 @@ export class MovementManager {
 
   /**
    * Builds a zone-filtered snapshot for a specific viewer socket (or public-only view when omitted).
+   * During night phases, a living player receives ONLY their own private bedroom snapshot;
+   * Display Mode and eliminated viewers receive `'council'` with zero bedroom actors.
    */
   public buildSnapshot(
     room: MovementRoomLike,
@@ -311,22 +419,36 @@ export class MovementManager {
   ): MovementSnapshotMessage | null {
     if (room.settings.gameMode !== '3d') return null;
     const state = this.ensureRoomState(room, now);
+    const scope = { roomId: room.id, matchId: state.matchId };
     const viewerPlayerId = viewer?.playerId ?? null;
     const isDisplayMode = viewer ? viewer.isDisplayMode : true;
     const viewerPlayer = viewerPlayerId ? room.players.get(viewerPlayerId) ?? null : null;
-    const isViewerAlive = viewerPlayer ? Boolean(viewerPlayer.isAlive) : true;
+    const isViewerAlive = viewerPlayer ? Boolean(viewerPlayer.isAlive) : false;
 
     const actors: Record<string, MovementActorState> = {};
     for (const actor of state.actors.values()) {
-      if (canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, actor.zone)) {
+      if (canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, actor.zone, scope)) {
         actors[actor.id] = toPublicActor(actor);
+      }
+    }
+
+    let snapshotZone: ManorZone = state.activeZone;
+    if (
+      isNightBedroomPhase(room.phase) &&
+      !isDisplayMode &&
+      viewerPlayerId &&
+      isViewerAlive
+    ) {
+      const ownBedroom = state.bedrooms.get(viewerPlayerId);
+      if (ownBedroom) {
+        snapshotZone = ownBedroom.zone;
       }
     }
 
     return {
       type: 'movement:snapshot',
       roomId: room.id,
-      zone: state.activeZone,
+      zone: snapshotZone,
       ts: now,
       actors,
     };
@@ -376,8 +498,14 @@ export class MovementManager {
     if (!actor || actor.isBot) {
       return { ok: false, reason: 'Human movement state missing.' };
     }
-    if (actor.zone !== 'foyer') {
-      return { ok: false, reason: 'Free roaming is restricted to the Grand Foyer.' };
+    const ownBedroom = state.bedrooms.get(playerId);
+    const inAllowedFoyer =
+      (room.phase === 'LOBBY' || room.phase === 'MORNING_ANNOUNCEMENT') && actor.zone === 'foyer';
+    const inOwnBedroomIntro =
+      room.phase === 'NIGHT_INTRO' && ownBedroom !== undefined && actor.zone === ownBedroom.zone;
+
+    if (!inAllowedFoyer && !inOwnBedroomIntro) {
+      return { ok: false, reason: 'Free roaming is restricted to your active allowed zone.' };
     }
 
     // Reject stale out-of-order packets
@@ -421,7 +549,10 @@ export class MovementManager {
       return { ok: false, reason: 'Invalid waypoint id.' };
     }
     const destNode = graph.nodes[destinationNodeId];
-    if (!isValidManorPosition(graph, destNode.x, destNode.z, { allowSeatSlotIndex: actor.seatSlotIndex })) {
+    const destValid = isBedroomZone(actor.zone)
+      ? isValidBedroomPosition(destNode.x, destNode.z)
+      : isValidManorPosition(graph, destNode.x, destNode.z, { allowSeatSlotIndex: actor.seatSlotIndex });
+    if (!destValid) {
       return { ok: false, reason: 'Destination lies outside valid walkable manor bounds.' };
     }
 
@@ -453,6 +584,19 @@ export class MovementManager {
       }
       if (this.isNodeCrowded(state, graph, botId, destinationNodeId)) {
         return { ok: false, reason: 'Waypoint is currently occupied.' };
+      }
+    } else if (isBedroomZone(actor.zone)) {
+      if (room.phase !== 'NIGHT_INTRO') {
+        return { ok: false, reason: 'Bedroom roaming is only permitted during Nightfall exploration.' };
+      }
+      if (!player.isAlive) {
+        return { ok: false, reason: 'Eliminated bots cannot roam private bedrooms.' };
+      }
+      if (room.pause.isPaused) {
+        return { ok: false, reason: 'Movement is frozen while paused.' };
+      }
+      if (destinationNodeId === BEDROOM_BED_ANCHOR.nodeId) {
+        return { ok: false, reason: 'Bots cannot manually wander onto the sleeping bed anchor.' };
       }
     }
 
@@ -519,6 +663,8 @@ export class MovementManager {
   /**
    * Coordinates zone transitions & cancels incompatible movement on every phase change.
    * - Entering `'foyer'` (`LOBBY`, `MORNING_ANNOUNCEMENT`): places living humans & bots at collision-free foyer spawns.
+   * - Entering `NIGHT_INTRO`: assigns unique private bedrooms to living humans & bots and places them inside to explore.
+   * - Entering `NIGHT_ACTIONS` / `NIGHT_RESOLUTION`: automatically places every living participant in bed (`pose: 'sleeping'`).
    * - Entering `'council'` (`ROLE_ASSIGNMENT`, `DISCUSSION`, etc.): seats living humans & bots cleanly at their unique chairs.
    * - Staying within `'council'`: preserves Stage 6D.1 no-teleport rule (mid-segment actors return smoothly along valid waypoints).
    */
@@ -528,6 +674,7 @@ export class MovementManager {
     const prevPhase = state.lastPhase;
     const nextZone = getZoneForPhase(room.phase);
     const zoneChanged = state.activeZone !== nextZone;
+    const enteringNightBedroom = isNightBedroomPhase(room.phase);
     state.lastPhase = room.phase;
     state.activeZone = nextZone;
     state.lastTickAtMs = now;
@@ -572,7 +719,27 @@ export class MovementManager {
         continue;
       }
 
-      if (zoneChanged) {
+      // Stage 7C: Private bedrooms during Nightfall Exploration (`NIGHT_INTRO`) & Sleeping (`NIGHT_ACTIONS` / `NIGHT_RESOLUTION`)
+      if (enteringNightBedroom) {
+        const assignment = this.ensureBedroomAssignment(state, actor.id, now);
+        if (room.phase === 'NIGHT_INTRO') {
+          if (actor.zone !== assignment.zone || prevPhase !== 'NIGHT_INTRO') {
+            this.placeActorInBedroomSpawn(state, actor, assignment.zone, now);
+            actor.dwellUntilMs = now + 700 + Math.floor(actor.seatSlotIndex * 180);
+          }
+        } else {
+          // NIGHT_ACTIONS / NIGHT_RESOLUTION: automatic sleeping in assigned bed; movement disabled
+          this.placeActorInBedroomBed(actor, assignment.zone, now);
+          actor.dwellUntilMs = now;
+        }
+        if (prevPhase !== room.phase || hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
+        continue;
+      }
+
+      if (zoneChanged || isBedroomZone(actor.zone)) {
         if (nextZone === 'foyer') {
           this.placeActorAtFoyerSpawn(state, actor, room.players.size, now);
           actor.dwellUntilMs = now + 900 + Math.floor(actor.seatSlotIndex * 280);
@@ -672,8 +839,55 @@ export class MovementManager {
       }
       actor.isBot = Boolean(player.isBot);
 
-      // Leave externally-assigned restricted zones untouched during Stage 7B tick
-      if (actor.zone !== 'foyer' && actor.zone !== 'council') {
+      // Leave externally-assigned Ghost Realm actors untouched during Stage 7C tick
+      if (actor.zone === 'ghost_realm') {
+        continue;
+      }
+
+      // --- Stage 7C Private Bedroom tick ---
+      if (isBedroomZone(actor.zone)) {
+        if (!player.isAlive) {
+          this.placeActorAtCouncilSeat(state, actor, now);
+          if (hasMaterialChange(actor)) {
+            markEmitted(actor);
+            updates.push(toPublicActor(actor));
+          }
+          continue;
+        }
+        if (room.phase === 'NIGHT_ACTIONS' || room.phase === 'NIGHT_RESOLUTION') {
+          this.placeActorInBedroomBed(actor, actor.zone, now);
+          if (hasMaterialChange(actor)) {
+            markEmitted(actor);
+            updates.push(toPublicActor(actor));
+          }
+          continue;
+        }
+        if (room.phase === 'NIGHT_INTRO') {
+          if (actor.isBot) {
+            if (actor.targetNodeId && actor.pathQueue.length > 0) {
+              this.stepActorAlongPath(state, state.bedroomGraph, actor, BOT_WALK_SPEED_MPS, dtSec, now, false);
+            } else if (now >= actor.dwellUntilMs) {
+              this.chooseNextBedroomBotMove(state, actor, now);
+            }
+          } else {
+            this.stepHumanBedroomActor(state, actor, dtSec, now);
+          }
+          if (hasMaterialChange(actor)) {
+            markEmitted(actor);
+            updates.push(toPublicActor(actor));
+          }
+          continue;
+        }
+        // Any non-night phase: return cleanly to active public zone
+        if (state.activeZone === 'foyer') {
+          this.placeActorAtFoyerSpawn(state, actor, room.players.size, now);
+        } else {
+          this.placeActorAtCouncilSeat(state, actor, now);
+        }
+        if (hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
         continue;
       }
 
@@ -803,6 +1017,149 @@ export class MovementManager {
     actor.updatedAt = now;
   }
 
+  private ensureBedroomAssignment(
+    state: RoomMovementState,
+    playerId: string,
+    now: number
+  ): BedroomAssignment {
+    const existing = state.bedrooms.get(playerId);
+    if (existing && existing.matchId === state.matchId && existing.roomId === state.roomId) {
+      return existing;
+    }
+    const bedroomId = buildBedroomZoneId(state.roomId, state.matchId, playerId);
+    const created: BedroomAssignment = {
+      bedroomId,
+      zone: bedroomId,
+      roomId: state.roomId,
+      matchId: state.matchId,
+      playerId,
+      createdAt: now,
+    };
+    state.bedrooms.set(playerId, created);
+    return created;
+  }
+
+  private placeActorInBedroomSpawn(
+    state: RoomMovementState,
+    actor: ActorMovementInternal,
+    bedroomZone: `bedroom:${string}`,
+    now: number
+  ): void {
+    actor.zone = bedroomZone;
+    actor.pathQueue = [];
+    actor.targetNodeId = null;
+    actor.nodeId = BEDROOM_SPAWN_POS.nodeId;
+    actor.x = BEDROOM_SPAWN_POS.x;
+    actor.z = BEDROOM_SPAWN_POS.z;
+    actor.yaw = BEDROOM_SPAWN_POS.yaw;
+    actor.vx = 0;
+    actor.vz = 0;
+    actor.inputDx = 0;
+    actor.inputDz = 0;
+    actor.pose = 'standing';
+    actor.speed = 0;
+    actor.updatedAt = now;
+    if (!isValidBedroomPosition(actor.x, actor.z)) {
+      const center = state.bedroomGraph.nodes.bedroom_center;
+      if (center) {
+        actor.x = center.x;
+        actor.z = center.z;
+        actor.nodeId = center.id;
+      }
+    }
+  }
+
+  private placeActorInBedroomBed(
+    actor: ActorMovementInternal,
+    bedroomZone: `bedroom:${string}`,
+    now: number
+  ): void {
+    actor.zone = bedroomZone;
+    actor.pathQueue = [];
+    actor.targetNodeId = null;
+    actor.nodeId = BEDROOM_BED_ANCHOR.nodeId;
+    actor.x = BEDROOM_BED_ANCHOR.x;
+    actor.z = BEDROOM_BED_ANCHOR.z;
+    actor.yaw = BEDROOM_BED_ANCHOR.yaw;
+    actor.vx = 0;
+    actor.vz = 0;
+    actor.inputDx = 0;
+    actor.inputDz = 0;
+    actor.pose = 'sleeping';
+    actor.speed = 0;
+    actor.updatedAt = now;
+  }
+
+  private stepHumanBedroomActor(
+    state: RoomMovementState,
+    actor: ActorMovementInternal,
+    dtSec: number,
+    now: number
+  ): void {
+    const inputFresh = now - actor.lastInputAtMs <= HUMAN_INPUT_STALE_MS;
+    const intentDx = inputFresh ? actor.inputDx : 0;
+    const intentDz = inputFresh ? actor.inputDz : 0;
+    if (!inputFresh) {
+      actor.inputDx = 0;
+      actor.inputDz = 0;
+    }
+
+    const targetVx = intentDx * HUMAN_MAX_SPEED_MPS;
+    const targetVz = intentDz * HUMAN_MAX_SPEED_MPS;
+    const accelRate = Math.hypot(intentDx, intentDz) > 0.01 ? HUMAN_ACCEL_MPS2 : HUMAN_DECEL_MPS2;
+    const dvMax = accelRate * dtSec;
+
+    const dvx = targetVx - actor.vx;
+    const dvz = targetVz - actor.vz;
+    const dvMag = Math.hypot(dvx, dvz);
+    if (dvMag <= dvMax) {
+      actor.vx = targetVx;
+      actor.vz = targetVz;
+    } else if (dvMag > 0) {
+      actor.vx += (dvx / dvMag) * dvMax;
+      actor.vz += (dvz / dvMag) * dvMax;
+    }
+
+    const curSpeed = Math.hypot(actor.vx, actor.vz);
+    if (curSpeed < 0.03) {
+      actor.vx = 0;
+      actor.vz = 0;
+      actor.speed = 0;
+      actor.pose = 'standing';
+      return;
+    }
+
+    const rawNextX = actor.x + actor.vx * dtSec;
+    const rawNextZ = actor.z + actor.vz * dtSec;
+    const slid = clampAndSlideBedroomStep(actor.x, actor.z, rawNextX, rawNextZ);
+
+    if (Math.abs(slid.x - rawNextX) > 0.001) actor.vx = 0;
+    if (Math.abs(slid.z - rawNextZ) > 0.001) actor.vz = 0;
+
+    const movedDist = Math.hypot(slid.x - actor.x, slid.z - actor.z);
+    actor.x = slid.x;
+    actor.z = slid.z;
+
+    const actualSpeed = dtSec > 0 ? movedDist / dtSec : 0;
+    if (actualSpeed < 0.05) {
+      actor.speed = 0;
+      actor.pose = 'standing';
+    } else {
+      actor.speed = Math.min(HUMAN_MAX_SPEED_MPS, actualSpeed);
+      actor.yaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      actor.pose = 'walking';
+    }
+
+    const nearest = findNearestWaypointId(
+      state.bedroomGraph.nodes,
+      BEDROOM_ROAM_NODE_IDS.slice(),
+      actor.x,
+      actor.z
+    );
+    if (nearest) actor.nodeId = nearest;
+    actor.updatedAt = now;
+  }
+
   private beginSmoothCouncilSeatReturn(state: RoomMovementState, actor: ActorMovementInternal): void {
     const returnPath = findShortestWaypointPath(state.councilGraph, actor.nodeId, actor.seatNodeId);
     const returnSteps = returnPath.length > 1 ? returnPath.slice(1) : [actor.seatNodeId];
@@ -892,24 +1249,33 @@ export class MovementManager {
       .map((p) => `${p.id}:${p.seatIndex}:${p.isBot ? 'B' : 'H'}:${p.isAlive ? 1 : 0}`)
       .join('|');
     const activeZone = getZoneForPhase(room.phase);
+    const matchId = resolveMatchId(room);
 
     let state = this.rooms.get(room.id);
     if (!state) {
       const count = Math.max(1, orderedPlayers.length);
       state = {
         roomId: room.id,
+        matchId,
         rosterSignature,
         activeZone,
         councilGraph: buildManorWaypointGraph(count),
         foyerGraph: buildFoyerWaypointGraph(count),
+        bedroomGraph: buildBedroomWaypointGraph(),
+        bedrooms: new Map(),
         lastPhase: room.phase,
         wasPaused: room.pause.isPaused,
         lastTickAtMs: now,
         actors: new Map(),
       };
       this.rooms.set(room.id, state);
-      this.syncActorsWithRoster(state, orderedPlayers, now);
+      this.syncActorsWithRoster(state, orderedPlayers, room.phase, now);
       return state;
+    }
+
+    if (state.matchId !== matchId) {
+      state.matchId = matchId;
+      state.bedrooms.clear();
     }
 
     if (state.rosterSignature !== rosterSignature) {
@@ -917,7 +1283,7 @@ export class MovementManager {
       state.rosterSignature = rosterSignature;
       state.councilGraph = buildManorWaypointGraph(count);
       state.foyerGraph = buildFoyerWaypointGraph(count);
-      this.syncActorsWithRoster(state, orderedPlayers, now);
+      this.syncActorsWithRoster(state, orderedPlayers, room.phase, now);
     }
 
     return state;
@@ -932,10 +1298,12 @@ export class MovementManager {
       isBot?: boolean;
       botSeed?: number;
     }>,
+    phase: GamePhase,
     now: number
   ): void {
     const liveIds = new Set<string>();
     const playerCount = Math.max(1, orderedPlayers.length);
+    const inNightBedroom = isNightBedroomPhase(phase);
 
     orderedPlayers.forEach((player, slotIdx) => {
       liveIds.add(player.id);
@@ -946,13 +1314,13 @@ export class MovementManager {
       if (!existing) {
         const seed = ((player.botSeed ?? hashString(player.id)) ^ 0x9e3779b9) >>> 0;
         const r = nextMovementRng(seed);
-        const initialZone: ManorZone = player.isAlive ? state.activeZone : 'council';
+        let initialZone: ManorZone = player.isAlive ? state.activeZone : 'council';
         const foyerSpawn = computeFoyerSpawnPosition(slotIdx, playerCount);
-        const initialX = initialZone === 'foyer' ? foyerSpawn.x : seatNode.x;
-        const initialZ = initialZone === 'foyer' ? foyerSpawn.z : seatNode.z;
-        const initialYaw = initialZone === 'foyer' ? foyerSpawn.yaw : seatNode.yaw;
-        const initialPose: MovementPose = initialZone === 'foyer' ? 'standing' : 'seated';
-        const initialNodeId =
+        let initialX = initialZone === 'foyer' ? foyerSpawn.x : seatNode.x;
+        let initialZ = initialZone === 'foyer' ? foyerSpawn.z : seatNode.z;
+        let initialYaw = initialZone === 'foyer' ? foyerSpawn.yaw : seatNode.yaw;
+        let initialPose: MovementPose = initialZone === 'foyer' ? 'standing' : 'seated';
+        let initialNodeId =
           initialZone === 'foyer'
             ? (findNearestWaypointId(
                 state.foyerGraph.nodes,
@@ -961,6 +1329,24 @@ export class MovementManager {
                 initialZ
               ) ?? 'foyer_center')
             : seatNode.id;
+
+        if (player.isAlive && inNightBedroom) {
+          const assignment = this.ensureBedroomAssignment(state, player.id, now);
+          initialZone = assignment.zone;
+          if (phase === 'NIGHT_INTRO') {
+            initialX = BEDROOM_SPAWN_POS.x;
+            initialZ = BEDROOM_SPAWN_POS.z;
+            initialYaw = BEDROOM_SPAWN_POS.yaw;
+            initialPose = 'standing';
+            initialNodeId = BEDROOM_SPAWN_POS.nodeId;
+          } else {
+            initialX = BEDROOM_BED_ANCHOR.x;
+            initialZ = BEDROOM_BED_ANCHOR.z;
+            initialYaw = BEDROOM_BED_ANCHOR.yaw;
+            initialPose = 'sleeping';
+            initialNodeId = BEDROOM_BED_ANCHOR.nodeId;
+          }
+        }
 
         const actor: ActorMovementInternal = {
           id: player.id,
@@ -1000,7 +1386,8 @@ export class MovementManager {
       existing.seatSlotIndex = slotIdx;
       existing.seatNodeId = seatNode.id;
 
-      if (!player.isAlive && existing.zone === 'foyer') {
+      if (!player.isAlive && (existing.zone === 'foyer' || isBedroomZone(existing.zone))) {
+        state.bedrooms.delete(player.id);
         this.placeActorAtCouncilSeat(state, existing, now);
         markEmitted(existing);
         return;
@@ -1019,12 +1406,16 @@ export class MovementManager {
       } else if (existing.zone === 'foyer' && !isValidFoyerPosition(existing.x, existing.z)) {
         this.placeActorAtFoyerSpawn(state, existing, playerCount, now);
         markEmitted(existing);
+      } else if (isBedroomZone(existing.zone) && existing.pose !== 'sleeping' && !isValidBedroomPosition(existing.x, existing.z)) {
+        this.placeActorInBedroomSpawn(state, existing, existing.zone, now);
+        markEmitted(existing);
       }
     });
 
     for (const id of state.actors.keys()) {
       if (!liveIds.has(id)) {
         state.actors.delete(id);
+        state.bedrooms.delete(id);
       }
     }
   }
@@ -1088,7 +1479,16 @@ export class MovementManager {
     const stepX = actor.x + (dx / dist) * maxMove;
     const stepZ = actor.z + (dz / dist) * maxMove;
 
-    if (isValidManorPosition(graph, stepX, stepZ, { allowSeatSlotIndex: actor.seatSlotIndex })) {
+    if (isBedroomZone(actor.zone)) {
+      if (isValidBedroomPosition(stepX, stepZ)) {
+        actor.x = stepX;
+        actor.z = stepZ;
+      } else {
+        const slid = clampAndSlideBedroomStep(actor.x, actor.z, stepX, stepZ);
+        actor.x = slid.x;
+        actor.z = slid.z;
+      }
+    } else if (isValidManorPosition(graph, stepX, stepZ, { allowSeatSlotIndex: actor.seatSlotIndex })) {
       actor.x = stepX;
       actor.z = stepZ;
     } else if (actor.zone === 'foyer') {
@@ -1142,6 +1542,43 @@ export class MovementManager {
     const path = findShortestWaypointPath(state.foyerGraph, actor.nodeId, destId);
     if (path.length <= 1) {
       actor.dwellUntilMs = now + 1800;
+      return;
+    }
+
+    actor.pathQueue = path.slice(1);
+    actor.targetNodeId = actor.pathQueue[0];
+    actor.pose = 'walking';
+    actor.speed = BOT_WALK_SPEED_MPS;
+    actor.updatedAt = now;
+  }
+
+  private chooseNextBedroomBotMove(
+    state: RoomMovementState,
+    actor: ActorMovementInternal,
+    now: number
+  ): void {
+    const rChoice = nextMovementRng(actor.rngState);
+    actor.rngState = rChoice.next;
+    const rPick = nextMovementRng(actor.rngState);
+    actor.rngState = rPick.next;
+    const rDwell = nextMovementRng(actor.rngState);
+    actor.rngState = rDwell.next;
+
+    if (rChoice.value < 0.28) {
+      actor.dwellUntilMs = now + 1200 + Math.floor(rDwell.value * 2000);
+      return;
+    }
+
+    const candidates = BEDROOM_ROAM_NODE_IDS.filter((nodeId) => nodeId !== actor.nodeId);
+    if (candidates.length === 0) {
+      actor.dwellUntilMs = now + 1500;
+      return;
+    }
+
+    const destId = candidates[Math.floor(rPick.value * candidates.length) % candidates.length];
+    const path = findShortestWaypointPath(state.bedroomGraph, actor.nodeId, destId);
+    if (path.length <= 1) {
+      actor.dwellUntilMs = now + 1200;
       return;
     }
 

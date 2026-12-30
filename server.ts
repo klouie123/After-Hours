@@ -1360,6 +1360,37 @@ wss.on('connection', (ws, req) => {
           parsed.data,
           now
         );
+      } else if (msg.type === 'bedroom:request' || msg.type === 'bedroom:enter') {
+        const rawBedroomId =
+          typeof (msg as Record<string, unknown>).bedroomId === 'string'
+            ? String((msg as Record<string, unknown>).bedroomId)
+            : '';
+        if (!activeClient || activeClient.isDisplayMode || !activeClient.playerId) {
+          ws.send(JSON.stringify({ type: 'bedroom:denied', error: 'Unauthorized bedroom access.' }));
+          return;
+        }
+        const room = manager.getRoomById(activeClient.roomId);
+        if (!room || room.settings.gameMode !== '3d') {
+          ws.send(JSON.stringify({ type: 'bedroom:denied', error: 'Bedrooms unavailable.' }));
+          return;
+        }
+        const check = manager.getMovementManager().requestBedroomAccess(
+          room,
+          activeClient.playerId,
+          rawBedroomId,
+          false
+        );
+        if (!check.ok) {
+          ws.send(JSON.stringify({ type: 'bedroom:denied', error: check.reason }));
+          return;
+        }
+        const snap = manager.getMovementSnapshot(room, Date.now(), {
+          playerId: activeClient.playerId,
+          isDisplayMode: false,
+        });
+        if (snap && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(snap));
+        }
       }
     } catch {
       // Ignore malformed client frames
