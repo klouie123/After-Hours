@@ -1398,7 +1398,7 @@ export class AfterHoursGameManager {
       difficulty?: BotDifficulty;
       personality?: BotPersonality;
       now?: number;
-    }
+    } = {}
   ): Promise<{ ok: true; addedBotIds: string[] } | { ok: false; status: number; error: string }> {
     if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
       return { ok: false, status: 403, error: 'Only the human room host can manage bot players.' };
@@ -1889,6 +1889,8 @@ export class AfterHoursGameManager {
     room.nightQueueIndex = 0;
     room.nightStepDeadlineAt = null;
     room.nightSkippedPromptIds = new Set();
+    room.nightSilenceIds = new Set();
+    room.cameFromMorning = false;
     room.votes = new Map();
     room.abandonedVoterIds = new Set();
     room.lastVoteSummary = undefined;

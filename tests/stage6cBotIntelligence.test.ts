@@ -245,7 +245,16 @@ export function registerStage6cBotIntelligenceTests(test: TestFn): void {
 
     // Start match -> ROLE_ASSIGNMENT forbids public & imposter chat
     gm.startMatch(hostSession, 10_000);
-    const { imposters, crew } = getPlayersByFaction(gm, room);
+    let { imposters, crew } = getPlayersByFaction(gm, room);
+    if (!imposters.some((id) => room.players.get(id)?.isBot)) {
+      const impHumanId = imposters[0];
+      const donorBotId = crew.find((id) => room.players.get(id)?.isBot)!;
+      const impRec = room.roles.get(impHumanId)!;
+      const donorRec = room.roles.get(donorBotId)!;
+      room.roles.set(impHumanId, { ...donorRec, playerId: impHumanId });
+      room.roles.set(donorBotId, { ...impRec, playerId: donorBotId });
+      ({ imposters, crew } = getPlayersByFaction(gm, room));
+    }
     const botImp = room.players.get(imposters.find((id) => room.players.get(id)?.isBot)!)!;
     const botCrew = room.players.get(crew.find((id) => room.players.get(id)?.isBot)!)!;
 

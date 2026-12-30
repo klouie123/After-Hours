@@ -3057,6 +3057,8 @@ registerStage5AudioLightingChoreographyTests(test);
 registerStage6bBotPlayerSystemTests(test);
 registerStage6cBotIntelligenceTests(test);
 registerStage6dBotMovementTests(test);
+import { registerStage6eFinalBotIntegrationTests } from './stage6eFinalBotIntegration.test.ts';
+registerStage6eFinalBotIntegrationTests(test);
 
 (async () => {
   for (const item of queue) {

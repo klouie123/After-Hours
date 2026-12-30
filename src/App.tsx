@@ -12,6 +12,7 @@ import {
   type RoomSettings,
 } from '../shared/types.ts';
 import type { MovementServerMessage, MovementSnapshotMessage } from '../shared/manorMovement.ts';
+import { mergeMovementMessageIntoSnapshot } from './services/movementCache.ts';
 import { ErrorBoundary } from './components/shared/ErrorBoundary.tsx';
 import { HomePage } from './pages/HomePage.tsx';
 import { CreateRoomPage } from './pages/CreateRoomPage.tsx';
@@ -458,10 +459,16 @@ function AfterHoursApp() {
         activeRoomMode === '3d'
           ? (message) => {
               if (activeRoomCodeRef.current !== activeRoomCode) return;
-              if (message.type === 'movement:snapshot') {
+              const nextSnapshot = mergeMovementMessageIntoSnapshot(
+                latestMovementSnapshotRef.current?.roomCode === activeRoomCode
+                  ? latestMovementSnapshotRef.current.snapshot
+                  : null,
+                message
+              );
+              if (nextSnapshot) {
                 latestMovementSnapshotRef.current = {
                   roomCode: activeRoomCode,
-                  snapshot: message,
+                  snapshot: nextSnapshot,
                 };
               }
               movementHandlerRef.current?.(message);
@@ -563,6 +570,8 @@ function AfterHoursApp() {
     activeRoomCodeRef.current = null;
     gameStateRef.current = null;
     refreshInFlightRef.current = null;
+    latestMovementSnapshotRef.current = null;
+    movementHandlerRef.current = null;
     await gameApi.leaveRoom(leavingCode);
     subRef.current?.close();
     subRef.current = null;
@@ -590,6 +599,8 @@ function AfterHoursApp() {
     activeRoomCodeRef.current = null;
     gameStateRef.current = null;
     refreshInFlightRef.current = null;
+    latestMovementSnapshotRef.current = null;
+    movementHandlerRef.current = null;
     setLastRoomHint(null);
     setRecoveryNotice(null);
     setGameState(null);

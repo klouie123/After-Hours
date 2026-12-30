@@ -5623,7 +5623,7 @@ var AfterHoursGameManager = class {
     this.broadcastRoom(room);
     return { ok: true, addedBotIds: added.map((b) => b.id) };
   }
-  async fillBotsToMin(session, params) {
+  async fillBotsToMin(session, params = {}) {
     if (!session.player || session.isDisplayMode || session.player.isBot || !session.player.isHost) {
       return { ok: false, status: 403, error: "Only the human room host can manage bot players." };
     }
@@ -6019,6 +6019,8 @@ var AfterHoursGameManager = class {
     room.nightQueueIndex = 0;
     room.nightStepDeadlineAt = null;
     room.nightSkippedPromptIds = /* @__PURE__ */ new Set();
+    room.nightSilenceIds = /* @__PURE__ */ new Set();
+    room.cameFromMorning = false;
     room.votes = /* @__PURE__ */ new Map();
     room.abandonedVoterIds = /* @__PURE__ */ new Set();
     room.lastVoteSummary = void 0;

@@ -301,4 +301,18 @@
 | Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.40s`, `server.js` `365.8kb`) | `VERIFIED` | Lazy chunks unchanged: `Lobby3DPage-Didr6Rkc.js` (`21.92 kB`), `Game3DPage-C-Ap-CK-.js` (`39.08 kB`), `GothicManorCanvas-Cvqc7oKg.js` (`597.98 kB`); `index-s6skRYuM.js` (`1,099.15 kB`) |
 | 2D Entry Bundle Isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography\|buildManorWaypointGraph\|MOVEMENT_ALLOWED_PHASES\|applyMovementMessage' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | `VERIFIED` | `LobbyPage.tsx`, `GamePage.tsx`, `server/bots/*`, `game/*`, `supabase/migrations/*`, and `package.json` untouched |
 | Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)`, `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)` |
-| Live Browser WebGL / Mobile GPU / Live Supabase QA | Real Chrome/Safari WebGL, FPS & multi-client WS reconnect | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP** awaiting human approval before Stage 6E |
+| Live Browser WebGL / Mobile GPU / Live Supabase QA | Real Chrome/Safari WebGL, FPS & multi-client WS reconnect | **NOT RUN** | `UNKNOWN` | Headless container only; superseded by Stage 6E verification below |
+
+---
+
+## Stage 6E Final Bot Integration, Security, Performance & QA Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 237 test suites passed** | `VERIFIED` | `205` prior suites + `32` new Stage 6E suites (`tests/stage6eFinalBotIntegration.test.ts`): 2D/3D lifecycles, briefing readiness, role privacy, night truce/cooldowns/repeat blocks (queue omission + 409), voting & Mayor 2x & Option A anonymity, lobby/discussion/evidence/imposter/ghost/GAME_OVER chat, 8 personalities, 3 difficulties, EN/FIL isolation, 6C.1/6C.2 chain resets, Display isolation, deep-freeze canary checks, host-only config, impersonation guards, pause freeze, movement phase matrix & smooth return & bounds, delta cache continuity, reduced motion/context loss, 2D isolation, 20-player perf/payload bounds, `isQaBotMatch` permanent archive exclusion, legacy hydration & `nightSilenceIds` reset, security/DOM regressions, live HTTP+WS multi-room isolation |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Strict check passed across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production Build | `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `1.36s`, `server.js` `365.9kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-C_w_IVPW.js` (`21.92 kB`), `Game3DPage-BQLkQqku.js` (`39.08 kB`), `GothicManorCanvas-HXhcdb1J.js` (`597.98 kB`); `index-Cr6AfS_g.js` (`1,099.45 kB`) |
+| 2D Entry Bundle Isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography\|buildManorWaypointGraph\|MOVEMENT_ALLOWED_PHASES\|applyMovementMessage' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | `VERIFIED` | Only Vite preload manifest string `"assets/GothicManorCanvas-HXhcdb1J.js"` appears in entry bundle; zero runtime Three.js or movement code |
+| ESLint Check | `package.json` inspection | **NOT CONFIGURED** | `VERIFIED` | Repo uses `tsc --noEmit` as `npm run lint` |
+| Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)`, `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)`, plus Vite 500 kB chunk warning |
+| Live Browser WebGL / Mobile GPU / Live Supabase QA | Real Chrome/Safari WebGL, FPS & live PostgreSQL instance | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Final Stage of Stage 6 (Do NOT begin Stage 7)** |
