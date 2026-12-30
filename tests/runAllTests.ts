@@ -29,6 +29,7 @@ import { registerStage4PrivacyLifecycleTests } from './stage4PrivacyLifecycle.te
 import { registerStage5AudioLightingChoreographyTests } from './stage5AudioLightingChoreography.test.ts';
 import { registerStage6bBotPlayerSystemTests } from './stage6bBotPlayerSystem.test.ts';
 import { registerStage6cBotIntelligenceTests } from './stage6cBotIntelligence.test.ts';
+import { registerStage6dBotMovementTests } from './stage6dBotMovement.test.ts';
 import {
   FixedWindowRateLimiter,
   createDefaultRateLimitSuite,
@@ -3055,6 +3056,7 @@ registerStage4PrivacyLifecycleTests(test);
 registerStage5AudioLightingChoreographyTests(test);
 registerStage6bBotPlayerSystemTests(test);
 registerStage6cBotIntelligenceTests(test);
+registerStage6dBotMovementTests(test);
 
 (async () => {
   for (const item of queue) {

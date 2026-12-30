@@ -11,6 +11,7 @@ import {
   type PlayerStatsDTO,
   type RoomSettings,
 } from '../shared/types.ts';
+import type { MovementServerMessage, MovementSnapshotMessage } from '../shared/manorMovement.ts';
 import { ErrorBoundary } from './components/shared/ErrorBoundary.tsx';
 import { HomePage } from './pages/HomePage.tsx';
 import { CreateRoomPage } from './pages/CreateRoomPage.tsx';
@@ -114,7 +115,26 @@ function AfterHoursApp() {
   const deadlineReconcilerRef = useRef<PhaseDeadlineReconciler | null>(null);
   const wakeRetryAbortRef = useRef<AbortController | null>(null);
   const nightActionKeyTrackerRef = useRef<NightActionDraftKeyTracker>(new NightActionDraftKeyTracker());
+  const movementHandlerRef = useRef<((message: MovementServerMessage) => void) | null>(null);
+  const latestMovementSnapshotRef = useRef<{
+    roomCode: string;
+    snapshot: MovementSnapshotMessage;
+  } | null>(null);
   const activePromptId = gameState?.activePrompt?.promptId ?? null;
+
+  const registerMovementHandler = useCallback(
+    (handler: ((message: MovementServerMessage) => void) | null) => {
+      movementHandlerRef.current = handler;
+      if (
+        handler &&
+        latestMovementSnapshotRef.current &&
+        latestMovementSnapshotRef.current.roomCode === activeRoomCodeRef.current
+      ) {
+        handler(latestMovementSnapshotRef.current.snapshot);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     nightActionKeyTrackerRef.current.reset();
@@ -411,12 +431,22 @@ function AfterHoursApp() {
 
   // Attach authoritative WebSocket subscription scoped strictly to active roomCode
   const activeRoomCode = gameState?.roomCode ?? null;
+  const activeRoomMode: GameMode = normalizeGameMode(gameState?.settings.gameMode);
   useEffect(() => {
     if (!activeRoomCode) {
+      latestMovementSnapshotRef.current = null;
+      movementHandlerRef.current = null;
       deadlineReconcilerRef.current?.stop();
       subRef.current?.close();
       subRef.current = null;
       return;
+    }
+
+    if (
+      latestMovementSnapshotRef.current &&
+      latestMovementSnapshotRef.current.roomCode !== activeRoomCode
+    ) {
+      latestMovementSnapshotRef.current = null;
     }
 
     const sub = subscribeToRoom({
@@ -424,6 +454,19 @@ function AfterHoursApp() {
       onState: (next) => {
         applyAuthoritativeState(next, { expectedRoomCode: activeRoomCode });
       },
+      onMovement:
+        activeRoomMode === '3d'
+          ? (message) => {
+              if (activeRoomCodeRef.current !== activeRoomCode) return;
+              if (message.type === 'movement:snapshot') {
+                latestMovementSnapshotRef.current = {
+                  roomCode: activeRoomCode,
+                  snapshot: message,
+                };
+              }
+              movementHandlerRef.current?.(message);
+            }
+          : undefined,
       onStatus: setConnectionStatus,
       onAuthError: () => {
         void attemptReconnect(activeRoomCode);
@@ -447,6 +490,7 @@ function AfterHoursApp() {
     };
   }, [
     activeRoomCode,
+    activeRoomMode,
     applyAuthoritativeState,
     attemptReconnect,
     refreshAuthoritativeState,
@@ -733,7 +777,7 @@ function AfterHoursApp() {
           {activeGameMode === '3d' ? (
             <ErrorBoundary key={`${gameState.roomCode}-3d-lobby`}>
               <Suspense fallback={<Mode3DLoadingShell roomCode={gameState.roomCode} onLeave={handleLeave} />}>
-                <LazyLobby3DPage {...lobbyProps} />
+                <LazyLobby3DPage {...lobbyProps} registerMovementHandler={registerMovementHandler} />
               </Suspense>
             </ErrorBoundary>
           ) : (
@@ -831,7 +875,7 @@ function AfterHoursApp() {
         {activeGameMode === '3d' ? (
           <ErrorBoundary key={`${gameState.roomCode}-3d-game`}>
             <Suspense fallback={<Mode3DLoadingShell roomCode={gameState.roomCode} onLeave={handleLeave} />}>
-              <LazyGame3DPage {...matchProps} />
+              <LazyGame3DPage {...matchProps} registerMovementHandler={registerMovementHandler} />
             </Suspense>
           </ErrorBoundary>
         ) : (

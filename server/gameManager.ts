@@ -38,6 +38,8 @@ import {
   normalizeBotPersonality,
   pickNextBotName,
 } from '../shared/botConfig.ts';
+import type { MovementServerMessage, MovementSnapshotMessage } from '../shared/manorMovement.ts';
+import { MovementManager } from './movementManager.ts';
 import { buildBotObservation } from './bots/botObservation.ts';
 import {
   decideBotAction,
@@ -269,6 +271,7 @@ export interface AuthSession {
 }
 
 export type BroadcastListener = (room: ServerRoom) => void;
+export type MovementListener = (roomId: string, message: MovementServerMessage) => void;
 
 export const DEFAULT_HOST_DISCONNECT_GRACE_MS = 60_000;
 export const DEFAULT_PLAYER_DISCONNECT_GRACE_MS = 60_000;
@@ -282,6 +285,9 @@ export class AfterHoursGameManager {
   private roomsById = new Map<string, ServerRoom>();
   private roomIdByCode = new Map<string, string>();
   private listeners = new Set<BroadcastListener>();
+  private movementListeners = new Set<MovementListener>();
+  private readonly movementManager = new MovementManager();
+  private lastMovementPhaseByRoom = new Map<string, GamePhase>();
   private schedulerHandle: NodeJS.Timeout | null = null;
   private eventCounter = 0;
   private persistence: PersistenceRepository | null;
@@ -365,6 +371,60 @@ export class AfterHoursGameManager {
   public onRoomUpdate(listener: BroadcastListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  public onMovementUpdate(listener: MovementListener): () => void {
+    this.movementListeners.add(listener);
+    return () => this.movementListeners.delete(listener);
+  }
+
+  public getMovementManager(): MovementManager {
+    return this.movementManager;
+  }
+
+  public getMovementSnapshot(room: ServerRoom, now = Date.now()): MovementSnapshotMessage | null {
+    if (room.settings.gameMode !== '3d') return null;
+    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    return this.movementManager.buildSnapshot(room, now);
+  }
+
+  private emitMovement(roomId: string, message: MovementServerMessage | null): void {
+    if (!message || this.movementListeners.size === 0) return;
+    for (const listener of this.movementListeners) {
+      listener(roomId, message);
+    }
+  }
+
+  private syncMovementPhase(room: ServerRoom, now = Date.now()): void {
+    if (room.settings.gameMode !== '3d') return;
+    const prev = this.lastMovementPhaseByRoom.get(room.id);
+    if (prev === room.phase) return;
+    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    const delta = this.movementManager.onPhaseTransition(room, now);
+    this.emitMovement(room.id, delta);
+  }
+
+  public processMovement(room: ServerRoom, now = Date.now()): void {
+    if (room.settings.gameMode !== '3d') return;
+    if (room.pause.isPaused) {
+      this.movementManager.onPauseChanged(room, now);
+      return;
+    }
+    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    const delta = this.movementManager.tickRoom(room, now);
+    this.emitMovement(room.id, delta);
+  }
+
+  public cleanupRoom(roomId: string): void {
+    const room = this.roomsById.get(roomId);
+    if (room) {
+      this.roomIdByCode.delete(room.code);
+      this.roomsById.delete(roomId);
+    }
+    this.clearBotSchedulesForRoom(roomId);
+    this.movementManager.cleanupRoom(roomId);
+    this.lastMovementPhaseByRoom.delete(roomId);
+    this.writeChains.delete(roomId);
   }
 
   private serializeRoom(room: ServerRoom): PersistedRoomSnapshot {
@@ -763,6 +823,8 @@ export class AfterHoursGameManager {
     for (const listener of this.listeners) {
       listener(room);
     }
+    // Ephemeral 3D-only phase transition check (never mutates ClientGameState or persistence)
+    this.syncMovementPhase(room);
   }
 
   public startScheduler(): void {
@@ -1534,6 +1596,7 @@ export class AfterHoursGameManager {
         room.revision = prevRevision + 1;
         this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
         this.botSocialStates.get(room.id)?.bots.delete(targetPlayerId);
+        this.movementManager.removeBot(room.id, targetPlayerId);
         this.broadcastRoom(room);
         return {
           ok: false,
@@ -1545,6 +1608,7 @@ export class AfterHoursGameManager {
 
     this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
     this.botSocialStates.get(room.id)?.bots.delete(targetPlayerId);
+    this.movementManager.removeBot(room.id, targetPlayerId);
     this.broadcastRoom(room);
     return { ok: true };
   }
@@ -1924,6 +1988,7 @@ export class AfterHoursGameManager {
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
     this.cancelPendingBotSpeechForRoom(room.id);
+    this.movementManager.onPauseChanged(room, now);
     this.pushNarrator(
       room,
       buildPauseNarration(this.nextId('nar'), session.player.name, room.dayNumber, room.phase)
@@ -1956,6 +2021,7 @@ export class AfterHoursGameManager {
     room.pause = res.next;
     room.phaseDeadlineAt = res.restoredPhaseDeadlineAt;
     room.nightStepDeadlineAt = res.restoredNightStepDeadlineAt;
+    this.movementManager.onPauseChanged(room, now);
 
     // Restore neutral narrator text so no secret leaks on resume
     if (room.phase === 'NIGHT_ACTIONS') {
@@ -2532,6 +2598,7 @@ export class AfterHoursGameManager {
     if (!isMatchActive(room.phase)) {
       if (!room.pause.isPaused && (room.phase === 'LOBBY' || room.phase === 'GAME_OVER')) {
         this.processBotSocial(room, now);
+        this.processMovement(room, now);
       }
       return;
     }
@@ -2542,6 +2609,7 @@ export class AfterHoursGameManager {
       if (this.areAllBriefingPlayersReady(room)) {
         this.enterNightIntro(room, now);
       }
+      this.processMovement(room, now);
       return;
     }
 
@@ -2553,6 +2621,7 @@ export class AfterHoursGameManager {
       }
       this.processBots(room, now);
       this.processBotSocial(room, now);
+      this.processMovement(room, now);
       return;
     }
 
@@ -2565,6 +2634,7 @@ export class AfterHoursGameManager {
       if (room.phase === 'VOTING') {
         this.processBots(room, now);
         this.processBotSocial(room, now);
+        this.processMovement(room, now);
       }
       return;
     }
@@ -2594,6 +2664,7 @@ export class AfterHoursGameManager {
     // Run bots strictly AFTER expiration/transition/victory checks complete.
     this.processBots(room, now);
     this.processBotSocial(room, now);
+    this.processMovement(room, now);
   }
 
   /**

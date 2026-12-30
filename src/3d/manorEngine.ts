@@ -17,6 +17,7 @@ import type {
   ManorQualityProfile,
   ManorSceneInput,
 } from './types.ts';
+import type { MovementServerMessage } from '../../shared/manorMovement.ts';
 
 export interface ManorRendererLike {
   domElement: HTMLCanvasElement;
@@ -307,6 +308,11 @@ export class ManorEngine {
     if (this.statusInfo.status === 'ready') {
       this.renderFrame();
     }
+  }
+
+  public applyMovementMessage(message: MovementServerMessage): void {
+    if (this.disposed) return;
+    this.characters.applyMovementMessage(message, this.prefersReducedMotion);
   }
 
   public handleResize(): void {
@@ -617,7 +623,9 @@ export class ManorEngine {
         f.mesh.scale.y = f.baseScaleY * (1 + wave * amp);
         f.mesh.position.y = f.baseY + wave * (amp * 0.05);
       }
-      this.characters.animateIdle(this.elapsedSec, false, false);
+      this.characters.animateMovement(dtSec, this.elapsedSec, false, false);
+    } else if (this.prefersReducedMotion) {
+      this.characters.animateMovement(0, this.elapsedSec, false, true);
     }
 
     // Smoothly damp lighting toward active phase mood (snap immediately only under reduced motion)

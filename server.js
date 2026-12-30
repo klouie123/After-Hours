@@ -112,6 +112,748 @@ function pickNextBotName(existingNames) {
   return `Bot Guest ${n}`;
 }
 
+// shared/manorMovement.ts
+var MOVEMENT_ALLOWED_PHASES = /* @__PURE__ */ new Set([
+  "LOBBY",
+  "DISCUSSION"
+]);
+function isMovementAllowedInPhase(phase) {
+  return MOVEMENT_ALLOWED_PHASES.has(phase);
+}
+var MANOR_DAIS_RADIUS = 5.65;
+var MANOR_PILLAR_RING_RADIUS = 8.3;
+var MANOR_OUTER_WALL_RADIUS = 10.6;
+var MANOR_PROMENADE_RING_RADIUS = 5.05;
+var MANOR_PROMENADE_RING_COUNT = 16;
+var MANOR_ALCOVE_RADIUS = 6.25;
+var MANOR_MIN_ACTOR_SEPARATION = 0.85;
+var MANOR_PILLAR_CLEARANCE_RADIUS = 0.92;
+var MANOR_SEAT_CLEARANCE_RADIUS = 0.56;
+var ALCOVE_ANGLES = [
+  Math.PI * 0.625,
+  Math.PI * 0.875,
+  Math.PI * 1.125,
+  Math.PI * 1.375
+];
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+function roundCoord(value) {
+  return Math.round(value * 1e3) / 1e3;
+}
+function computeManorSeatRadius(playerCount) {
+  return clamp(3.25 + Math.max(0, playerCount - 6) * 0.048, 3.25, 3.92);
+}
+function computeSeatYaw(x, z2) {
+  return Math.atan2(-x, -z2);
+}
+function computeDirectionYaw(dx, dz) {
+  return Math.atan2(dx, dz);
+}
+function normalizeAngleDelta(delta) {
+  let d = delta;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+function connectBidirectional(nodes, aId, bId) {
+  const a = nodes[aId];
+  const b = nodes[bId];
+  if (!a || !b || aId === bId) return;
+  if (!a.neighbors.includes(bId)) a.neighbors.push(bId);
+  if (!b.neighbors.includes(aId)) b.neighbors.push(aId);
+}
+function findNearestNodeId(nodes, candidateIds, x, z2) {
+  let bestId = null;
+  let bestDistSq = Infinity;
+  for (const id of candidateIds) {
+    const n = nodes[id];
+    if (!n) continue;
+    const dx = n.x - x;
+    const dz = n.z - z2;
+    const dSq = dx * dx + dz * dz;
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestId = id;
+    }
+  }
+  return bestId;
+}
+function buildManorWaypointGraph(playerCount) {
+  const count = Math.max(1, Math.min(20, playerCount));
+  const seatRadius = computeManorSeatRadius(count);
+  const tableRadius = clamp(seatRadius - 0.72, 2.25, 3.15);
+  const standRadius = Math.min(MANOR_PROMENADE_RING_RADIUS - 0.35, seatRadius + 0.82);
+  const nodes = {};
+  const seatNodeIds = [];
+  const standNodeIds = [];
+  const ringNodeIds = [];
+  const alcoveNodeIds = [];
+  for (let j = 0; j < MANOR_PROMENADE_RING_COUNT; j++) {
+    const theta = j / MANOR_PROMENADE_RING_COUNT * Math.PI * 2;
+    const x = roundCoord(Math.sin(theta) * MANOR_PROMENADE_RING_RADIUS);
+    const z2 = roundCoord(Math.cos(theta) * MANOR_PROMENADE_RING_RADIUS);
+    const id = `ring_${j}`;
+    nodes[id] = {
+      id,
+      kind: "ring",
+      x,
+      z: z2,
+      yaw: roundCoord(computeSeatYaw(x, z2)),
+      neighbors: []
+    };
+    ringNodeIds.push(id);
+  }
+  for (let j = 0; j < ringNodeIds.length; j++) {
+    connectBidirectional(nodes, ringNodeIds[j], ringNodeIds[(j + 1) % ringNodeIds.length]);
+  }
+  ALCOVE_ANGLES.forEach((theta, k) => {
+    const x = roundCoord(Math.sin(theta) * MANOR_ALCOVE_RADIUS);
+    const z2 = roundCoord(Math.cos(theta) * MANOR_ALCOVE_RADIUS);
+    const id = `alcove_${k}`;
+    nodes[id] = {
+      id,
+      kind: "alcove",
+      x,
+      z: z2,
+      yaw: roundCoord(computeSeatYaw(x, z2)),
+      neighbors: []
+    };
+    alcoveNodeIds.push(id);
+    const nearestRing = findNearestNodeId(nodes, ringNodeIds, x, z2);
+    if (nearestRing) connectBidirectional(nodes, id, nearestRing);
+  });
+  const slotTotal = Math.max(count, 6);
+  const baseAngleOffset = Math.PI / slotTotal;
+  for (let i = 0; i < count; i++) {
+    const theta = i / count * Math.PI * 2 + baseAngleOffset;
+    const sx = roundCoord(Math.sin(theta) * seatRadius);
+    const sz = roundCoord(Math.cos(theta) * seatRadius);
+    const seatId = `seat_${i}`;
+    nodes[seatId] = {
+      id: seatId,
+      kind: "seat",
+      x: sx,
+      z: sz,
+      yaw: roundCoord(computeSeatYaw(sx, sz)),
+      seatIndex: i,
+      neighbors: []
+    };
+    seatNodeIds.push(seatId);
+    const tx = roundCoord(Math.sin(theta) * standRadius);
+    const tz = roundCoord(Math.cos(theta) * standRadius);
+    const standId = `stand_${i}`;
+    nodes[standId] = {
+      id: standId,
+      kind: "stand",
+      x: tx,
+      z: tz,
+      yaw: roundCoord(computeSeatYaw(tx, tz)),
+      seatIndex: i,
+      neighbors: []
+    };
+    standNodeIds.push(standId);
+    connectBidirectional(nodes, seatId, standId);
+    const nearestRing = findNearestNodeId(nodes, ringNodeIds, tx, tz);
+    if (nearestRing) connectBidirectional(nodes, standId, nearestRing);
+  }
+  return {
+    playerCount: count,
+    seatRadius,
+    tableRadius,
+    daisRadius: MANOR_DAIS_RADIUS,
+    pillarRingRadius: MANOR_PILLAR_RING_RADIUS,
+    outerWallRadius: MANOR_OUTER_WALL_RADIUS,
+    nodes,
+    seatNodeIds,
+    standNodeIds,
+    ringNodeIds,
+    alcoveNodeIds
+  };
+}
+function isValidWaypointId(graph, nodeId) {
+  return typeof nodeId === "string" && Object.prototype.hasOwnProperty.call(graph.nodes, nodeId);
+}
+function isValidManorPosition(graph, x, z2, options) {
+  if (!Number.isFinite(x) || !Number.isFinite(z2)) return false;
+  const r = Math.hypot(x, z2);
+  if (r > graph.outerWallRadius - 1.1) return false;
+  if (r < graph.tableRadius + 0.12) return false;
+  for (let i = 0; i < 8; i++) {
+    const angle = i / 8 * Math.PI * 2;
+    const px = Math.sin(angle) * graph.pillarRingRadius;
+    const pz = Math.cos(angle) * graph.pillarRingRadius;
+    if (Math.hypot(x - px, z2 - pz) < MANOR_PILLAR_CLEARANCE_RADIUS) {
+      return false;
+    }
+  }
+  for (const seatId of graph.seatNodeIds) {
+    const seatNode = graph.nodes[seatId];
+    if (!seatNode) continue;
+    if (options?.allowSeatSlotIndex !== void 0 && seatNode.seatIndex === options.allowSeatSlotIndex) {
+      continue;
+    }
+    if (Math.hypot(x - seatNode.x, z2 - seatNode.z) < MANOR_SEAT_CLEARANCE_RADIUS) {
+      return false;
+    }
+  }
+  return true;
+}
+function findShortestWaypointPath(graph, fromNodeId, toNodeId) {
+  if (!isValidWaypointId(graph, fromNodeId) || !isValidWaypointId(graph, toNodeId)) {
+    return [];
+  }
+  if (fromNodeId === toNodeId) return [fromNodeId];
+  const queue = [fromNodeId];
+  const visited = /* @__PURE__ */ new Set([fromNodeId]);
+  const parent = /* @__PURE__ */ new Map();
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    const node = graph.nodes[cur];
+    if (!node) continue;
+    const neighbors = node.neighbors.slice().sort();
+    for (const next of neighbors) {
+      if (visited.has(next)) continue;
+      visited.add(next);
+      parent.set(next, cur);
+      if (next === toNodeId) {
+        const path2 = [toNodeId];
+        let step = cur;
+        while (step !== void 0) {
+          path2.push(step);
+          step = parent.get(step);
+        }
+        path2.reverse();
+        return path2;
+      }
+      queue.push(next);
+    }
+  }
+  return [];
+}
+
+// server/movementManager.ts
+var BOT_WALK_SPEED_MPS = 1.35;
+var BOT_RETURN_SPEED_MPS = 2.05;
+var MIN_STEP_DT_SEC = 0.05;
+var MAX_STEP_DT_SEC = 0.6;
+var EMIT_POS_EPSILON = 0.015;
+var EMIT_YAW_EPSILON = 0.03;
+var ARRIVAL_EPSILON = 0.04;
+function hashString(input) {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function nextMovementRng(state) {
+  let t = state + 1831565813 >>> 0;
+  let r = Math.imul(t ^ t >>> 15, 1 | t);
+  r = r + Math.imul(r ^ r >>> 7, 61 | r) ^ r;
+  return {
+    value: ((r ^ r >>> 14) >>> 0) / 4294967296,
+    next: t
+  };
+}
+function toPublicActor(actor) {
+  return {
+    id: actor.id,
+    nodeId: actor.nodeId,
+    targetNodeId: actor.targetNodeId,
+    x: Math.round(actor.x * 1e3) / 1e3,
+    z: Math.round(actor.z * 1e3) / 1e3,
+    yaw: Math.round(actor.yaw * 1e3) / 1e3,
+    pose: actor.pose,
+    speed: Math.round(actor.speed * 100) / 100,
+    updatedAt: actor.updatedAt
+  };
+}
+function markEmitted(actor) {
+  actor.lastEmittedX = actor.x;
+  actor.lastEmittedZ = actor.z;
+  actor.lastEmittedYaw = actor.yaw;
+  actor.lastEmittedPose = actor.pose;
+  actor.lastEmittedTargetNodeId = actor.targetNodeId;
+}
+function hasMaterialChange(actor) {
+  return Math.hypot(actor.x - actor.lastEmittedX, actor.z - actor.lastEmittedZ) > EMIT_POS_EPSILON || Math.abs(normalizeAngleDelta(actor.yaw - actor.lastEmittedYaw)) > EMIT_YAW_EPSILON || actor.pose !== actor.lastEmittedPose || actor.targetNodeId !== actor.lastEmittedTargetNodeId;
+}
+var MovementManager = class {
+  constructor() {
+    this.rooms = /* @__PURE__ */ new Map();
+  }
+  hasRoomState(roomId) {
+    return this.rooms.has(roomId);
+  }
+  getRoomStateCount() {
+    return this.rooms.size;
+  }
+  getBotState(roomId, botId) {
+    const actor = this.rooms.get(roomId)?.actors.get(botId);
+    return actor ? toPublicActor(actor) : null;
+  }
+  getGraph(roomId) {
+    return this.rooms.get(roomId)?.graph ?? null;
+  }
+  removeBot(roomId, botId) {
+    const state = this.rooms.get(roomId);
+    if (!state) return;
+    state.actors.delete(botId);
+  }
+  cleanupRoom(roomId) {
+    this.rooms.delete(roomId);
+  }
+  dispose() {
+    this.rooms.clear();
+  }
+  buildSnapshot(room, now = Date.now()) {
+    if (room.settings.gameMode !== "3d") return null;
+    const state = this.ensureRoomState(room, now);
+    const actors = {};
+    for (const actor of state.actors.values()) {
+      actors[actor.id] = toPublicActor(actor);
+    }
+    return {
+      type: "movement:snapshot",
+      roomId: room.id,
+      ts: now,
+      actors
+    };
+  }
+  /**
+   * Validates whether a bot destination node is legally reachable and free of invalid collisions.
+   * Always rejects 2D rooms, stationary phases, dead bots, unknown waypoints, and out-of-bounds nodes.
+   */
+  validateDestination(room, botId, destinationNodeId, now = Date.now()) {
+    if (room.settings.gameMode !== "3d") {
+      return { ok: false, reason: "Movement is disabled in 2D rooms." };
+    }
+    const player = room.players.get(botId);
+    if (!player || !player.isBot) {
+      return { ok: false, reason: "Unknown bot player." };
+    }
+    const state = this.ensureRoomState(room, now);
+    const actor = state.actors.get(botId);
+    if (!actor) {
+      return { ok: false, reason: "Bot movement state missing." };
+    }
+    if (!isValidWaypointId(state.graph, destinationNodeId)) {
+      return { ok: false, reason: "Invalid waypoint id." };
+    }
+    const destNode = state.graph.nodes[destinationNodeId];
+    if (!isValidManorPosition(state.graph, destNode.x, destNode.z, { allowSeatSlotIndex: actor.seatSlotIndex })) {
+      return { ok: false, reason: "Destination lies outside valid walkable manor bounds." };
+    }
+    if (destinationNodeId !== actor.seatNodeId) {
+      if (!isMovementAllowedInPhase(room.phase)) {
+        return { ok: false, reason: "Movement is not permitted in this phase." };
+      }
+      if (!player.isAlive) {
+        return { ok: false, reason: "Eliminated bots must remain seated." };
+      }
+      if (room.pause.isPaused) {
+        return { ok: false, reason: "Movement is frozen while paused." };
+      }
+      if (destNode.kind === "seat") {
+        return { ok: false, reason: "Cannot occupy another player seat." };
+      }
+      if (this.isNodeCrowded(state, botId, destinationNodeId)) {
+        return { ok: false, reason: "Waypoint is currently occupied." };
+      }
+    }
+    const path2 = findShortestWaypointPath(state.graph, actor.nodeId, destinationNodeId);
+    if (path2.length === 0) {
+      return { ok: false, reason: "No valid path to destination." };
+    }
+    return { ok: true, path: path2 };
+  }
+  /**
+   * Assigns an authorized bot destination explicitly (also used by behavioral tests).
+   */
+  assignDestination(room, botId, destinationNodeId, now = Date.now()) {
+    const check = this.validateDestination(room, botId, destinationNodeId, now);
+    if (!check.ok) return false;
+    const state = this.ensureRoomState(room, now);
+    const actor = state.actors.get(botId);
+    if (!actor) return false;
+    const remaining = check.path.slice(1);
+    if (remaining.length === 0) {
+      actor.pathQueue = [];
+      actor.targetNodeId = null;
+      actor.pose = destinationNodeId === actor.seatNodeId ? "seated" : "standing";
+      actor.speed = 0;
+      actor.updatedAt = now;
+      return true;
+    }
+    actor.pathQueue = remaining;
+    actor.targetNodeId = remaining[0];
+    actor.pose = "walking";
+    actor.speed = destinationNodeId === actor.seatNodeId ? BOT_RETURN_SPEED_MPS : BOT_WALK_SPEED_MPS;
+    actor.updatedAt = now;
+    return true;
+  }
+  onPauseChanged(room, now = Date.now()) {
+    if (room.settings.gameMode !== "3d") return;
+    const state = this.rooms.get(room.id);
+    if (!state) return;
+    state.wasPaused = room.pause.isPaused;
+    state.lastTickAtMs = now;
+  }
+  /**
+   * Cancels any incompatible wander paths when the phase changes and routes
+   * away-from-seat bots smoothly back to their own assigned seats if stationary.
+   */
+  onPhaseTransition(room, now = Date.now()) {
+    if (room.settings.gameMode !== "3d") return null;
+    const state = this.ensureRoomState(room, now);
+    const prevPhase = state.lastPhase;
+    state.lastPhase = room.phase;
+    const allowed = isMovementAllowedInPhase(room.phase);
+    const updates = [];
+    for (const actor of state.actors.values()) {
+      const player = room.players.get(actor.id);
+      if (!player) continue;
+      if (!allowed || !player.isAlive) {
+        if (actor.nodeId === actor.seatNodeId) {
+          const seatNode = state.graph.nodes[actor.seatNodeId];
+          actor.pathQueue = [];
+          actor.targetNodeId = null;
+          if (seatNode) {
+            actor.x = seatNode.x;
+            actor.z = seatNode.z;
+            actor.yaw = seatNode.yaw;
+          }
+          actor.pose = "seated";
+          actor.speed = 0;
+        } else {
+          const returnPath = findShortestWaypointPath(state.graph, actor.nodeId, actor.seatNodeId);
+          actor.pathQueue = returnPath.slice(1);
+          actor.targetNodeId = actor.pathQueue[0] ?? actor.seatNodeId;
+          actor.pose = "walking";
+          actor.speed = BOT_RETURN_SPEED_MPS;
+        }
+        actor.dwellUntilMs = now;
+        actor.updatedAt = now;
+        if (prevPhase !== room.phase || hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
+      } else if (prevPhase !== room.phase) {
+        actor.dwellUntilMs = now + 1e3 + Math.floor(actor.seatSlotIndex * 350);
+      }
+    }
+    if (updates.length === 0) return null;
+    return {
+      type: "movement:delta",
+      roomId: room.id,
+      ts: now,
+      updates
+    };
+  }
+  /**
+   * Advances all eligible bot actors by one bounded step inside the server 500ms loop.
+   * Returns a compact `movement:delta` ONLY when at least one actor materially changed.
+   */
+  tickRoom(room, now = Date.now()) {
+    if (room.settings.gameMode !== "3d") return null;
+    const state = this.ensureRoomState(room, now);
+    if (room.pause.isPaused) {
+      state.wasPaused = true;
+      state.lastTickAtMs = now;
+      return null;
+    }
+    let dtSec = (now - state.lastTickAtMs) / 1e3;
+    if (state.wasPaused || dtSec > MAX_STEP_DT_SEC) {
+      dtSec = 0.5;
+    } else if (dtSec < MIN_STEP_DT_SEC) {
+      dtSec = MIN_STEP_DT_SEC;
+    }
+    state.wasPaused = false;
+    state.lastTickAtMs = now;
+    if (state.lastPhase !== room.phase) {
+      const transitionDelta = this.onPhaseTransition(room, now);
+      if (transitionDelta) {
+        return transitionDelta;
+      }
+    }
+    const movementAllowed = isMovementAllowedInPhase(room.phase);
+    const updates = [];
+    const orderedActors = Array.from(state.actors.values()).sort(
+      (a, b) => a.seatSlotIndex - b.seatSlotIndex || a.id.localeCompare(b.id)
+    );
+    for (const actor of orderedActors) {
+      const player = room.players.get(actor.id);
+      if (!player || !player.isBot) {
+        state.actors.delete(actor.id);
+        continue;
+      }
+      if (!movementAllowed || !player.isAlive) {
+        if (actor.nodeId === actor.seatNodeId && actor.pathQueue.length === 0 && !actor.targetNodeId) {
+          const seatNode = state.graph.nodes[actor.seatNodeId];
+          if (seatNode) {
+            const distFromSeat = Math.hypot(actor.x - seatNode.x, actor.z - seatNode.z);
+            if (distFromSeat <= ARRIVAL_EPSILON) {
+              actor.x = seatNode.x;
+              actor.z = seatNode.z;
+              actor.yaw = seatNode.yaw;
+              actor.pose = "seated";
+              actor.speed = 0;
+              if (hasMaterialChange(actor)) {
+                actor.updatedAt = now;
+                markEmitted(actor);
+                updates.push(toPublicActor(actor));
+              }
+              continue;
+            }
+          }
+        }
+        if (actor.pathQueue.length === 0 && !actor.targetNodeId) {
+          const returnPath = findShortestWaypointPath(state.graph, actor.nodeId, actor.seatNodeId);
+          actor.pathQueue = returnPath.slice(1);
+          actor.targetNodeId = actor.pathQueue[0] ?? actor.seatNodeId;
+        }
+        this.stepActorAlongPath(state, actor, BOT_RETURN_SPEED_MPS, dtSec, now, true);
+        if (hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
+        continue;
+      }
+      if (actor.targetNodeId && actor.pathQueue.length > 0) {
+        this.stepActorAlongPath(state, actor, BOT_WALK_SPEED_MPS, dtSec, now, false);
+      } else if (now >= actor.dwellUntilMs) {
+        this.chooseNextDeterministicMove(state, actor, room.phase, now);
+      }
+      if (hasMaterialChange(actor)) {
+        markEmitted(actor);
+        updates.push(toPublicActor(actor));
+      }
+    }
+    if (updates.length === 0) return null;
+    return {
+      type: "movement:delta",
+      roomId: room.id,
+      ts: now,
+      updates
+    };
+  }
+  ensureRoomState(room, now) {
+    const orderedPlayers = Array.from(room.players.values()).sort(
+      (a, b) => a.seatIndex - b.seatIndex || a.id.localeCompare(b.id)
+    );
+    const rosterSignature = orderedPlayers.map((p) => `${p.id}:${p.seatIndex}:${p.isBot ? "B" : "H"}`).join("|");
+    let state = this.rooms.get(room.id);
+    if (!state) {
+      const graph = buildManorWaypointGraph(Math.max(1, orderedPlayers.length));
+      state = {
+        roomId: room.id,
+        rosterSignature,
+        graph,
+        lastPhase: room.phase,
+        wasPaused: room.pause.isPaused,
+        lastTickAtMs: now,
+        actors: /* @__PURE__ */ new Map()
+      };
+      this.rooms.set(room.id, state);
+      this.syncActorsWithRoster(state, orderedPlayers, now);
+      return state;
+    }
+    if (state.rosterSignature !== rosterSignature) {
+      state.rosterSignature = rosterSignature;
+      state.graph = buildManorWaypointGraph(Math.max(1, orderedPlayers.length));
+      this.syncActorsWithRoster(state, orderedPlayers, now);
+    }
+    return state;
+  }
+  syncActorsWithRoster(state, orderedPlayers, now) {
+    const liveBotIds = /* @__PURE__ */ new Set();
+    orderedPlayers.forEach((player, slotIdx) => {
+      if (!player.isBot) return;
+      liveBotIds.add(player.id);
+      const seatNodeId = `seat_${slotIdx}`;
+      const seatNode = state.graph.nodes[seatNodeId] ?? state.graph.nodes.seat_0;
+      const existing = state.actors.get(player.id);
+      if (!existing) {
+        const seed = ((player.botSeed ?? hashString(player.id)) ^ 2654435769) >>> 0;
+        const r = nextMovementRng(seed);
+        const actor = {
+          id: player.id,
+          seatSlotIndex: slotIdx,
+          seatNodeId: seatNode.id,
+          nodeId: seatNode.id,
+          targetNodeId: null,
+          pathQueue: [],
+          x: seatNode.x,
+          z: seatNode.z,
+          yaw: seatNode.yaw,
+          pose: "seated",
+          speed: 0,
+          dwellUntilMs: now + 1200 + Math.floor(r.value * 3200),
+          rngState: r.next,
+          updatedAt: now,
+          lastEmittedX: seatNode.x,
+          lastEmittedZ: seatNode.z,
+          lastEmittedYaw: seatNode.yaw,
+          lastEmittedPose: "seated",
+          lastEmittedTargetNodeId: null
+        };
+        state.actors.set(player.id, actor);
+        return;
+      }
+      existing.seatSlotIndex = slotIdx;
+      existing.seatNodeId = seatNode.id;
+      if (!isValidWaypointId(state.graph, existing.nodeId)) {
+        existing.nodeId = seatNode.id;
+        existing.targetNodeId = null;
+        existing.pathQueue = [];
+        existing.x = seatNode.x;
+        existing.z = seatNode.z;
+        existing.yaw = seatNode.yaw;
+        existing.pose = "seated";
+        existing.speed = 0;
+        markEmitted(existing);
+      } else if (existing.pose === "seated" && existing.nodeId === seatNode.id) {
+        existing.x = seatNode.x;
+        existing.z = seatNode.z;
+        existing.yaw = seatNode.yaw;
+      }
+    });
+    for (const id of state.actors.keys()) {
+      if (!liveBotIds.has(id)) {
+        state.actors.delete(id);
+      }
+    }
+  }
+  stepActorAlongPath(state, actor, speedMps, dtSec, now, returningToSeat) {
+    const nextNodeId = actor.pathQueue[0] ?? actor.targetNodeId;
+    if (!nextNodeId || !isValidWaypointId(state.graph, nextNodeId)) {
+      actor.pathQueue = [];
+      actor.targetNodeId = null;
+      actor.speed = 0;
+      actor.pose = actor.nodeId === actor.seatNodeId ? "seated" : "standing";
+      actor.updatedAt = now;
+      return;
+    }
+    const targetNode = state.graph.nodes[nextNodeId];
+    const dx = targetNode.x - actor.x;
+    const dz = targetNode.z - actor.z;
+    const dist = Math.hypot(dx, dz);
+    const maxMove = speedMps * dtSec;
+    if (dist <= Math.max(ARRIVAL_EPSILON, maxMove)) {
+      actor.x = targetNode.x;
+      actor.z = targetNode.z;
+      actor.nodeId = targetNode.id;
+      actor.pathQueue.shift();
+      if (actor.pathQueue.length > 0) {
+        const upcoming = state.graph.nodes[actor.pathQueue[0]];
+        actor.targetNodeId = actor.pathQueue[0];
+        if (upcoming) {
+          actor.yaw = computeDirectionYaw(upcoming.x - actor.x, upcoming.z - actor.z);
+        }
+        actor.pose = "walking";
+        actor.speed = speedMps;
+      } else {
+        actor.targetNodeId = null;
+        actor.speed = 0;
+        actor.yaw = targetNode.yaw;
+        if (targetNode.id === actor.seatNodeId) {
+          actor.pose = "seated";
+        } else {
+          actor.pose = "standing";
+        }
+        if (!returningToSeat) {
+          const r = nextMovementRng(actor.rngState);
+          actor.rngState = r.next;
+          actor.dwellUntilMs = now + 2600 + Math.floor(r.value * 4400);
+        }
+      }
+      actor.updatedAt = now;
+      return;
+    }
+    const stepX = actor.x + dx / dist * maxMove;
+    const stepZ = actor.z + dz / dist * maxMove;
+    if (isValidManorPosition(state.graph, stepX, stepZ, { allowSeatSlotIndex: actor.seatSlotIndex })) {
+      actor.x = stepX;
+      actor.z = stepZ;
+    } else {
+      actor.pathQueue = [];
+      actor.targetNodeId = null;
+      actor.speed = 0;
+      actor.pose = actor.nodeId === actor.seatNodeId ? "seated" : "standing";
+      actor.updatedAt = now;
+      return;
+    }
+    actor.yaw = computeDirectionYaw(dx, dz);
+    actor.pose = "walking";
+    actor.speed = speedMps;
+    actor.updatedAt = now;
+  }
+  chooseNextDeterministicMove(state, actor, phase, now) {
+    const rChoice = nextMovementRng(actor.rngState);
+    actor.rngState = rChoice.next;
+    const rPick = nextMovementRng(actor.rngState);
+    actor.rngState = rPick.next;
+    const rDwell = nextMovementRng(actor.rngState);
+    actor.rngState = rDwell.next;
+    const stayChance = phase === "DISCUSSION" ? 0.34 : 0.25;
+    if (rChoice.value < stayChance) {
+      if (actor.pose === "seated") {
+        actor.dwellUntilMs = now + 2200 + Math.floor(rDwell.value * 3600);
+        return;
+      }
+      const returnPath = findShortestWaypointPath(state.graph, actor.nodeId, actor.seatNodeId);
+      if (returnPath.length > 1) {
+        actor.pathQueue = returnPath.slice(1);
+        actor.targetNodeId = actor.pathQueue[0];
+        actor.pose = "walking";
+        actor.speed = BOT_WALK_SPEED_MPS;
+        actor.updatedAt = now;
+        return;
+      }
+    }
+    const pool = [actor.seatNodeId, `stand_${actor.seatSlotIndex}`, ...state.graph.ringNodeIds];
+    if (phase === "LOBBY") {
+      pool.push(...state.graph.alcoveNodeIds);
+    }
+    const candidates = pool.filter((nodeId) => {
+      if (nodeId === actor.nodeId) return false;
+      if (!isValidWaypointId(state.graph, nodeId)) return false;
+      if (nodeId !== actor.seatNodeId && this.isNodeCrowded(state, actor.id, nodeId)) return false;
+      return true;
+    });
+    if (candidates.length === 0) {
+      actor.dwellUntilMs = now + 2200 + Math.floor(rDwell.value * 2800);
+      return;
+    }
+    const destId = candidates[Math.floor(rPick.value * candidates.length) % candidates.length];
+    const path2 = findShortestWaypointPath(state.graph, actor.nodeId, destId);
+    if (path2.length <= 1) {
+      actor.dwellUntilMs = now + 2200;
+      return;
+    }
+    actor.pathQueue = path2.slice(1);
+    actor.targetNodeId = actor.pathQueue[0];
+    actor.pose = "walking";
+    actor.speed = BOT_WALK_SPEED_MPS;
+    actor.updatedAt = now;
+  }
+  isNodeCrowded(state, ignoreBotId, nodeId) {
+    const node = state.graph.nodes[nodeId];
+    if (!node) return true;
+    for (const other of state.actors.values()) {
+      if (other.id === ignoreBotId) continue;
+      const otherDest = other.pathQueue.length > 0 ? other.pathQueue[other.pathQueue.length - 1] : other.nodeId;
+      if (otherDest === nodeId) return true;
+      if (Math.hypot(other.x - node.x, other.z - node.z) < MANOR_MIN_ACTOR_SEPARATION) {
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
 // server/bots/botObservation.ts
 function buildBotObservation(state) {
   if (!state || state.isDisplayMode || !state.self) {
@@ -3989,6 +4731,9 @@ var AfterHoursGameManager = class {
     this.roomsById = /* @__PURE__ */ new Map();
     this.roomIdByCode = /* @__PURE__ */ new Map();
     this.listeners = /* @__PURE__ */ new Set();
+    this.movementListeners = /* @__PURE__ */ new Set();
+    this.movementManager = new MovementManager();
+    this.lastMovementPhaseByRoom = /* @__PURE__ */ new Map();
     this.schedulerHandle = null;
     this.eventCounter = 0;
     this.writeChains = /* @__PURE__ */ new Map();
@@ -4047,6 +4792,53 @@ var AfterHoursGameManager = class {
   onRoomUpdate(listener) {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+  onMovementUpdate(listener) {
+    this.movementListeners.add(listener);
+    return () => this.movementListeners.delete(listener);
+  }
+  getMovementManager() {
+    return this.movementManager;
+  }
+  getMovementSnapshot(room, now = Date.now()) {
+    if (room.settings.gameMode !== "3d") return null;
+    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    return this.movementManager.buildSnapshot(room, now);
+  }
+  emitMovement(roomId, message) {
+    if (!message || this.movementListeners.size === 0) return;
+    for (const listener of this.movementListeners) {
+      listener(roomId, message);
+    }
+  }
+  syncMovementPhase(room, now = Date.now()) {
+    if (room.settings.gameMode !== "3d") return;
+    const prev = this.lastMovementPhaseByRoom.get(room.id);
+    if (prev === room.phase) return;
+    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    const delta = this.movementManager.onPhaseTransition(room, now);
+    this.emitMovement(room.id, delta);
+  }
+  processMovement(room, now = Date.now()) {
+    if (room.settings.gameMode !== "3d") return;
+    if (room.pause.isPaused) {
+      this.movementManager.onPauseChanged(room, now);
+      return;
+    }
+    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    const delta = this.movementManager.tickRoom(room, now);
+    this.emitMovement(room.id, delta);
+  }
+  cleanupRoom(roomId) {
+    const room = this.roomsById.get(roomId);
+    if (room) {
+      this.roomIdByCode.delete(room.code);
+      this.roomsById.delete(roomId);
+    }
+    this.clearBotSchedulesForRoom(roomId);
+    this.movementManager.cleanupRoom(roomId);
+    this.lastMovementPhaseByRoom.delete(roomId);
+    this.writeChains.delete(roomId);
   }
   serializeRoom(room) {
     const privateEvents = [];
@@ -4382,6 +5174,7 @@ var AfterHoursGameManager = class {
     for (const listener of this.listeners) {
       listener(room);
     }
+    this.syncMovementPhase(room);
   }
   startScheduler() {
     if (this.schedulerHandle) return;
@@ -4659,14 +5452,14 @@ var AfterHoursGameManager = class {
     const balancedPreview = getBalancedRoleCounts(previewCount);
     next.roleCounts = balancedPreview;
     next.enabledRoles = Object.keys(balancedPreview);
-    const clamp = (val, min, max, fallback) => typeof val === "number" && Number.isFinite(val) ? Math.max(min, Math.min(max, Math.round(val))) : fallback;
-    next.discussionDurationSec = clamp(patch.discussionDurationSec, 30, 600, next.discussionDurationSec);
-    next.votingDurationSec = clamp(patch.votingDurationSec, 20, 300, next.votingDurationSec);
-    next.nightActionDurationSec = clamp(patch.nightActionDurationSec, 15, 120, next.nightActionDurationSec);
-    next.morningDurationSec = clamp(patch.morningDurationSec, 6, 45, next.morningDurationSec);
-    next.executionDurationSec = clamp(patch.executionDurationSec, 6, 45, next.executionDurationSec);
-    next.roleRevealDurationSec = clamp(patch.roleRevealDurationSec, 10, 60, next.roleRevealDurationSec);
-    next.nightIntroDurationSec = clamp(patch.nightIntroDurationSec, 5, 30, next.nightIntroDurationSec);
+    const clamp2 = (val, min, max, fallback) => typeof val === "number" && Number.isFinite(val) ? Math.max(min, Math.min(max, Math.round(val))) : fallback;
+    next.discussionDurationSec = clamp2(patch.discussionDurationSec, 30, 600, next.discussionDurationSec);
+    next.votingDurationSec = clamp2(patch.votingDurationSec, 20, 300, next.votingDurationSec);
+    next.nightActionDurationSec = clamp2(patch.nightActionDurationSec, 15, 120, next.nightActionDurationSec);
+    next.morningDurationSec = clamp2(patch.morningDurationSec, 6, 45, next.morningDurationSec);
+    next.executionDurationSec = clamp2(patch.executionDurationSec, 6, 45, next.executionDurationSec);
+    next.roleRevealDurationSec = clamp2(patch.roleRevealDurationSec, 10, 60, next.roleRevealDurationSec);
+    next.nightIntroDurationSec = clamp2(patch.nightIntroDurationSec, 5, 30, next.nightIntroDurationSec);
     if (patch.narratorTextSpeed && ["slow", "normal", "instant"].includes(patch.narratorTextSpeed)) {
       next.narratorTextSpeed = patch.narratorTextSpeed;
     }
@@ -4976,6 +5769,7 @@ var AfterHoursGameManager = class {
         room.revision = prevRevision + 1;
         this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
         this.botSocialStates.get(room.id)?.bots.delete(targetPlayerId);
+        this.movementManager.removeBot(room.id, targetPlayerId);
         this.broadcastRoom(room);
         return {
           ok: false,
@@ -4986,6 +5780,7 @@ var AfterHoursGameManager = class {
     }
     this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
     this.botSocialStates.get(room.id)?.bots.delete(targetPlayerId);
+    this.movementManager.removeBot(room.id, targetPlayerId);
     this.broadcastRoom(room);
     return { ok: true };
   }
@@ -5304,6 +6099,7 @@ var AfterHoursGameManager = class {
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
     this.cancelPendingBotSpeechForRoom(room.id);
+    this.movementManager.onPauseChanged(room, now);
     this.pushNarrator(
       room,
       buildPauseNarration(this.nextId("nar"), session.player.name, room.dayNumber, room.phase)
@@ -5331,6 +6127,7 @@ var AfterHoursGameManager = class {
     room.pause = res.next;
     room.phaseDeadlineAt = res.restoredPhaseDeadlineAt;
     room.nightStepDeadlineAt = res.restoredNightStepDeadlineAt;
+    this.movementManager.onPauseChanged(room, now);
     if (room.phase === "NIGHT_ACTIONS") {
       room.nightPulseCounter += 1;
       this.pushNarrator(
@@ -5770,6 +6567,7 @@ var AfterHoursGameManager = class {
     if (!isMatchActive(room.phase)) {
       if (!room.pause.isPaused && (room.phase === "LOBBY" || room.phase === "GAME_OVER")) {
         this.processBotSocial(room, now);
+        this.processMovement(room, now);
       }
       return;
     }
@@ -5778,6 +6576,7 @@ var AfterHoursGameManager = class {
       if (this.areAllBriefingPlayersReady(room)) {
         this.enterNightIntro(room, now);
       }
+      this.processMovement(room, now);
       return;
     }
     if (room.phase === "NIGHT_ACTIONS") {
@@ -5787,6 +6586,7 @@ var AfterHoursGameManager = class {
       }
       this.processBots(room, now);
       this.processBotSocial(room, now);
+      this.processMovement(room, now);
       return;
     }
     if (room.phase === "VOTING") {
@@ -5797,6 +6597,7 @@ var AfterHoursGameManager = class {
       if (room.phase === "VOTING") {
         this.processBots(room, now);
         this.processBotSocial(room, now);
+        this.processMovement(room, now);
       }
       return;
     }
@@ -5823,6 +6624,7 @@ var AfterHoursGameManager = class {
     }
     this.processBots(room, now);
     this.processBotSocial(room, now);
+    this.processMovement(room, now);
   }
   /**
    * Executes host-controlled QA bot decisions strictly within the existing 500ms tick.
@@ -8278,6 +9080,16 @@ manager.onRoomUpdate((room) => {
     }
   }
 });
+var unsubscribeMovementUpdates = manager.onMovementUpdate((roomId, message) => {
+  const room = manager.getRoomById(roomId);
+  if (!room || room.settings.gameMode !== "3d") return;
+  const serialized = JSON.stringify(message);
+  for (const client of clients) {
+    if (client.roomId === roomId && client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(serialized);
+    }
+  }
+});
 app.get("/api/health", (_req, res) => {
   const healthy = recoveryStatus !== "degraded";
   res.status(healthy ? 200 : 503).json({
@@ -8925,6 +9737,7 @@ var wsHeartbeatHandle = setInterval(() => {
 wsHeartbeatHandle.unref?.();
 wss.on("close", () => {
   clearInterval(wsHeartbeatHandle);
+  unsubscribeMovementUpdates();
 });
 wss.on("connection", (ws, req) => {
   const cookies = parseCookies(req.headers.cookie);
@@ -8943,6 +9756,12 @@ wss.on("connection", (ws, req) => {
     if (activeClient && activeClient.roomId === session.room.id && activeClient.playerId === nextPlayerId && activeClient.isDisplayMode === session.isDisplayMode) {
       activeClient.lastPongAt = Date.now();
       pushStateToSocket(activeClient);
+      if (session.room.settings.gameMode === "3d") {
+        const snapshot = manager.getMovementSnapshot(session.room);
+        if (snapshot && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(snapshot));
+        }
+      }
       return;
     }
     if (activeClient) clients.delete(activeClient);
@@ -8956,6 +9775,12 @@ wss.on("connection", (ws, req) => {
     clients.add(activeClient);
     manager.markConnection(session, true);
     pushStateToSocket(activeClient);
+    if (session.room.settings.gameMode === "3d") {
+      const snapshot = manager.getMovementSnapshot(session.room);
+      if (snapshot && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(snapshot));
+      }
+    }
   };
   ws.on("pong", () => {
     if (activeClient) activeClient.lastPongAt = Date.now();

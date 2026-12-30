@@ -276,3 +276,16 @@
 | 2D Entry Bundle Isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | `VERIFIED` | `src/*`, `server.ts`, `server/bots/*`, `game/*`, `supabase/migrations/*`, and `package.json` untouched |
 | Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)`, `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)` |
 | Live Browser / Mobile / Live Supabase QA | Real Chrome/Safari & live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; awaiting human approval before Stage 6D |
+
+---
+
+## Stage 6D 3D Bot Movement, Navigation & Character Animation Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 203 test suites passed** | `VERIFIED` | `196` prior suites + `7` new Stage 6D suites (`tests/stage6dBotMovement.test.ts`): 3D-only gating, phase matrix (`LOBBY`/`DISCUSSION` only), pause freeze & non-teleport resume + smooth return-to-seat, waypoint/table/pillar/wall/NaN/seat rejection, room isolation / zero secrets / clean `ClientGameState` / reconnect snapshot, bot removal & room cleanup, `ChairRig`/`AvatarRig` split / reduced motion / WebGL context loss safety |
+| TypeScript & Applet Lint | `npm run lint` (`tsc --noEmit`) + `lint_applet` | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.18s`, `server.js` `365.3kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-Didr6Rkc.js` (`21.92 kB`), `Game3DPage-C-Ap-CK-.js` (`39.08 kB`), `GothicManorCanvas-Cvqc7oKg.js` (`597.98 kB`); `index-s6skRYuM.js` (`1,099.15 kB`) |
+| 2D Entry Bundle Isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography\|buildManorWaypointGraph\|MOVEMENT_ALLOWED_PHASES\|applyMovementMessage' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | `VERIFIED` | `LobbyPage.tsx`, `GamePage.tsx`, `server/bots/*`, `game/*`, `supabase/migrations/*`, and `package.json` untouched |
+| Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)`, `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)` |
+| Live Browser WebGL / Mobile GPU / Live Supabase QA | Real Chrome/Safari WebGL, FPS & multi-client WS reconnect | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP** awaiting human approval before Stage 6E |

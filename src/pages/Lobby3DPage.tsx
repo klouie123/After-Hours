@@ -36,7 +36,10 @@ import {
 } from '../../game/roles/roleRegistry.ts';
 import { buildPublicManorSceneInput } from '../3d/sceneInput.ts';
 import type { ManorEngineStatusInfo } from '../3d/types.ts';
-import { GothicManorCanvas } from '../components/three/GothicManorCanvas.tsx';
+import {
+  GothicManorCanvas,
+  type MovementHandlerRegistrar,
+} from '../components/three/GothicManorCanvas.tsx';
 import { PlayerListPanel } from '../components/player/PlayerListPanel.tsx';
 import { HostSettingsPanel } from '../components/lobby/HostSettingsDrawer.tsx';
 import { BotGuestsPanel } from '../components/lobby/BotGuestsPanel.tsx';
@@ -145,6 +148,7 @@ export function Lobby3DPage({
   onUpdateBotLanguage,
   onUpdateBotProfile,
   onRemoveBot,
+  registerMovementHandler,
 }: {
   state: ClientGameState;
   connectionStatus: ConnectionStatus;
@@ -172,6 +176,7 @@ export function Lobby3DPage({
   onUpdateBotLanguage?: (language: BotLanguage) => Promise<void>;
   onUpdateBotProfile?: (playerId: string, profile: BotProfile) => Promise<void>;
   onRemoveBot?: (playerId: string) => Promise<void>;
+  registerMovementHandler?: MovementHandlerRegistrar;
 }) {
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -292,7 +297,11 @@ export function Lobby3DPage({
       data-3d-stage="4"
       className="relative h-[100dvh] md:h-auto md:min-h-[100dvh] overflow-hidden md:overflow-visible bg-transparent text-[#E8D9B7] flex flex-col pb-safe"
     >
-      <GothicManorCanvas sceneInput={sceneInput} onStatusChange={setRendererStatus} />
+      <GothicManorCanvas
+        sceneInput={sceneInput}
+        onStatusChange={setRendererStatus}
+        registerMovementHandler={registerMovementHandler}
+      />
 
       <header className="relative shrink-0 md:sticky top-0 z-30 pt-safe px-safe md:px-6 lg:px-8 bg-[#101217]/88 border-b-2 border-[#3C3D48]">
         <div className="h-12 md:h-16 max-w-7xl mx-auto flex items-center justify-between gap-3">

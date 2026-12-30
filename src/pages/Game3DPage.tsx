@@ -21,7 +21,10 @@ import type { ConnectionStatus } from '../services/realtime.ts';
 import { audioEngine } from '../services/audio.ts';
 import { buildPublicManorSceneInput } from '../3d/sceneInput.ts';
 import type { ManorEngineStatusInfo } from '../3d/types.ts';
-import { GothicManorCanvas } from '../components/three/GothicManorCanvas.tsx';
+import {
+  GothicManorCanvas,
+  type MovementHandlerRegistrar,
+} from '../components/three/GothicManorCanvas.tsx';
 import { CinematicNarrator } from '../components/narrator/CinematicNarrator.tsx';
 import { PrivateRoleCard } from '../components/roles/PrivateRoleCard.tsx';
 import { NightActionPanel } from '../components/player/NightActionPanel.tsx';
@@ -93,6 +96,7 @@ export function Game3DPage({
   onLeave,
   onSaveArchive,
   isSignedIn = false,
+  registerMovementHandler,
 }: {
   state: ClientGameState;
   connectionStatus: ConnectionStatus;
@@ -116,6 +120,7 @@ export function Game3DPage({
   onLeave: () => Promise<void>;
   onSaveArchive?: () => Promise<boolean>;
   isSignedIn?: boolean;
+  registerMovementHandler?: MovementHandlerRegistrar;
 }) {
   const [mobileFocus, setMobileFocus] = useState<MobileDockFocus>('story');
   const [roleOverlayOpen, setRoleOverlayOpen] = useState(false);
@@ -410,7 +415,11 @@ export function Game3DPage({
         data-3d-stage="4"
         className="relative min-h-[100dvh] bg-transparent text-[#E8D9B7] flex flex-col"
       >
-        <GothicManorCanvas sceneInput={sceneInput} onStatusChange={setRendererStatus} />
+        <GothicManorCanvas
+          sceneInput={sceneInput}
+          onStatusChange={setRendererStatus}
+          registerMovementHandler={registerMovementHandler}
+        />
 
         <div className="relative z-10 flex-1 flex flex-col pt-safe pb-safe px-safe py-4 md:p-8 lg:p-10 gap-5">
           <header className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b-2 border-[#3C3D48] bg-[#101217]/75 px-3 py-2.5 rounded-[2px]">
@@ -1276,7 +1285,11 @@ export function Game3DPage({
 
   return (
     <div data-game-mode="3d" data-3d-stage="4" className="relative min-h-[100dvh] bg-transparent">
-      <GothicManorCanvas sceneInput={sceneInput} onStatusChange={setRendererStatus} />
+      <GothicManorCanvas
+        sceneInput={sceneInput}
+        onStatusChange={setRendererStatus}
+        registerMovementHandler={registerMovementHandler}
+      />
 
       <GameViewportShell
         transparentCanvas={true}

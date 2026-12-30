@@ -1,4 +1,5 @@
 import type { ClientGameState } from '../../shared/types.ts';
+import type { MovementServerMessage } from '../../shared/manorMovement.ts';
 import { getMemorySessionToken } from './gameApi.ts';
 import { buildWsUrl } from './apiConfig.ts';
 
@@ -18,6 +19,7 @@ const DISCONNECTED_POLL_INTERVAL_MS = 4_500;
 export function subscribeToRoom(params: {
   roomCode: string;
   onState: (state: ClientGameState) => void;
+  onMovement?: (message: MovementServerMessage) => void;
   onStatus: (status: ConnectionStatus) => void;
   onAuthError?: () => void;
   onResume?: () => void;
@@ -189,6 +191,11 @@ export function subscribeToRoom(params: {
         };
         if (msg.type === 'state' && msg.payload) {
           params.onState(msg.payload);
+        } else if (
+          (msg.type === 'movement:snapshot' || msg.type === 'movement:delta') &&
+          params.onMovement
+        ) {
+          params.onMovement(msg as unknown as MovementServerMessage);
         } else if (
           msg.type === 'pong' &&
           typeof msg.revision === 'number' &&

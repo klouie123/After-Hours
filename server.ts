@@ -460,6 +460,17 @@ manager.onRoomUpdate((room) => {
   }
 });
 
+const unsubscribeMovementUpdates = manager.onMovementUpdate((roomId, message) => {
+  const room = manager.getRoomById(roomId);
+  if (!room || room.settings.gameMode !== '3d') return;
+  const serialized = JSON.stringify(message);
+  for (const client of clients) {
+    if (client.roomId === roomId && client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(serialized);
+    }
+  }
+});
+
 // --- Public Minimal Health Endpoint (Render healthCheckPath) ---
 // Deliberately omits provider, DB configuration, recovery state, room counts, and uptime.
 app.get('/api/health', (_req, res) => {
@@ -1222,6 +1233,7 @@ wsHeartbeatHandle.unref?.();
 
 wss.on('close', () => {
   clearInterval(wsHeartbeatHandle);
+  unsubscribeMovementUpdates();
 });
 
 wss.on('connection', (ws, req) => {
@@ -1249,6 +1261,12 @@ wss.on('connection', (ws, req) => {
     ) {
       activeClient.lastPongAt = Date.now();
       pushStateToSocket(activeClient);
+      if (session.room.settings.gameMode === '3d') {
+        const snapshot = manager.getMovementSnapshot(session.room);
+        if (snapshot && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(snapshot));
+        }
+      }
       return;
     }
 
@@ -1264,6 +1282,12 @@ wss.on('connection', (ws, req) => {
     clients.add(activeClient);
     manager.markConnection(session, true);
     pushStateToSocket(activeClient);
+    if (session.room.settings.gameMode === '3d') {
+      const snapshot = manager.getMovementSnapshot(session.room);
+      if (snapshot && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(snapshot));
+      }
+    }
   };
 
   ws.on('pong', () => {

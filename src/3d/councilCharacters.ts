@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 import type { AvatarId } from '../../shared/types.ts';
+import {
+  normalizeAngleDelta,
+  type MovementActorState,
+  type MovementPose,
+  type MovementServerMessage,
+} from '../../shared/manorMovement.ts';
 import type { ManorScenePlayer, SeatTransform } from './types.ts';
 
 /**
@@ -89,17 +95,55 @@ export function computeCouncilSeatTransforms(
   });
 }
 
-export interface CouncilCharacterRig {
+export interface ChairRig {
   group: THREE.Group;
+  readyFlame: THREE.Mesh | null;
+  playerId: string;
+  seatIndex: number;
+  x: number;
+  z: number;
+  yaw: number;
+}
+
+export interface AvatarRig {
+  group: THREE.Group;
+  seatedPose: THREE.Group;
+  standingPose: THREE.Group;
   headGroup: THREE.Group;
+  leftLegPivot: THREE.Group;
+  rightLegPivot: THREE.Group;
+  leftArmPivot: THREE.Group;
+  rightArmPivot: THREE.Group;
   readyFlame: THREE.Mesh | null;
   playerId: string;
   phaseOffset: number;
+  isEliminated: boolean;
+  seatX: number;
+  seatY: number;
+  seatZ: number;
+  seatYaw: number;
+  targetX: number;
+  targetZ: number;
+  targetYaw: number;
+  pose: MovementPose;
+  speed: number;
+  walkPhase: number;
 }
+
+/**
+ * Legacy-compatible alias kept for existing Stage 3/5 callers and tests.
+ */
+export type CouncilCharacterRig = AvatarRig;
 
 export class CouncilCharacterManager {
   public readonly root = new THREE.Group();
-  private rigs: CouncilCharacterRig[] = [];
+  public readonly chairsRoot = new THREE.Group();
+  public readonly avatarsRoot = new THREE.Group();
+
+  private chairRigs: ChairRig[] = [];
+  private avatarRigs: AvatarRig[] = [];
+  private avatarRigById = new Map<string, AvatarRig>();
+  private lastMovementByPlayerId = new Map<string, MovementActorState>();
   private lastSignature = '';
 
   // Shared materials/geometries across seats for lean mobile GPU draw calls
@@ -153,8 +197,10 @@ export class CouncilCharacterManager {
   private readonly finialGeo = new THREE.OctahedronGeometry(0.045, 0);
   private readonly lapGeo = new THREE.BoxGeometry(0.38, 0.14, 0.36);
   private readonly torsoGeo = new THREE.CylinderGeometry(0.18, 0.25, 0.54, 7);
+  private readonly standRobeGeo = new THREE.CylinderGeometry(0.22, 0.29, 0.46, 7);
   private readonly mantleGeo = new THREE.CylinderGeometry(0.24, 0.29, 0.16, 7);
   private readonly armGeo = new THREE.CylinderGeometry(0.055, 0.05, 0.34, 6);
+  private readonly legGeo = new THREE.CylinderGeometry(0.068, 0.054, 0.52, 6);
   private readonly claspGeo = new THREE.OctahedronGeometry(0.045, 0);
   private readonly headGeo = new THREE.IcosahedronGeometry(0.132, 0);
   private readonly cowlGeo = new THREE.CylinderGeometry(0.165, 0.19, 0.14, 7);
@@ -171,6 +217,9 @@ export class CouncilCharacterManager {
 
   constructor(shadowsEnabled = false) {
     this.root.name = 'CouncilCharacters';
+    this.chairsRoot.name = 'CouncilChairs';
+    this.avatarsRoot.name = 'CouncilAvatars';
+    this.root.add(this.chairsRoot, this.avatarsRoot);
     this.shadowsEnabled = shadowsEnabled;
   }
 
@@ -185,11 +234,19 @@ export class CouncilCharacterManager {
   }
 
   public getCharacterCount(): number {
-    return this.rigs.length;
+    return this.avatarRigs.length;
+  }
+
+  public getChairRigs(): readonly ChairRig[] {
+    return this.chairRigs;
+  }
+
+  public getAvatarRigs(): readonly AvatarRig[] {
+    return this.avatarRigs;
   }
 
   public getRigs(): readonly CouncilCharacterRig[] {
-    return this.rigs;
+    return this.avatarRigs;
   }
 
   public updatePlayers(
@@ -217,22 +274,201 @@ export class CouncilCharacterManager {
     }
 
     if (reducedMotion) {
-      for (const rig of this.rigs) {
+      for (const rig of this.avatarRigs) {
         rig.headGroup.rotation.y = 0;
+        this.snapRigToTarget(rig);
       }
     }
 
     return transforms[0]?.seatRadius ?? 3.25;
   }
 
-  public animateIdle(elapsedSec: number, paused: boolean, reducedMotion: boolean): void {
-    if (paused || reducedMotion) return;
-    for (const rig of this.rigs) {
-      if (rig.headGroup.userData.isEliminated) continue;
-      rig.headGroup.rotation.y = Math.sin(elapsedSec * 0.75 + rig.phaseOffset) * 0.065;
+  /**
+   * Applies an ephemeral server-authoritative `movement:snapshot` or `movement:delta`
+   * frame without rebuilding any geometry or triggering React re-renders.
+   */
+  public applyMovementMessage(message: MovementServerMessage, reducedMotion = false): void {
+    if (message.type === 'movement:snapshot') {
+      const seen = new Set<string>();
+      for (const actor of Object.values(message.actors)) {
+        seen.add(actor.id);
+        this.lastMovementByPlayerId.set(actor.id, actor);
+        const rig = this.avatarRigById.get(actor.id);
+        if (rig) {
+          this.applyActorTarget(rig, actor, reducedMotion);
+        }
+      }
+      // Return any player absent from the snapshot smoothly back to their own seat
+      for (const rig of this.avatarRigs) {
+        if (!seen.has(rig.playerId)) {
+          this.lastMovementByPlayerId.delete(rig.playerId);
+          rig.targetX = rig.seatX;
+          rig.targetZ = rig.seatZ;
+          rig.targetYaw = rig.seatYaw;
+          rig.pose = 'seated';
+          rig.speed = 0;
+          if (reducedMotion) this.snapRigToTarget(rig);
+        }
+      }
+      return;
+    }
+
+    for (const actor of message.updates) {
+      this.lastMovementByPlayerId.set(actor.id, actor);
+      const rig = this.avatarRigById.get(actor.id);
+      if (rig) {
+        this.applyActorTarget(rig, actor, reducedMotion);
+      }
+    }
+  }
+
+  public clearMovementTargets(reducedMotion = false): void {
+    this.lastMovementByPlayerId.clear();
+    for (const rig of this.avatarRigs) {
+      rig.targetX = rig.seatX;
+      rig.targetZ = rig.seatZ;
+      rig.targetYaw = rig.seatYaw;
+      rig.pose = 'seated';
+      rig.speed = 0;
+      if (reducedMotion) this.snapRigToTarget(rig);
+    }
+  }
+
+  /**
+   * Updates smooth position/yaw interpolation, pose visibility (seated vs standing/walking),
+   * and restrained idle head/candle animations inside the existing Three.js render loop.
+   * Zero allocations per frame.
+   */
+  public animateMovement(
+    dtSec: number,
+    elapsedSec: number,
+    paused: boolean,
+    reducedMotion: boolean
+  ): void {
+    if (paused) return;
+
+    if (reducedMotion) {
+      for (const rig of this.avatarRigs) {
+        this.snapRigToTarget(rig);
+        rig.headGroup.rotation.y = 0;
+      }
+      return;
+    }
+
+    const posLambda = 6.5;
+    const yawLambda = 8.0;
+
+    for (const rig of this.avatarRigs) {
+      if (rig.isEliminated) {
+        // Eliminated players always stay seated and still at their chair
+        rig.group.position.set(rig.seatX, rig.seatY, rig.seatZ);
+        rig.group.rotation.y = rig.seatYaw;
+        this.applyPoseGeometry(rig, 'seated', 0);
+        continue;
+      }
+
+      if (dtSec > 0) {
+        rig.group.position.x = THREE.MathUtils.damp(
+          rig.group.position.x,
+          rig.targetX,
+          posLambda,
+          dtSec
+        );
+        rig.group.position.z = THREE.MathUtils.damp(
+          rig.group.position.z,
+          rig.targetZ,
+          posLambda,
+          dtSec
+        );
+        const yawDelta = normalizeAngleDelta(rig.targetYaw - rig.group.rotation.y);
+        rig.group.rotation.y += yawDelta * (1 - Math.exp(-yawLambda * dtSec));
+      }
+
+      const distToTarget = Math.hypot(
+        rig.targetX - rig.group.position.x,
+        rig.targetZ - rig.group.position.z
+      );
+      const isMoving = rig.pose === 'walking' || distToTarget > 0.06;
+      const effectivePose: MovementPose = isMoving ? 'walking' : rig.pose;
+
+      if (effectivePose === 'walking') {
+        const strideSpeed = Math.max(0.5, Math.min(2.6, rig.speed || 1.35));
+        rig.walkPhase += dtSec * (4.8 * strideSpeed);
+        const swing = Math.sin(rig.walkPhase) * 0.28 * Math.min(1, strideSpeed / 1.35);
+        this.applyPoseGeometry(rig, 'walking', swing);
+        // Subtle vertical step bob grounded flush on dais surface
+        rig.group.position.y = rig.seatY + Math.abs(Math.sin(rig.walkPhase)) * 0.025;
+      } else if (effectivePose === 'standing') {
+        rig.walkPhase = 0;
+        this.applyPoseGeometry(rig, 'standing', 0);
+        rig.group.position.y = rig.seatY;
+      } else {
+        rig.walkPhase = 0;
+        this.applyPoseGeometry(rig, 'seated', 0);
+        rig.group.position.y = rig.seatY;
+      }
+
+      // Subtle public-only idle head breathing (never leaks roles or actions)
+      rig.headGroup.rotation.y =
+        Math.sin(elapsedSec * 0.75 + rig.phaseOffset) * (effectivePose === 'walking' ? 0.03 : 0.065);
       if (rig.readyFlame) {
         rig.readyFlame.scale.y = 1 + Math.sin(elapsedSec * 5.2 + rig.phaseOffset) * 0.08;
       }
+    }
+  }
+
+  public animateIdle(elapsedSec: number, paused: boolean, reducedMotion: boolean): void {
+    this.animateMovement(0, elapsedSec, paused, reducedMotion);
+  }
+
+  private applyActorTarget(
+    rig: AvatarRig,
+    actor: MovementActorState,
+    reducedMotion: boolean
+  ): void {
+    if (rig.isEliminated) {
+      rig.targetX = rig.seatX;
+      rig.targetZ = rig.seatZ;
+      rig.targetYaw = rig.seatYaw;
+      rig.pose = 'seated';
+      rig.speed = 0;
+      this.snapRigToTarget(rig);
+      return;
+    }
+
+    rig.targetX = actor.x;
+    rig.targetZ = actor.z;
+    rig.targetYaw = actor.yaw;
+    rig.pose = actor.pose;
+    rig.speed = actor.speed;
+
+    if (reducedMotion) {
+      this.snapRigToTarget(rig);
+    }
+  }
+
+  private snapRigToTarget(rig: AvatarRig): void {
+    rig.group.position.set(rig.targetX, rig.seatY, rig.targetZ);
+    rig.group.rotation.y = rig.targetYaw;
+    rig.walkPhase = 0;
+    this.applyPoseGeometry(rig, rig.isEliminated ? 'seated' : rig.pose, 0);
+  }
+
+  private applyPoseGeometry(rig: AvatarRig, pose: MovementPose, swing: number): void {
+    const seated = pose === 'seated';
+    rig.seatedPose.visible = seated;
+    rig.standingPose.visible = !seated;
+    rig.headGroup.position.y = seated ? 1.24 : 1.44;
+    if (!seated) {
+      rig.leftLegPivot.rotation.x = swing;
+      rig.rightLegPivot.rotation.x = -swing;
+      rig.leftArmPivot.rotation.x = -swing * 0.65;
+      rig.rightArmPivot.rotation.x = swing * 0.65;
+    } else {
+      rig.leftLegPivot.rotation.x = 0;
+      rig.rightLegPivot.rotation.x = 0;
+      rig.leftArmPivot.rotation.x = 0;
+      rig.rightArmPivot.rotation.x = 0;
     }
   }
 
@@ -266,21 +502,23 @@ export class CouncilCharacterManager {
     transforms: readonly SeatTransform[],
     phase: string
   ): void {
-    // Clear previous group hierarchy without disposing shared pool geometries/materials
-    this.root.clear();
-    this.rigs = [];
+    // Clear previous hierarchies without disposing shared pool geometries/materials
+    this.chairsRoot.clear();
+    this.avatarsRoot.clear();
+    this.chairRigs = [];
+    this.avatarRigs = [];
+    this.avatarRigById.clear();
 
     ordered.forEach((player, idx) => {
       const seat = transforms[idx];
       if (!seat) return;
 
-      const seatGroup = new THREE.Group();
-      seatGroup.name = `CouncilSeat_${idx}`;
-      seatGroup.position.set(seat.x, seat.y, seat.z);
-      seatGroup.rotation.y = seat.yaw;
+      // 1. Static ChairRig (permanently anchored at seatTransform; never moves with avatar)
+      const chairGroup = new THREE.Group();
+      chairGroup.name = `ChairRig_${idx}`;
+      chairGroup.position.set(seat.x, seat.y, seat.z);
+      chairGroup.rotation.y = seat.yaw;
 
-      // 1. Gothic Council Chair (grounded at local y = 0)
-      const chair = new THREE.Group();
       const legOffsets: Array<[number, number]> = [
         [-0.22, -0.2],
         [0.22, -0.2],
@@ -291,58 +529,141 @@ export class CouncilCharacterManager {
         const leg = new THREE.Mesh(this.chairLegGeo, this.chairWoodMat);
         leg.position.set(lx, 0.22, lz);
         leg.castShadow = this.shadowsEnabled;
-        chair.add(leg);
+        chairGroup.add(leg);
       }
 
       const seatCushion = new THREE.Mesh(this.chairSeatGeo, this.chairLeatherMat);
       seatCushion.position.set(0, 0.46, 0);
       seatCushion.castShadow = this.shadowsEnabled;
-      chair.add(seatCushion);
+      chairGroup.add(seatCushion);
 
       const backrest = new THREE.Mesh(this.chairBackGeo, this.chairWoodMat);
       backrest.position.set(0, 0.94, -0.23);
       backrest.castShadow = this.shadowsEnabled;
-      chair.add(backrest);
+      chairGroup.add(backrest);
 
       for (const fx of [-0.21, 0.21]) {
         const finial = new THREE.Mesh(this.finialGeo, this.brassMat);
         finial.position.set(fx, 1.44, -0.23);
-        chair.add(finial);
+        chairGroup.add(finial);
       }
-      seatGroup.add(chair);
 
-      // 2. Seated Silhouette Figure (7 composite parts, zero role clues)
+      // Public ready-state brass votive candle stays anchored on the table in front of ChairRig
+      let readyFlame: THREE.Mesh | null = null;
+      if (phase === 'LOBBY' && player.isReady && player.isAlive) {
+        const cup = new THREE.Mesh(this.teaCupGeo, this.brassMat);
+        cup.position.set(0, 0.85, 0.62);
+        const wax = new THREE.Mesh(this.teaWaxGeo, this.candleWaxMat);
+        wax.position.set(0, 0.89, 0.62);
+        readyFlame = new THREE.Mesh(this.teaFlameGeo, this.readyFlameMat);
+        readyFlame.position.set(0, 0.96, 0.62);
+        chairGroup.add(cup, wax, readyFlame);
+      }
+
+      this.chairsRoot.add(chairGroup);
+      this.chairRigs.push({
+        group: chairGroup,
+        readyFlame,
+        playerId: player.id,
+        seatIndex: player.seatIndex,
+        x: seat.x,
+        z: seat.z,
+        yaw: seat.yaw,
+      });
+
+      // 2. Movable AvatarRig (sibling under avatarsRoot; zero role clues)
+      const avatarGroup = new THREE.Group();
+      avatarGroup.name = `AvatarRig_${player.id}`;
+      avatarGroup.position.set(seat.x, seat.y, seat.z);
+      avatarGroup.rotation.y = seat.yaw;
+
       const cloakMat = this.getOrCreateCloakMaterial(player);
       const headMat = player.isAlive ? this.headToneMat : this.headEliminatedMat;
+
+      // 2a. Seated Pose Group (preserves exact Stage 3 silhouette)
+      const seatedPose = new THREE.Group();
+      seatedPose.name = 'SeatedPose';
 
       const lap = new THREE.Mesh(this.lapGeo, cloakMat);
       lap.position.set(0, 0.56, 0.14);
       lap.castShadow = this.shadowsEnabled;
-      seatGroup.add(lap);
+      seatedPose.add(lap);
 
       const torso = new THREE.Mesh(this.torsoGeo, cloakMat);
       torso.position.set(0, 0.86, -0.02);
       torso.castShadow = this.shadowsEnabled;
-      seatGroup.add(torso);
+      seatedPose.add(torso);
 
       const mantle = new THREE.Mesh(this.mantleGeo, cloakMat);
       mantle.position.set(0, 1.07, -0.02);
       mantle.castShadow = this.shadowsEnabled;
-      seatGroup.add(mantle);
+      seatedPose.add(mantle);
 
       const clasp = new THREE.Mesh(this.claspGeo, this.brassMat);
       clasp.position.set(0, 1.06, 0.24);
-      seatGroup.add(clasp);
+      seatedPose.add(clasp);
 
       for (const side of [-1, 1]) {
         const arm = new THREE.Mesh(this.armGeo, cloakMat);
         arm.position.set(side * 0.23, 0.78, 0.14);
         arm.rotation.x = 1.05;
         arm.rotation.z = side * -0.18;
-        seatGroup.add(arm);
+        seatedPose.add(arm);
       }
 
-      // Stylized faceted head + public avatar silhouette accent (no facial details)
+      // 2b. Standing / Walking Pose Group (pivots grounded cleanly at y = 0)
+      const standingPose = new THREE.Group();
+      standingPose.name = 'StandingPose';
+      standingPose.visible = false;
+
+      const standTorso = new THREE.Mesh(this.torsoGeo, cloakMat);
+      standTorso.position.set(0, 1.06, 0);
+      standTorso.castShadow = this.shadowsEnabled;
+      standingPose.add(standTorso);
+
+      const standRobe = new THREE.Mesh(this.standRobeGeo, cloakMat);
+      standRobe.position.set(0, 0.68, 0);
+      standRobe.castShadow = this.shadowsEnabled;
+      standingPose.add(standRobe);
+
+      const standMantle = new THREE.Mesh(this.mantleGeo, cloakMat);
+      standMantle.position.set(0, 1.27, 0);
+      standMantle.castShadow = this.shadowsEnabled;
+      standingPose.add(standMantle);
+
+      const standClasp = new THREE.Mesh(this.claspGeo, this.brassMat);
+      standClasp.position.set(0, 1.26, 0.24);
+      standingPose.add(standClasp);
+
+      const leftLegPivot = new THREE.Group();
+      leftLegPivot.position.set(-0.1, 0.52, 0);
+      const leftLeg = new THREE.Mesh(this.legGeo, this.eliminatedCloakMat);
+      leftLeg.position.set(0, -0.26, 0);
+      leftLeg.castShadow = this.shadowsEnabled;
+      leftLegPivot.add(leftLeg);
+
+      const rightLegPivot = new THREE.Group();
+      rightLegPivot.position.set(0.1, 0.52, 0);
+      const rightLeg = new THREE.Mesh(this.legGeo, this.eliminatedCloakMat);
+      rightLeg.position.set(0, -0.26, 0);
+      rightLeg.castShadow = this.shadowsEnabled;
+      rightLegPivot.add(rightLeg);
+
+      const leftArmPivot = new THREE.Group();
+      leftArmPivot.position.set(-0.25, 1.22, 0);
+      const leftArm = new THREE.Mesh(this.armGeo, cloakMat);
+      leftArm.position.set(0, -0.17, 0);
+      leftArmPivot.add(leftArm);
+
+      const rightArmPivot = new THREE.Group();
+      rightArmPivot.position.set(0.25, 1.22, 0);
+      const rightArm = new THREE.Mesh(this.armGeo, cloakMat);
+      rightArm.position.set(0, -0.17, 0);
+      rightArmPivot.add(rightArm);
+
+      standingPose.add(leftLegPivot, rightLegPivot, leftArmPivot, rightArmPivot);
+
+      // Shared faceted head + public avatar silhouette accent (zero facial details)
       const headGroup = new THREE.Group();
       headGroup.position.set(0, 1.24, 0);
       headGroup.userData.isEliminated = !player.isAlive;
@@ -377,34 +698,52 @@ export class CouncilCharacterManager {
         headGroup.add(cowl);
       }
 
-      seatGroup.add(headGroup);
+      avatarGroup.add(seatedPose, standingPose, headGroup);
+      this.avatarsRoot.add(avatarGroup);
 
-      // Small public ready-state brass votive candle in front of seat (Lobby only)
-      let readyFlame: THREE.Mesh | null = null;
-      if (phase === 'LOBBY' && player.isReady && player.isAlive) {
-        const cup = new THREE.Mesh(this.teaCupGeo, this.brassMat);
-        cup.position.set(0, 0.85, 0.62);
-        const wax = new THREE.Mesh(this.teaWaxGeo, this.candleWaxMat);
-        wax.position.set(0, 0.89, 0.62);
-        readyFlame = new THREE.Mesh(this.teaFlameGeo, this.readyFlameMat);
-        readyFlame.position.set(0, 0.96, 0.62);
-        seatGroup.add(cup, wax, readyFlame);
-      }
-
-      this.root.add(seatGroup);
-      this.rigs.push({
-        group: seatGroup,
+      const rig: AvatarRig = {
+        group: avatarGroup,
+        seatedPose,
+        standingPose,
         headGroup,
+        leftLegPivot,
+        rightLegPivot,
+        leftArmPivot,
+        rightArmPivot,
         readyFlame,
         playerId: player.id,
         phaseOffset: idx * 0.85,
-      });
+        isEliminated: !player.isAlive,
+        seatX: seat.x,
+        seatY: seat.y,
+        seatZ: seat.z,
+        seatYaw: seat.yaw,
+        targetX: seat.x,
+        targetZ: seat.z,
+        targetYaw: seat.yaw,
+        pose: 'seated',
+        speed: 0,
+        walkPhase: 0,
+      };
+
+      // Re-apply last known movement state so roster updates never cause a visual jump
+      const known = this.lastMovementByPlayerId.get(player.id);
+      if (known && !rig.isEliminated) {
+        this.applyActorTarget(rig, known, true);
+      }
+
+      this.avatarRigs.push(rig);
+      this.avatarRigById.set(player.id, rig);
     });
   }
 
   public dispose(): void {
-    this.root.clear();
-    this.rigs = [];
+    this.chairsRoot.clear();
+    this.avatarsRoot.clear();
+    this.chairRigs = [];
+    this.avatarRigs = [];
+    this.avatarRigById.clear();
+    this.lastMovementByPlayerId.clear();
 
     this.chairWoodMat.dispose();
     this.chairLeatherMat.dispose();
@@ -425,8 +764,10 @@ export class CouncilCharacterManager {
     this.finialGeo.dispose();
     this.lapGeo.dispose();
     this.torsoGeo.dispose();
+    this.standRobeGeo.dispose();
     this.mantleGeo.dispose();
     this.armGeo.dispose();
+    this.legGeo.dispose();
     this.claspGeo.dispose();
     this.headGeo.dispose();
     this.cowlGeo.dispose();

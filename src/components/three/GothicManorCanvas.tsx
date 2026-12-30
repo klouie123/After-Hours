@@ -1,19 +1,28 @@
 import { useEffect, useRef, useState } from 'react';
 import { ManorEngine } from '../../3d/manorEngine.ts';
 import type { ManorEngineStatusInfo, ManorSceneInput } from '../../3d/types.ts';
+import type { MovementServerMessage } from '../../../shared/manorMovement.ts';
+
+export type MovementHandlerRegistrar = (
+  handler: ((message: MovementServerMessage) => void) | null
+) => void;
 
 export function GothicManorCanvas({
   sceneInput,
   onStatusChange,
+  registerMovementHandler,
 }: {
   sceneInput: ManorSceneInput;
   onStatusChange?: (info: ManorEngineStatusInfo) => void;
+  registerMovementHandler?: MovementHandlerRegistrar;
 }) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ManorEngine | null>(null);
   const initialInputRef = useRef<ManorSceneInput>(sceneInput);
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+  const registerMovementHandlerRef = useRef(registerMovementHandler);
+  registerMovementHandlerRef.current = registerMovementHandler;
 
   const [statusInfo, setStatusInfo] = useState<ManorEngineStatusInfo>({ status: 'idle' });
 
@@ -33,7 +42,13 @@ export function GothicManorCanvas({
     engineRef.current = engine;
     engine.start();
 
+    const registrar = registerMovementHandlerRef.current;
+    registrar?.((message) => {
+      engineRef.current?.applyMovementMessage(message);
+    });
+
     return () => {
+      registerMovementHandlerRef.current?.(null);
       engineRef.current = null;
       engine.dispose();
     };
