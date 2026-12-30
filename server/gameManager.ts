@@ -2845,25 +2845,8 @@ export class AfterHoursGameManager {
     sender: ServerPlayer,
     channel: ChatChannel
   ): boolean {
-    if (sender.isBot) return false;
-    if (channel === 'lobby') {
-      return room.phase === 'LOBBY' || room.phase === 'GAME_OVER';
-    }
-    if (channel === 'public') {
-      return room.phase === 'GAME_OVER' || sender.isAlive;
-    }
-    if (channel === 'imposter') {
-      const rec = room.roles.get(sender.id);
-      return Boolean(
-        rec &&
-          sender.isAlive &&
-          ROLE_REGISTRY[rec.roleId].faction === 'imposter' &&
-          room.settings.imposterChatEnabled &&
-          this.isImposterChatOpenInPhase(room.phase)
-      );
-    }
-    // ghost
-    return !sender.isAlive && room.phase !== 'LOBBY';
+    if (sender.isBot || room.pause.isPaused) return false;
+    return this.getWritableChatChannels(room, sender).includes(channel);
   }
 
   private getBotActiveSocialChannel(room: ServerRoom, bot: ServerPlayer): ChatChannel {

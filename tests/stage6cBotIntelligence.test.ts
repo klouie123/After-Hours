@@ -875,4 +875,217 @@ export function registerStage6cBotIntelligenceTests(test: TestFn): void {
     assert.equal(displayRes.ok, false);
     assert.equal(displayRes.status, 403);
   });
+
+  // Stage 6C.2 (1): Injected Public message from living human during NIGHT_ACTIONS / NIGHT_INTRO cannot reset Public chain
+  test('Stage 6C.2 (1): Injected Public message during NIGHT_ACTIONS or NIGHT_INTRO cannot reset Public chain', async () => {
+    const gm = new AfterHoursGameManager();
+    const { room, host, sessionToken } = gm.createRoom({ hostName: 'NightHost', hostAvatar: 'lantern', preset: 6 });
+    const hostSession = gm.authenticateToken(room.code, sessionToken)!;
+    await gm.fillBotsToMin(hostSession, { difficulty: 'NORMAL', personality: 'TALKATIVE' });
+    gm.startMatch(hostSession, 10_000);
+
+    host.isAlive = true;
+    room.phase = 'NIGHT_ACTIONS';
+    room.dayNumber = 1;
+    room.phaseDeadlineAt = 180_000;
+
+    let now = 20_000;
+    gm.processBotSocial(room, now);
+    const social = getSocialState(gm, room.id)!;
+    social.botChainLengthByChannel.public = 2;
+    social.lastObservedHumanMessageIdByChannel.public = 'prev_pub_msg';
+
+    // Public write must also be blocked by authoritative sendChatMessage
+    const blockedNightPub = gm.sendChatMessage(hostSession, { channel: 'public', body: 'Whispering at night', now: now + 50 });
+    assert.equal(blockedNightPub.ok, false);
+    assert.equal(blockedNightPub.status, 403);
+
+    // Even if injected directly into room.chat.public, scheduler refuses to reset public chain
+    room.chat.public.push({
+      id: 'spoof_pub_night_actions',
+      channel: 'public',
+      senderId: host.id,
+      senderName: host.name,
+      senderAvatar: host.avatar,
+      body: 'Unauthorized night public',
+      timestamp: now + 100,
+    });
+    gm.processBotSocial(room, now + 200);
+    assert.equal(social.botChainLengthByChannel.public, 2, 'NIGHT_ACTIONS injected public message must not reset public chain');
+    assert.equal(social.lastObservedHumanMessageIdByChannel.public, 'prev_pub_msg');
+
+    // Same check during NIGHT_INTRO (another phase where processBotSocial runs for imposter/ghost)
+    room.phase = 'NIGHT_INTRO';
+    room.dayNumber = 1;
+    gm.processBotSocial(room, now + 300);
+    social.botChainLengthByChannel.public = 2;
+    social.lastObservedHumanMessageIdByChannel.public = 'prev_pub_intro';
+    room.chat.public.push({
+      id: 'spoof_pub_night_intro',
+      channel: 'public',
+      senderId: host.id,
+      senderName: host.name,
+      senderAvatar: host.avatar,
+      body: 'Unauthorized intro public',
+      timestamp: now + 350,
+    });
+    gm.processBotSocial(room, now + 400);
+    assert.equal(social.botChainLengthByChannel.public, 2, 'NIGHT_INTRO injected public message must not reset public chain');
+    assert.equal(social.lastObservedHumanMessageIdByChannel.public, 'prev_pub_intro');
+  });
+
+  // Stage 6C.2 (2): Injected Public message during ROLE_BRIEFING cannot reset Public chain
+  test('Stage 6C.2 (2): Injected Public message during ROLE_BRIEFING cannot reset Public chain', async () => {
+    const gm = new AfterHoursGameManager();
+    const { room, host, sessionToken } = gm.createRoom({ hostName: 'BriefHost', hostAvatar: 'lantern', preset: 6 });
+    const hostSession = gm.authenticateToken(room.code, sessionToken)!;
+    await gm.fillBotsToMin(hostSession, { difficulty: 'NORMAL', personality: 'TALKATIVE' });
+    gm.startMatch(hostSession, 10_000);
+
+    // Seed social state during DISCUSSION with capped public chain
+    host.isAlive = true;
+    room.phase = 'DISCUSSION';
+    room.dayNumber = 1;
+    room.phaseDeadlineAt = 180_000;
+    const now = 20_000;
+    gm.processBotSocial(room, now);
+    const social = getSocialState(gm, room.id)!;
+    social.botChainLengthByChannel.public = 2;
+    social.lastObservedHumanMessageIdByChannel.public = 'pre_brief_pub';
+
+    // Move to ROLE_BRIEFING and attempt both real send and direct injection
+    room.phase = 'ROLE_BRIEFING';
+    const blockedBriefPub = gm.sendChatMessage(hostSession, { channel: 'public', body: 'Should fail', now: now + 50 });
+    assert.equal(blockedBriefPub.ok, false);
+    assert.equal(blockedBriefPub.status, 403);
+
+    room.chat.public.push({
+      id: 'spoof_pub_role_briefing',
+      channel: 'public',
+      senderId: host.id,
+      senderName: host.name,
+      senderAvatar: host.avatar,
+      body: 'Injected during briefing',
+      timestamp: now + 100,
+    });
+    gm.processBotSocial(room, now + 200);
+    assert.equal(social.botChainLengthByChannel.public, 2, 'ROLE_BRIEFING injected public message must not reset public chain');
+    assert.equal(social.lastObservedHumanMessageIdByChannel.public, 'pre_brief_pub');
+  });
+
+  // Stage 6C.2 (3): Injected Ghost message during GAME_OVER cannot reset Ghost chain
+  test('Stage 6C.2 (3): Injected Ghost message during GAME_OVER cannot reset Ghost chain', async () => {
+    const gm = new AfterHoursGameManager();
+    const { room, host, sessionToken } = gm.createRoom({ hostName: 'OverHost', hostAvatar: 'lantern', preset: 6 });
+    const hostSession = gm.authenticateToken(room.code, sessionToken)!;
+    await gm.fillBotsToMin(hostSession, { difficulty: 'NORMAL', personality: 'TALKATIVE' });
+    gm.startMatch(hostSession, 10_000);
+
+    host.isAlive = false;
+    room.phase = 'GAME_OVER';
+    room.dayNumber = 2;
+    room.phaseDeadlineAt = 0;
+
+    const now = 25_000;
+    gm.processBotSocial(room, now);
+    const social = getSocialState(gm, room.id)!;
+    social.botChainLengthByChannel.ghost = 2;
+    social.lastObservedHumanMessageIdByChannel.ghost = 'prev_ghost_msg';
+
+    const blockedGhostOver = gm.sendChatMessage(hostSession, { channel: 'ghost', body: 'Late ghost note', now: now + 50 });
+    assert.equal(blockedGhostOver.ok, false);
+    assert.equal(blockedGhostOver.status, 403);
+
+    room.chat.ghost.push({
+      id: 'spoof_ghost_game_over',
+      channel: 'ghost',
+      senderId: host.id,
+      senderName: host.name,
+      senderAvatar: host.avatar,
+      body: 'Unauthorized game over ghost',
+      timestamp: now + 100,
+    });
+    gm.processBotSocial(room, now + 200);
+    assert.equal(social.botChainLengthByChannel.ghost, 2, 'GAME_OVER injected ghost message must not reset ghost chain');
+    assert.equal(social.lastObservedHumanMessageIdByChannel.ghost, 'prev_ghost_msg');
+  });
+
+  // Stage 6C.2 (4): Legitimate Public, Ghost, Imposter resets remain strictly channel-isolated; bot/system rejected
+  test('Stage 6C.2 (4): Legitimate Public/Ghost/Imposter resets stay isolated and bot/system senders are rejected', async () => {
+    const gm = new AfterHoursGameManager();
+    const { room, host, sessionToken } = gm.createRoom({ hostName: 'HostOne', hostAvatar: 'lantern', preset: 6 });
+    const hostSession = gm.authenticateToken(room.code, sessionToken)!;
+    const secondJoin = gm.joinRoom({ roomCode: room.code, name: 'GhostTwo', avatar: 'mask' });
+    assert.equal(secondJoin.ok, true);
+    if (!secondJoin.ok) return;
+    const ghostSession = gm.authenticateToken(room.code, secondJoin.sessionToken)!;
+
+    await gm.fillBotsToMin(hostSession, { difficulty: 'NORMAL', personality: 'TALKATIVE' });
+    gm.startMatch(hostSession, 10_000);
+
+    const bots = Array.from(room.players.values()).filter((p) => p.isBot);
+    host.isAlive = true;
+    secondJoin.player.isAlive = false;
+    room.roles.set(host.id, { playerId: host.id, roleId: 'assassin', instinctCardUsed: false });
+    room.settings.imposterChatEnabled = true;
+
+    // DISCUSSION: legitimate public message resets ONLY public; system & bot messages reset nothing
+    room.phase = 'DISCUSSION';
+    room.dayNumber = 1;
+    room.phaseDeadlineAt = 180_000;
+    let now = 30_000;
+    gm.processBotSocial(room, now);
+    const social = getSocialState(gm, room.id)!;
+
+    social.botChainLengthByChannel = { lobby: 2, public: 2, imposter: 2, ghost: 2 };
+    room.chat.public.push({
+      id: 'sys_pub_msg',
+      channel: 'public',
+      senderId: 'system',
+      senderName: 'System',
+      senderAvatar: 'lantern',
+      body: 'System announcement.',
+      timestamp: now + 50,
+      isSystem: true,
+    });
+    gm.postInternalBotChat(room, bots[0].id, 'public', 'Bot line.', now + 60);
+    gm.processBotSocial(room, now + 100);
+    assert.deepEqual(social.botChainLengthByChannel, { lobby: 2, public: 2, imposter: 2, ghost: 2 }, 'System and bot senders must not reset any chain');
+
+    const okPub = gm.sendChatMessage(hostSession, { channel: 'public', body: 'Let us review the clues.', now: now + 150 });
+    assert.equal(okPub.ok, true);
+    gm.processBotSocial(room, now + 200);
+    assert.deepEqual(social.botChainLengthByChannel, { lobby: 2, public: 0, imposter: 2, ghost: 2 }, 'Legitimate DISCUSSION public message must reset only public');
+
+    // Active game: legitimate ghost message resets ONLY ghost
+    social.botChainLengthByChannel = { lobby: 2, public: 2, imposter: 2, ghost: 2 };
+    const okGhost = gm.sendChatMessage(ghostSession, { channel: 'ghost', body: 'Watching closely.', now: now + 250 });
+    assert.equal(okGhost.ok, true);
+    gm.processBotSocial(room, now + 300);
+    assert.deepEqual(social.botChainLengthByChannel, { lobby: 2, public: 2, imposter: 2, ghost: 0 }, 'Legitimate active-game ghost message must reset only ghost');
+
+    // NIGHT_ACTIONS: legitimate imposter message resets ONLY imposter; bot/system ghost/imposter messages reset nothing
+    room.phase = 'NIGHT_ACTIONS';
+    room.dayNumber = 1;
+    gm.processBotSocial(room, now + 400);
+    social.botChainLengthByChannel = { lobby: 2, public: 2, imposter: 2, ghost: 2 };
+    room.chat.imposter.push({
+      id: 'sys_imp_msg',
+      channel: 'imposter',
+      senderId: 'system',
+      senderName: 'System',
+      senderAvatar: 'lantern',
+      body: 'System note.',
+      timestamp: now + 420,
+      isSystem: true,
+    });
+    gm.postInternalBotChat(room, bots[0].id, 'imposter', 'Bot whisper.', now + 440);
+    gm.processBotSocial(room, now + 460);
+    assert.deepEqual(social.botChainLengthByChannel, { lobby: 2, public: 2, imposter: 2, ghost: 2 });
+
+    const okImp = gm.sendChatMessage(hostSession, { channel: 'imposter', body: 'Target confirmed.', now: now + 500 });
+    assert.equal(okImp.ok, true);
+    gm.processBotSocial(room, now + 550);
+    assert.deepEqual(social.botChainLengthByChannel, { lobby: 2, public: 2, imposter: 0, ghost: 2 }, 'Legitimate NIGHT_ACTIONS imposter message must reset only imposter');
+  });
 }

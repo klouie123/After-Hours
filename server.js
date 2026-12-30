@@ -6028,20 +6028,8 @@ var AfterHoursGameManager = class {
     };
   }
   isAuthorizedHumanMessageForChannel(room, sender, channel) {
-    if (sender.isBot) return false;
-    if (channel === "lobby") {
-      return room.phase === "LOBBY" || room.phase === "GAME_OVER";
-    }
-    if (channel === "public") {
-      return room.phase === "GAME_OVER" || sender.isAlive;
-    }
-    if (channel === "imposter") {
-      const rec = room.roles.get(sender.id);
-      return Boolean(
-        rec && sender.isAlive && ROLE_REGISTRY[rec.roleId].faction === "imposter" && room.settings.imposterChatEnabled && this.isImposterChatOpenInPhase(room.phase)
-      );
-    }
-    return !sender.isAlive && room.phase !== "LOBBY";
+    if (sender.isBot || room.pause.isPaused) return false;
+    return this.getWritableChatChannels(room, sender).includes(channel);
   }
   getBotActiveSocialChannel(room, bot) {
     if (room.phase === "LOBBY") return "lobby";

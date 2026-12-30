@@ -34,7 +34,8 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Stage 6A — AI Bots, Social Interaction & 3D Movement Audit** | Read-only architecture audit under `docs/dual-mode-architecture/STAGE6A_AI_BOTS_MOVEMENT_ARCHITECTURE_AUDIT.md` | **COMPLETE (audit delivered)** | Unlocked Stage 6B |
 | **Stage 6B — AI Bot Player System, Lobby Management & Identity** | Shared `shared/botConfig.ts` (20-name atmospheric pool, `EASY\|NORMAL\|HARD`, 8 personalities, `ENGLISH\|FILIPINO`), host-only `BotGuestsPanel.tsx` (`"Bot Guests"`), persistent `BOT` badge, `PublicPlayer` stripped of `botProfile`, host-only `ClientGameState.hostBotConfig`, zero-migration `rooms.settings` JSONB persistence, `getRoomBotConfig()` server hook, `isQaBotMatch` archive block preserved, +6 test suites | **COMPLETE (approved)** | Unlocked Stage 6C |
 | **Stage 6C — Bot Intelligence, Conversation & Social Behaviour** | Deeply frozen `BotSocialObservation`, deterministic local EN/FIL `botConversationEngine.ts` (8 distinct personalities, safety guards), bounded pause-safe social scheduler, internal server-only `postInternalBotChat` (`sendChatMessage` still rejects bots), difficulty/evidence-aware `botEngine.ts` (`BotReasoningContext`), zero external AI / zero SQL migrations / zero new HTTP endpoints, +6 test suites | **COMPLETE (reviewed · 1 follow-up fixed in 6C.1)** | Superseded by 6C.1 |
-| **Stage 6C.1 — Channel-Aware Bot Conversation Chain Reset** | Replaced single `botChainLength` with `botChainLengthByChannel` & `lastObservedHumanMessageIdByChannel` in `server/gameManager.ts` + `isAuthorizedHumanMessageForChannel` & `getBotActiveSocialChannel` helpers, +4 behavioral scheduler regression tests | **COMPLETE (verified locally)** | **HARD STOP — Awaiting approval before Stage 6D** |
+| **Stage 6C.1 — Channel-Aware Bot Conversation Chain Reset** | Replaced single `botChainLength` with `botChainLengthByChannel` & `lastObservedHumanMessageIdByChannel` in `server/gameManager.ts` + `isAuthorizedHumanMessageForChannel` & `getBotActiveSocialChannel` helpers, +4 behavioral scheduler regression tests | **COMPLETE (verified · auth aligned in 6C.2)** | Superseded by 6C.2 |
+| **Stage 6C.2 — Bot Social Message Authorization Alignment** | Delegated `isAuthorizedHumanMessageForChannel()` directly to `getWritableChatChannels()` (with bot & pause guards) in `server/gameManager.ts` + 4 focused regression tests covering `NIGHT_ACTIONS`, `NIGHT_INTRO`, `ROLE_BRIEFING`, `GAME_OVER`, cross-channel isolation, and bot/system rejection | **COMPLETE (verified locally)** | **HARD STOP — Awaiting approval before Stage 6D** |
 
 ---
 
@@ -46,12 +47,12 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 
 ---
 
-## Last Verified Snapshot (`Stage 6C.1 Channel-Aware Chain Reset` Gate)
+## Last Verified Snapshot (`Stage 6C.2 Authorization Alignment` Gate)
 Verified via local execution:
-- `npm test` (`tsx tests/runAllTests.ts`): **All 192 test suites passed** (`188` prior + `4` Stage 6C.1 suites in `tests/stage6cBotIntelligence.test.ts`; 0 failed, 0 skipped).
+- `npm test` (`tsx tests/runAllTests.ts`): **All 196 test suites passed** (`192` prior + `4` Stage 6C.2 suites in `tests/stage6cBotIntelligence.test.ts`; 0 failed, 0 skipped).
 - `npm run lint` (`tsc --noEmit`) + `lint_applet`: **0 errors**.
-- `compile_applet` + `npm run build`: **Succeeded** (`dist/` `1.43s`; `index-hv0k8Gav.js` `1,098.61 kB` contains **0** `WebGLRenderer`/`PerspectiveCamera`/`lightingChoreography` symbols; lazy chunks `GothicManorCanvas-Db1n0ed4.js` `592.68 kB`, `Lobby3DPage-C19Fktab.js` `21.86 kB`, `Game3DPage-hmP_RWwC.js` `39.00 kB`; `server.js` `337.7kb`).
-- `32/32` protected MP3 human audio baseline & `33/33` preserved AI Charon audio baseline: untouched in Stage 6C.1.
+- `compile_applet` + `npm run build`: **Succeeded** (`dist/` `1.36s`; `index-hv0k8Gav.js` `1,098.61 kB` contains **0** `WebGLRenderer`/`PerspectiveCamera`/`lightingChoreography` symbols; lazy chunks `GothicManorCanvas-Db1n0ed4.js` `592.68 kB`, `Lobby3DPage-C19Fktab.js` `21.86 kB`, `Game3DPage-hmP_RWwC.js` `39.00 kB`; `server.js` `337.2kb`).
+- `32/32` protected MP3 human audio baseline & `33/33` preserved AI Charon audio baseline: untouched in Stage 6C.2.
 - Live browser WebGL / chat pacing / physical device / live Supabase PostgreSQL QA: **NOT RUN** (headless container only).
 
 ---
