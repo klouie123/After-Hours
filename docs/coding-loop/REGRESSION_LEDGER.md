@@ -251,3 +251,16 @@
 | Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)` (React 19 + `jsdom`), `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)` |
 | Live Browser / Mobile / Live Supabase QA | Real Chrome/Safari, EN/FIL pacing, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; requires human review before Stage 6D |
 
+---
+
+## Stage 6C.1 Channel-Aware Bot Conversation Chain Reset Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 192 test suites passed** | `VERIFIED` | `188` prior suites + `4` new Stage 6C.1 behavioral scheduler tests (`public`/`imposter`/`ghost` independent caps & resets, spoofed unauthorized sender rejection, `1,800ms` gap, pause & phase reset, Display Mode block) + determinism fixes on `Stage 6C (1)` & `(4)` |
+| TypeScript & Applet Lint | `npm run lint` (`tsc --noEmit`) + `lint_applet` | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.43s`, `server.js` `337.7kb`) | `VERIFIED` | Lazy chunks unchanged: `Lobby3DPage-C19Fktab.js` (`21.86 kB`), `Game3DPage-hmP_RWwC.js` (`39.00 kB`), `GothicManorCanvas-Db1n0ed4.js` (`592.68 kB`); `index-hv0k8Gav.js` (`1,098.61 kB`) |
+| 2D Entry Bundle Isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | `VERIFIED` | `src/*`, `server.ts`, `server/bots/*`, `supabase/migrations/*`, and `package.json` untouched |
+| Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)`, `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)` |
+| Live Browser / Mobile / Live Supabase QA | Real Chrome/Safari & live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; awaiting human approval before Stage 6D |
+

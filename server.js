@@ -3972,6 +3972,13 @@ function safeTokenEqual(aHash, bHash) {
 function secureRandomFloat() {
   return crypto.randomBytes(4).readUInt32BE(0) / 4294967296;
 }
+var SOCIAL_CHANNELS = ["lobby", "public", "imposter", "ghost"];
+function createEmptyBotChainLengths() {
+  return { lobby: 0, public: 0, imposter: 0, ghost: 0 };
+}
+function createEmptyObservedHumanMessageIds() {
+  return { lobby: null, public: null, imposter: null, ghost: null };
+}
 var ROOM_BOT_MIN_GAP_MS = 1800;
 var MAX_BOT_CHAIN_LENGTH = 2;
 var MAX_RECENT_OWN_BODIES = 12;
@@ -6020,6 +6027,32 @@ var AfterHoursGameManager = class {
       ownClearedIds: evidence.ownClearedIds
     };
   }
+  isAuthorizedHumanMessageForChannel(room, sender, channel) {
+    if (sender.isBot) return false;
+    if (channel === "lobby") {
+      return room.phase === "LOBBY" || room.phase === "GAME_OVER";
+    }
+    if (channel === "public") {
+      return room.phase === "GAME_OVER" || sender.isAlive;
+    }
+    if (channel === "imposter") {
+      const rec = room.roles.get(sender.id);
+      return Boolean(
+        rec && sender.isAlive && ROLE_REGISTRY[rec.roleId].faction === "imposter" && room.settings.imposterChatEnabled && this.isImposterChatOpenInPhase(room.phase)
+      );
+    }
+    return !sender.isAlive && room.phase !== "LOBBY";
+  }
+  getBotActiveSocialChannel(room, bot) {
+    if (room.phase === "LOBBY") return "lobby";
+    if (room.phase === "GAME_OVER") return "public";
+    if (!bot.isAlive) return "ghost";
+    const rec = room.roles.get(bot.id);
+    if (rec && ROLE_REGISTRY[rec.roleId].faction === "imposter" && room.settings.imposterChatEnabled && (room.phase === "NIGHT_INTRO" || room.phase === "NIGHT_ACTIONS" || room.phase === "MORNING_ANNOUNCEMENT")) {
+      return "imposter";
+    }
+    return "public";
+  }
   getRoomPhaseMessageCap(botCount, phase) {
     if (phase === "LOBBY") return Math.min(6, Math.max(2, botCount));
     if (phase === "GAME_OVER") return Math.min(4, Math.max(1, botCount));
@@ -6048,19 +6081,19 @@ var AfterHoursGameManager = class {
       social = {
         phaseKey,
         phaseMessagesTotal: 0,
-        botChainLength: 0,
+        botChainLengthByChannel: createEmptyBotChainLengths(),
         lastBotMessageAt: 0,
         lastBotSenderId: null,
-        lastObservedHumanMsgId: null,
+        lastObservedHumanMessageIdByChannel: createEmptyObservedHumanMessageIds(),
         bots: /* @__PURE__ */ new Map()
       };
       this.botSocialStates.set(room.id, social);
     } else if (social.phaseKey !== phaseKey) {
       social.phaseKey = phaseKey;
       social.phaseMessagesTotal = 0;
-      social.botChainLength = 0;
+      social.botChainLengthByChannel = createEmptyBotChainLengths();
       social.lastBotSenderId = null;
-      social.lastObservedHumanMsgId = null;
+      social.lastObservedHumanMessageIdByChannel = createEmptyObservedHumanMessageIds();
       for (const entry of social.bots.values()) {
         entry.messagesThisPhase = 0;
         entry.lastRepliedMessageId = null;
@@ -6072,13 +6105,19 @@ var AfterHoursGameManager = class {
     for (const pid of social.bots.keys()) {
       if (!liveBotIds.has(pid)) social.bots.delete(pid);
     }
-    const primaryChannel = room.phase === "LOBBY" ? "lobby" : "public";
-    const primaryList = room.chat[primaryChannel];
-    if (primaryList.length > 0) {
-      const latest = primaryList[primaryList.length - 1];
-      if (!liveBotIds.has(latest.senderId) && latest.id !== social.lastObservedHumanMsgId) {
-        social.lastObservedHumanMsgId = latest.id;
-        social.botChainLength = 0;
+    for (const channel of SOCIAL_CHANNELS) {
+      const list = room.chat[channel];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const msg = list[i];
+        if (msg.isSystem || liveBotIds.has(msg.senderId)) continue;
+        const sender = room.players.get(msg.senderId);
+        if (!sender || sender.isBot) continue;
+        if (!this.isAuthorizedHumanMessageForChannel(room, sender, channel)) continue;
+        if (msg.id !== social.lastObservedHumanMessageIdByChannel[channel]) {
+          social.lastObservedHumanMessageIdByChannel[channel] = msg.id;
+          social.botChainLengthByChannel[channel] = 0;
+        }
+        break;
       }
     }
     const roomCap = this.getRoomPhaseMessageCap(bots.length, room.phase);
@@ -6109,7 +6148,7 @@ var AfterHoursGameManager = class {
         social.phaseMessagesTotal += 1;
         social.lastBotMessageAt = now;
         social.lastBotSenderId = bot.id;
-        social.botChainLength += 1;
+        social.botChainLengthByChannel[pending.channel] += 1;
       }
       return;
     }
@@ -6147,13 +6186,14 @@ var AfterHoursGameManager = class {
           entry.nextEvalAt = now + 3e3;
           continue;
         }
+        const activeChannel = this.getBotActiveSocialChannel(room, bot);
         const memory = {
           recentOwnBodies: entry.recentOwnBodies,
           messagesThisPhase: entry.messagesThisPhase,
           phaseMessagesTotal: social.phaseMessagesTotal,
           lastSpokeAt: entry.lastSpokeAt,
           lastRepliedMessageId: entry.lastRepliedMessageId,
-          botChainLength: social.botChainLength,
+          botChainLength: social.botChainLengthByChannel[activeChannel],
           lastBotSenderId: social.lastBotSenderId
         };
         const currentRng = typeof bot.botRngState === "number" ? bot.botRngState : bot.botSeed ?? 1;

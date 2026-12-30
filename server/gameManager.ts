@@ -241,11 +241,21 @@ interface BotSocialEntry {
 interface RoomBotSocialState {
   phaseKey: string;
   phaseMessagesTotal: number;
-  botChainLength: number;
+  botChainLengthByChannel: Record<ChatChannel, number>;
   lastBotMessageAt: number;
   lastBotSenderId: string | null;
-  lastObservedHumanMsgId: string | null;
+  lastObservedHumanMessageIdByChannel: Record<ChatChannel, string | null>;
   bots: Map<string, BotSocialEntry>;
+}
+
+const SOCIAL_CHANNELS: readonly ChatChannel[] = ['lobby', 'public', 'imposter', 'ghost'];
+
+function createEmptyBotChainLengths(): Record<ChatChannel, number> {
+  return { lobby: 0, public: 0, imposter: 0, ghost: 0 };
+}
+
+function createEmptyObservedHumanMessageIds(): Record<ChatChannel, string | null> {
+  return { lobby: null, public: null, imposter: null, ghost: null };
 }
 
 const ROOM_BOT_MIN_GAP_MS = 1_800;
@@ -2830,6 +2840,50 @@ export class AfterHoursGameManager {
     };
   }
 
+  private isAuthorizedHumanMessageForChannel(
+    room: ServerRoom,
+    sender: ServerPlayer,
+    channel: ChatChannel
+  ): boolean {
+    if (sender.isBot) return false;
+    if (channel === 'lobby') {
+      return room.phase === 'LOBBY' || room.phase === 'GAME_OVER';
+    }
+    if (channel === 'public') {
+      return room.phase === 'GAME_OVER' || sender.isAlive;
+    }
+    if (channel === 'imposter') {
+      const rec = room.roles.get(sender.id);
+      return Boolean(
+        rec &&
+          sender.isAlive &&
+          ROLE_REGISTRY[rec.roleId].faction === 'imposter' &&
+          room.settings.imposterChatEnabled &&
+          this.isImposterChatOpenInPhase(room.phase)
+      );
+    }
+    // ghost
+    return !sender.isAlive && room.phase !== 'LOBBY';
+  }
+
+  private getBotActiveSocialChannel(room: ServerRoom, bot: ServerPlayer): ChatChannel {
+    if (room.phase === 'LOBBY') return 'lobby';
+    if (room.phase === 'GAME_OVER') return 'public';
+    if (!bot.isAlive) return 'ghost';
+    const rec = room.roles.get(bot.id);
+    if (
+      rec &&
+      ROLE_REGISTRY[rec.roleId].faction === 'imposter' &&
+      room.settings.imposterChatEnabled &&
+      (room.phase === 'NIGHT_INTRO' ||
+        room.phase === 'NIGHT_ACTIONS' ||
+        room.phase === 'MORNING_ANNOUNCEMENT')
+    ) {
+      return 'imposter';
+    }
+    return 'public';
+  }
+
   private getRoomPhaseMessageCap(botCount: number, phase: GamePhase): number {
     if (phase === 'LOBBY') return Math.min(6, Math.max(2, botCount));
     if (phase === 'GAME_OVER') return Math.min(4, Math.max(1, botCount));
@@ -2863,19 +2917,19 @@ export class AfterHoursGameManager {
       social = {
         phaseKey,
         phaseMessagesTotal: 0,
-        botChainLength: 0,
+        botChainLengthByChannel: createEmptyBotChainLengths(),
         lastBotMessageAt: 0,
         lastBotSenderId: null,
-        lastObservedHumanMsgId: null,
+        lastObservedHumanMessageIdByChannel: createEmptyObservedHumanMessageIds(),
         bots: new Map(),
       };
       this.botSocialStates.set(room.id, social);
     } else if (social.phaseKey !== phaseKey) {
       social.phaseKey = phaseKey;
       social.phaseMessagesTotal = 0;
-      social.botChainLength = 0;
+      social.botChainLengthByChannel = createEmptyBotChainLengths();
       social.lastBotSenderId = null;
-      social.lastObservedHumanMsgId = null;
+      social.lastObservedHumanMessageIdByChannel = createEmptyObservedHumanMessageIds();
       for (const entry of social.bots.values()) {
         entry.messagesThisPhase = 0;
         entry.lastRepliedMessageId = null;
@@ -2890,14 +2944,21 @@ export class AfterHoursGameManager {
       if (!liveBotIds.has(pid)) social.bots.delete(pid);
     }
 
-    // Detect fresh human message to reset bot-to-bot chain counter
-    const primaryChannel: ChatChannel = room.phase === 'LOBBY' ? 'lobby' : 'public';
-    const primaryList = room.chat[primaryChannel];
-    if (primaryList.length > 0) {
-      const latest = primaryList[primaryList.length - 1];
-      if (!liveBotIds.has(latest.senderId) && latest.id !== social.lastObservedHumanMsgId) {
-        social.lastObservedHumanMsgId = latest.id;
-        social.botChainLength = 0;
+    // Track the latest authorized human message independently per channel so
+    // an authorized human reply in imposter/ghost/lobby/public resets ONLY that channel's chain.
+    for (const channel of SOCIAL_CHANNELS) {
+      const list = room.chat[channel];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const msg = list[i];
+        if (msg.isSystem || liveBotIds.has(msg.senderId)) continue;
+        const sender = room.players.get(msg.senderId);
+        if (!sender || sender.isBot) continue;
+        if (!this.isAuthorizedHumanMessageForChannel(room, sender, channel)) continue;
+        if (msg.id !== social.lastObservedHumanMessageIdByChannel[channel]) {
+          social.lastObservedHumanMessageIdByChannel[channel] = msg.id;
+          social.botChainLengthByChannel[channel] = 0;
+        }
+        break;
       }
     }
 
@@ -2933,7 +2994,7 @@ export class AfterHoursGameManager {
         social.phaseMessagesTotal += 1;
         social.lastBotMessageAt = now;
         social.lastBotSenderId = bot.id;
-        social.botChainLength += 1;
+        social.botChainLengthByChannel[pending.channel] += 1;
       }
       return;
     }
@@ -2976,13 +3037,14 @@ export class AfterHoursGameManager {
           continue;
         }
 
+        const activeChannel = this.getBotActiveSocialChannel(room, bot);
         const memory: BotSocialMemorySnapshot = {
           recentOwnBodies: entry.recentOwnBodies,
           messagesThisPhase: entry.messagesThisPhase,
           phaseMessagesTotal: social.phaseMessagesTotal,
           lastSpokeAt: entry.lastSpokeAt,
           lastRepliedMessageId: entry.lastRepliedMessageId,
-          botChainLength: social.botChainLength,
+          botChainLength: social.botChainLengthByChannel[activeChannel],
           lastBotSenderId: social.lastBotSenderId,
         };
 
