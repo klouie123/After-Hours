@@ -446,7 +446,7 @@ export function registerBotPlayerTests(test: TestFn): void {
     gm.tick(expiredAt);
     assert.equal((room.phase as string) !== 'NIGHT_ACTIONS', true);
 
-    // Drive forward through night & untimed voting safely verifying zero chat from bots
+    // Drive forward through night & untimed voting safely verifying authorized bot chat only (Stage 6C)
     let t = expiredAt + 500;
     for (let step = 0; step < 300 && (room.phase as string) !== 'GAME_OVER'; step++) {
       gm.tick(t);
@@ -455,7 +455,14 @@ export function registerBotPlayerTests(test: TestFn): void {
     const botIds = new Set(Array.from(room.players.values()).filter((p) => p.isBot).map((p) => p.id));
     for (const ch of ['lobby', 'public', 'imposter', 'ghost'] as const) {
       for (const msg of room.chat[ch]) {
-        assert.equal(botIds.has(msg.senderId), false, 'Bots must never emit chat messages');
+        if (!botIds.has(msg.senderId)) continue;
+        assert.ok(msg.body.length > 0 && msg.body.length <= 400);
+        const sender = room.players.get(msg.senderId);
+        assert.ok(sender && sender.isBot);
+        if (ch === 'imposter') {
+          const rec = room.roles.get(sender.id);
+          assert.ok(rec, 'Imposter chat bot sender must have a role');
+        }
       }
     }
 

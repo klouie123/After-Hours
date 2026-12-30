@@ -39,7 +39,17 @@ import {
   pickNextBotName,
 } from '../shared/botConfig.ts';
 import { buildBotObservation } from './bots/botObservation.ts';
-import { decideBotAction, drawBotThinkDelayMs } from './bots/botEngine.ts';
+import {
+  decideBotAction,
+  drawBotThinkDelayMs,
+  type BotReasoningContext,
+} from './bots/botEngine.ts';
+import { buildBotSocialObservation } from './bots/botSocialObservation.ts';
+import {
+  decideBotConversation,
+  extractLegitimateEvidence,
+  type BotSocialMemorySnapshot,
+} from './bots/botConversationEngine.ts';
 import {
   resolveNight,
   tallyVotes,
@@ -211,6 +221,37 @@ interface BotActionSchedule {
   lastErrorKind?: 'permanent' | 'transient';
 }
 
+interface BotPendingSpeech {
+  channel: ChatChannel;
+  body: string;
+  sendAt: number;
+  phaseKey: string;
+  replyToMessageId?: string;
+}
+
+interface BotSocialEntry {
+  recentOwnBodies: string[];
+  messagesThisPhase: number;
+  lastSpokeAt: number | null;
+  lastRepliedMessageId: string | null;
+  nextEvalAt: number;
+  pendingSpeak: BotPendingSpeech | null;
+}
+
+interface RoomBotSocialState {
+  phaseKey: string;
+  phaseMessagesTotal: number;
+  botChainLength: number;
+  lastBotMessageAt: number;
+  lastBotSenderId: string | null;
+  lastObservedHumanMsgId: string | null;
+  bots: Map<string, BotSocialEntry>;
+}
+
+const ROOM_BOT_MIN_GAP_MS = 1_800;
+const MAX_BOT_CHAIN_LENGTH = 2;
+const MAX_RECENT_OWN_BODIES = 12;
+
 export interface AuthSession {
   room: ServerRoom;
   player: ServerPlayer | null; // null if display mode
@@ -236,6 +277,7 @@ export class AfterHoursGameManager {
   private persistence: PersistenceRepository | null;
   private writeChains = new Map<string, Promise<void>>();
   private botSchedules = new Map<string, BotActionSchedule>();
+  private botSocialStates = new Map<string, RoomBotSocialState>();
   private inFlightNightActionKeys = new Set<string>();
   private lastPersistError: string | null = null;
   private readonly hostDisconnectGraceMs: number;
@@ -609,6 +651,15 @@ export class AfterHoursGameManager {
       if (key.startsWith(prefix)) {
         this.botSchedules.delete(key);
       }
+    }
+    this.botSocialStates.delete(roomId);
+  }
+
+  private cancelPendingBotSpeechForRoom(roomId: string): void {
+    const social = this.botSocialStates.get(roomId);
+    if (!social) return;
+    for (const entry of social.bots.values()) {
+      entry.pendingSpeak = null;
     }
   }
 
@@ -1258,6 +1309,7 @@ export class AfterHoursGameManager {
       for (const bot of added) {
         room.players.delete(bot.id);
         this.botSchedules.delete(`${room.id}:${bot.id}`);
+        this.botSocialStates.get(room.id)?.bots.delete(bot.id);
       }
       room.revision = prevRevision;
       return { ok: false, status: 500, error: 'Unable to save bot players right now. Please try again.' };
@@ -1471,6 +1523,7 @@ export class AfterHoursGameManager {
         room.players.delete(targetPlayerId);
         room.revision = prevRevision + 1;
         this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
+        this.botSocialStates.get(room.id)?.bots.delete(targetPlayerId);
         this.broadcastRoom(room);
         return {
           ok: false,
@@ -1481,6 +1534,7 @@ export class AfterHoursGameManager {
     }
 
     this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
+    this.botSocialStates.get(room.id)?.bots.delete(targetPlayerId);
     this.broadcastRoom(room);
     return { ok: true };
   }
@@ -1859,6 +1913,7 @@ export class AfterHoursGameManager {
     room.phaseDeadlineAt = null;
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
+    this.cancelPendingBotSpeechForRoom(room.id);
     this.pushNarrator(
       room,
       buildPauseNarration(this.nextId('nar'), session.player.name, room.dayNumber, room.phase)
@@ -2265,6 +2320,57 @@ export class AfterHoursGameManager {
     return { ok: true, message };
   }
 
+  /**
+   * Internal server-only bot chat posting path.
+   * - Has NO public HTTP or WebSocket endpoint.
+   * - Keeps sendChatMessage() strictly rejecting bots.
+   * - Enforces real server-assigned isBot identity, pause freeze, length bounds,
+   *   and the exact same authoritative getWritableChatChannels() rules as humans.
+   */
+  public postInternalBotChat(
+    room: ServerRoom,
+    botId: string,
+    channel: ChatChannel,
+    rawBody: string,
+    now = Date.now()
+  ): { ok: true; message: ChatMessageDTO } | { ok: false; status: number; error: string } {
+    const bot = room.players.get(botId);
+    if (!bot || !bot.isBot) {
+      return { ok: false, status: 403, error: 'Only server-managed bot players may use internal bot chat.' };
+    }
+    if (room.pause.isPaused) {
+      return { ok: false, status: 409, error: 'Bot chat is frozen while the match is paused.' };
+    }
+
+    const body = rawBody.trim().slice(0, 400);
+    if (!body) {
+      return { ok: false, status: 400, error: 'Message cannot be empty.' };
+    }
+
+    const allowedWrite = this.getWritableChatChannels(room, bot);
+    if (!allowedWrite.includes(channel)) {
+      return { ok: false, status: 403, error: 'Bot does not have permission to post in this channel.' };
+    }
+
+    const message: ChatMessageDTO = {
+      id: this.nextId('msg'),
+      channel,
+      senderId: bot.id,
+      senderName: bot.name,
+      senderAvatar: bot.avatar,
+      body,
+      timestamp: now,
+    };
+
+    room.chat[channel].push(message);
+    if (room.chat[channel].length > 200) {
+      room.chat[channel].shift();
+    }
+
+    this.emit(room);
+    return { ok: true, message };
+  }
+
   public requestAdvance(
     session: AuthSession,
     now = Date.now()
@@ -2413,7 +2519,12 @@ export class AfterHoursGameManager {
     // This NEVER advances phase timers, night queues, or game progression.
     this.checkHostGraceExpiry(room, now);
 
-    if (!isMatchActive(room.phase)) return;
+    if (!isMatchActive(room.phase)) {
+      if (!room.pause.isPaused && (room.phase === 'LOBBY' || room.phase === 'GAME_OVER')) {
+        this.processBotSocial(room, now);
+      }
+      return;
+    }
     if (room.pause.isPaused) return; // HARD GUARANTEE: nothing ticks while paused!
 
     if (room.phase === 'ROLE_BRIEFING') {
@@ -2431,6 +2542,7 @@ export class AfterHoursGameManager {
         return;
       }
       this.processBots(room, now);
+      this.processBotSocial(room, now);
       return;
     }
 
@@ -2442,6 +2554,7 @@ export class AfterHoursGameManager {
       }
       if (room.phase === 'VOTING') {
         this.processBots(room, now);
+        this.processBotSocial(room, now);
       }
       return;
     }
@@ -2470,6 +2583,7 @@ export class AfterHoursGameManager {
 
     // Run bots strictly AFTER expiration/transition/victory checks complete.
     this.processBots(room, now);
+    this.processBotSocial(room, now);
   }
 
   /**
@@ -2555,7 +2669,14 @@ export class AfterHoursGameManager {
           }
 
           const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
-          const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? 'random', currentRng, now);
+          const reasoningCtx = this.buildBotReasoningContext(room, bot, now);
+          const { decision, nextRngState } = decideBotAction(
+            obs,
+            bot.botProfile ?? 'random',
+            currentRng,
+            now,
+            reasoningCtx
+          );
           bot.botRngState = nextRngState;
 
           if (decision.kind !== 'night_action' || decision.payload.promptId !== active.promptId) {
@@ -2634,7 +2755,14 @@ export class AfterHoursGameManager {
         }
 
         const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
-        const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? 'random', currentRng, now);
+        const reasoningCtx = this.buildBotReasoningContext(room, bot, now);
+        const { decision, nextRngState } = decideBotAction(
+          obs,
+          bot.botProfile ?? 'random',
+          currentRng,
+          now,
+          reasoningCtx
+        );
         bot.botRngState = nextRngState;
 
         if (decision.kind !== 'vote') {
@@ -2657,6 +2785,236 @@ export class AfterHoursGameManager {
       } catch (err) {
         console.error(`[Bots] Transient vote error for ${bot.name} in ${room.code}:`, err instanceof Error ? err.message : String(err));
         this.handleTransientBotFailure(sched, now, room.phaseDeadlineAt);
+      }
+    }
+  }
+
+  private getSingleBotConfig(room: ServerRoom, bot: ServerPlayer): {
+    difficulty: BotDifficulty;
+    personality: BotPersonality;
+    language: BotLanguage;
+  } {
+    const roomCfg = this.getRoomBotConfig(room);
+    const botCfg = roomCfg.bots[bot.id];
+    return {
+      difficulty: normalizeBotDifficulty(botCfg?.difficulty ?? bot.botDifficulty),
+      personality: normalizeBotPersonality(botCfg?.personality ?? bot.botPersonality),
+      language: normalizeBotLanguage(roomCfg.language),
+    };
+  }
+
+  private buildBotReasoningContext(
+    room: ServerRoom,
+    bot: ServerPlayer,
+    now: number
+  ): BotReasoningContext | undefined {
+    const singleCfg = this.getSingleBotConfig(room, bot);
+    const socialObs = buildBotSocialObservation({
+      state: this.buildClientState(room, bot, false, now),
+      allowedWriteChannels: this.getWritableChatChannels(room, bot),
+      botConfig: singleCfg,
+    });
+    if (!socialObs) {
+      return {
+        difficulty: singleCfg.difficulty,
+        personality: singleCfg.personality,
+      };
+    }
+    const evidence = extractLegitimateEvidence(socialObs);
+    return {
+      difficulty: singleCfg.difficulty,
+      personality: singleCfg.personality,
+      suspicionByPlayerId: evidence.suspicionByPlayerId,
+      ownSuspectIds: evidence.ownSuspectIds,
+      ownClearedIds: evidence.ownClearedIds,
+    };
+  }
+
+  private getRoomPhaseMessageCap(botCount: number, phase: GamePhase): number {
+    if (phase === 'LOBBY') return Math.min(6, Math.max(2, botCount));
+    if (phase === 'GAME_OVER') return Math.min(4, Math.max(1, botCount));
+    if (phase === 'VOTING') return Math.min(3, Math.max(1, Math.ceil(botCount * 0.5)));
+    if (phase === 'DISCUSSION') return Math.min(10, Math.max(3, botCount * 2));
+    return Math.min(6, Math.max(2, botCount));
+  }
+
+  /**
+   * Bounded, deterministic, server-only bot social conversation scheduler.
+   * - Runs strictly inside the existing 500ms server tick (no uncontrolled timers).
+   * - Completely frozen when paused.
+   * - Staggers messages across bots (ROOM_BOT_MIN_GAP_MS) and caps bot-to-bot chains.
+   * - Cancels pending speech automatically on phase changes, pause, restart, or bot removal.
+   */
+  public processBotSocial(room: ServerRoom, now = Date.now()): void {
+    if (room.pause.isPaused) return;
+    if (room.phase === 'ROLE_ASSIGNMENT' || room.phase === 'ROLE_BRIEFING') return;
+
+    const bots = Array.from(room.players.values())
+      .filter((p) => p.isBot)
+      .sort((a, b) => a.seatIndex - b.seatIndex);
+    if (bots.length === 0) {
+      this.botSocialStates.delete(room.id);
+      return;
+    }
+
+    const phaseKey = `${room.phase}:${room.dayNumber}`;
+    let social = this.botSocialStates.get(room.id);
+    if (!social) {
+      social = {
+        phaseKey,
+        phaseMessagesTotal: 0,
+        botChainLength: 0,
+        lastBotMessageAt: 0,
+        lastBotSenderId: null,
+        lastObservedHumanMsgId: null,
+        bots: new Map(),
+      };
+      this.botSocialStates.set(room.id, social);
+    } else if (social.phaseKey !== phaseKey) {
+      social.phaseKey = phaseKey;
+      social.phaseMessagesTotal = 0;
+      social.botChainLength = 0;
+      social.lastBotSenderId = null;
+      social.lastObservedHumanMsgId = null;
+      for (const entry of social.bots.values()) {
+        entry.messagesThisPhase = 0;
+        entry.lastRepliedMessageId = null;
+        entry.pendingSpeak = null;
+        entry.nextEvalAt = now;
+      }
+    }
+
+    // Prune removed bots
+    const liveBotIds = new Set(bots.map((b) => b.id));
+    for (const pid of social.bots.keys()) {
+      if (!liveBotIds.has(pid)) social.bots.delete(pid);
+    }
+
+    // Detect fresh human message to reset bot-to-bot chain counter
+    const primaryChannel: ChatChannel = room.phase === 'LOBBY' ? 'lobby' : 'public';
+    const primaryList = room.chat[primaryChannel];
+    if (primaryList.length > 0) {
+      const latest = primaryList[primaryList.length - 1];
+      if (!liveBotIds.has(latest.senderId) && latest.id !== social.lastObservedHumanMsgId) {
+        social.lastObservedHumanMsgId = latest.id;
+        social.botChainLength = 0;
+      }
+    }
+
+    const roomCap = this.getRoomPhaseMessageCap(bots.length, room.phase);
+    if (social.phaseMessagesTotal >= roomCap) return;
+
+    // 1. Flush at most ONE due pending message respecting ROOM_BOT_MIN_GAP_MS
+    for (const bot of bots) {
+      const entry = social.bots.get(bot.id);
+      if (!entry?.pendingSpeak) continue;
+      if (entry.pendingSpeak.phaseKey !== phaseKey) {
+        entry.pendingSpeak = null;
+        continue;
+      }
+      if (now < entry.pendingSpeak.sendAt) continue;
+      if (social.lastBotMessageAt > 0 && now - social.lastBotMessageAt < ROOM_BOT_MIN_GAP_MS) {
+        return;
+      }
+
+      const pending = entry.pendingSpeak;
+      entry.pendingSpeak = null;
+      if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt - 1000) continue;
+
+      const res = this.postInternalBotChat(room, bot.id, pending.channel, pending.body, now);
+      if (res.ok) {
+        entry.messagesThisPhase += 1;
+        entry.lastSpokeAt = now;
+        if (pending.replyToMessageId) entry.lastRepliedMessageId = pending.replyToMessageId;
+        entry.recentOwnBodies.push(pending.body);
+        if (entry.recentOwnBodies.length > MAX_RECENT_OWN_BODIES) {
+          entry.recentOwnBodies.shift();
+        }
+        social.phaseMessagesTotal += 1;
+        social.lastBotMessageAt = now;
+        social.lastBotSenderId = bot.id;
+        social.botChainLength += 1;
+      }
+      return;
+    }
+
+    // 2. Evaluate next eligible bot if no speech is currently pending for it
+    for (const bot of bots) {
+      if (room.pause.isPaused) return;
+      let entry = social.bots.get(bot.id);
+      if (!entry) {
+        const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
+        const stagger = drawBotThinkDelayMs(currentRng, 2_200, 6_500);
+        bot.botRngState = stagger.nextRngState;
+        entry = {
+          recentOwnBodies: [],
+          messagesThisPhase: 0,
+          lastSpokeAt: null,
+          lastRepliedMessageId: null,
+          nextEvalAt: now + stagger.delayMs,
+          pendingSpeak: null,
+        };
+        social.bots.set(bot.id, entry);
+      }
+      if (entry.pendingSpeak || now < entry.nextEvalAt) continue;
+
+      const writable = this.getWritableChatChannels(room, bot);
+      if (writable.length === 0) {
+        entry.nextEvalAt = now + 2_500;
+        continue;
+      }
+
+      try {
+        const singleCfg = this.getSingleBotConfig(room, bot);
+        const obs = buildBotSocialObservation({
+          state: this.buildClientState(room, bot, false, now),
+          allowedWriteChannels: writable,
+          botConfig: singleCfg,
+        });
+        if (!obs) {
+          entry.nextEvalAt = now + 3_000;
+          continue;
+        }
+
+        const memory: BotSocialMemorySnapshot = {
+          recentOwnBodies: entry.recentOwnBodies,
+          messagesThisPhase: entry.messagesThisPhase,
+          phaseMessagesTotal: social.phaseMessagesTotal,
+          lastSpokeAt: entry.lastSpokeAt,
+          lastRepliedMessageId: entry.lastRepliedMessageId,
+          botChainLength: social.botChainLength,
+          lastBotSenderId: social.lastBotSenderId,
+        };
+
+        const currentRng = typeof bot.botRngState === 'number' ? bot.botRngState : (bot.botSeed ?? 1);
+        const decision = decideBotConversation(obs, memory, currentRng, now, MAX_BOT_CHAIN_LENGTH);
+        bot.botRngState = decision.nextRngState;
+
+        if (decision.kind === 'speak') {
+          const desiredAt = now + decision.delayMs;
+          const sendAt =
+            room.phaseDeadlineAt !== null
+              ? Math.min(desiredAt, Math.max(now, room.phaseDeadlineAt - 1_500))
+              : desiredAt;
+          entry.pendingSpeak = {
+            channel: decision.channel,
+            body: decision.body,
+            sendAt,
+            phaseKey,
+            ...(decision.replyToMessageId ? { replyToMessageId: decision.replyToMessageId } : {}),
+          };
+          entry.nextEvalAt = sendAt + 2_000;
+        } else if (decision.kind === 'wait') {
+          entry.nextEvalAt = now + Math.max(1_000, decision.waitMs);
+        } else {
+          entry.nextEvalAt = now + 4_500;
+        }
+      } catch (err) {
+        console.error(
+          `[Bots] Social evaluation error for ${bot.name} in ${room.code}:`,
+          err instanceof Error ? err.message : String(err)
+        );
+        entry.nextEvalAt = now + 5_000;
       }
     }
   }

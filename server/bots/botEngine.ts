@@ -1,5 +1,22 @@
-import type { BotProfile, InstinctCardId, RoleId } from '../../shared/types.ts';
+import type {
+  BotDifficulty,
+  BotPersonality,
+  BotProfile,
+  InstinctCardId,
+  RoleId,
+} from '../../shared/types.ts';
 import type { BotObservation } from './botObservation.ts';
+
+export interface BotReasoningContext {
+  readonly difficulty?: BotDifficulty;
+  readonly personality?: BotPersonality;
+  /** Strictly legitimate suspicion scores derived from one bot's own BotSocialObservation. */
+  readonly suspicionByPlayerId?: Readonly<Record<string, number>>;
+  /** Player IDs flagged suspicious by this bot's OWN legitimate privateEvents. */
+  readonly ownSuspectIds?: readonly string[];
+  /** Player IDs cleared by this bot's OWN legitimate privateEvents. */
+  readonly ownClearedIds?: readonly string[];
+}
 
 export type BotDecision =
   | {
@@ -103,6 +120,55 @@ function pickTargetAvoiding(
   const pool = preferred.length > 0 ? preferred : candidates;
   const pick = drawIndex(rngState, pool.length);
   return { targetId: pool[pick.index] ?? null, nextRngState: pick.nextState };
+}
+
+function pickWeightedTarget(
+  candidates: readonly string[],
+  avoidIds: Set<string>,
+  scoreFn: (id: string) => number,
+  difficulty: BotDifficulty,
+  rngState: number
+): { targetId: string | null; nextRngState: number } {
+  if (candidates.length === 0) {
+    return { targetId: null, nextRngState: rngState };
+  }
+  const preferred = candidates.filter((id) => !avoidIds.has(id));
+  const pool = preferred.length > 0 ? preferred : candidates;
+
+  if (difficulty === 'EASY' || pool.length === 1) {
+    const pick = drawIndex(rngState, pool.length);
+    return { targetId: pool[pick.index] ?? null, nextRngState: pick.nextState };
+  }
+
+  const scored = pool.map((id) => ({ id, score: scoreFn(id) }));
+  scored.sort((a, b) => b.score - a.score);
+  const topScore = scored[0].score;
+  const minScore = scored[scored.length - 1].score;
+
+  // If no signal differentiates players, fall back to deterministic RNG draw
+  if (topScore <= 0 && minScore >= 0) {
+    const pick = drawIndex(rngState, pool.length);
+    return { targetId: pool[pick.index] ?? null, nextRngState: pick.nextState };
+  }
+
+  if (difficulty === 'HARD') {
+    const topBand = scored.filter((s) => s.score >= topScore - 0.15);
+    const pick = drawIndex(rngState, topBand.length);
+    return { targetId: topBand[pick.index]?.id ?? scored[0].id, nextRngState: pick.nextState };
+  }
+
+  // NORMAL: weighted toward positive-score candidates while keeping natural variety
+  const shifted = scored.map((s) => Math.max(0.25, s.score - minScore + 0.5));
+  const total = shifted.reduce((sum, w) => sum + w, 0);
+  const roll = nextRng(rngState);
+  let acc = roll.value * total;
+  for (let i = 0; i < scored.length; i++) {
+    acc -= shifted[i];
+    if (acc <= 0) {
+      return { targetId: scored[i].id, nextRngState: roll.nextState };
+    }
+  }
+  return { targetId: scored[0].id, nextRngState: roll.nextState };
 }
 
 function pickAnonymousTip(rngState: number): { message: string; nextRngState: number } {
@@ -215,7 +281,8 @@ function decideInstinctCard(
 function decideRoleAbility(
   observation: BotObservation,
   profile: BotProfile,
-  rngState: number
+  rngState: number,
+  context?: BotReasoningContext
 ): BotDecisionResult {
   const prompt = observation.activePrompt;
   if (!prompt || prompt.actionType !== 'role_ability') {
@@ -336,7 +403,47 @@ function decideRoleAbility(
     };
   }
 
-  const chosen = pickTargetAvoiding(targets, avoid, state);
+  const difficulty: BotDifficulty = context?.difficulty ?? 'NORMAL';
+  const ownSuspects = new Set(context?.ownSuspectIds ?? []);
+  const ownCleared = new Set(context?.ownClearedIds ?? []);
+  const suspicion = context?.suspicionByPlayerId ?? {};
+
+  // Investigative roles prefer players not yet investigated/cleared or suspects needing confirmation
+  let chosen: { targetId: string | null; nextRngState: number };
+  if (roleId === 'detective' || roleId === 'sheriff' || roleId === 'tracker') {
+    const avoidChecked = new Set(avoid);
+    if (difficulty !== 'EASY') {
+      for (const id of ownCleared) avoidChecked.add(id);
+      for (const id of ownSuspects) avoidChecked.add(id);
+    }
+    chosen = pickWeightedTarget(
+      targets,
+      avoidChecked,
+      (id) => (suspicion[id] ?? 0) * 0.8 + (ownCleared.has(id) ? -2 : 0),
+      difficulty,
+      state
+    );
+  } else if (roleId === 'doctor' || roleId === 'bodyguard') {
+    // Protective roles prefer non-suspect living players on NORMAL/HARD
+    chosen = pickWeightedTarget(
+      targets,
+      avoid,
+      (id) => (ownCleared.has(id) ? 2.5 : 0) - Math.max(0, suspicion[id] ?? 0) * 0.4,
+      difficulty,
+      state
+    );
+  } else if (roleId && OFFENSIVE_OR_DISRUPTION_ROLES.has(roleId)) {
+    // Imposter offensive roles target vocal/suspicious non-fellows on NORMAL/HARD
+    chosen = pickWeightedTarget(
+      targets,
+      avoid,
+      (id) => Math.max(0, suspicion[id] ?? 0) * 0.35 + (ownCleared.has(id) ? 0.5 : 0),
+      difficulty,
+      state
+    );
+  } else {
+    chosen = pickTargetAvoiding(targets, avoid, state);
+  }
   state = chosen.nextRngState;
   if (!chosen.targetId) {
     if (prompt.allowsSkip) {
@@ -371,7 +478,8 @@ function decideRoleAbility(
 function decideVote(
   observation: BotObservation,
   profile: BotProfile,
-  rngState: number
+  rngState: number,
+  context?: BotReasoningContext
 ): BotDecisionResult {
   if (!observation.voteStatus?.votingOpen || observation.voteStatus.hasVoted) {
     return { decision: { kind: 'none' }, nextRngState: rngState };
@@ -380,6 +488,12 @@ function decideVote(
   const eligible = observation.players
     .filter((p) => p.isAlive && p.id !== observation.selfId)
     .map((p) => p.id);
+
+  const difficulty: BotDifficulty = context?.difficulty ?? 'NORMAL';
+  const personality: BotPersonality | undefined = context?.personality;
+  const suspicion = context?.suspicionByPlayerId ?? {};
+  const ownSuspects = new Set(context?.ownSuspectIds ?? []);
+  const ownCleared = new Set(context?.ownClearedIds ?? []);
 
   const abstainRoll = nextRng(rngState);
   let state = abstainRoll.nextState;
@@ -391,6 +505,23 @@ function decideVote(
     abstainChance = 0.05;
   }
 
+  // Personality & difficulty adjustments (only when Stage 6C context is supplied)
+  if (personality === 'QUIET') abstainChance = Math.min(0.6, abstainChance + 0.12);
+  else if (personality === 'FRIENDLY') abstainChance = Math.min(0.55, abstainChance + 0.08);
+  else if (personality === 'SUSPICIOUS' || personality === 'MANIPULATIVE') {
+    abstainChance = Math.max(0.03, abstainChance - 0.12);
+  } else if (personality === 'ANALYTICAL') {
+    const hasStrongEvidence = eligible.some(
+      (id) => ownSuspects.has(id) || (suspicion[id] ?? 0) >= 1.2
+    );
+    abstainChance = hasStrongEvidence ? 0.03 : Math.min(0.5, abstainChance + 0.1);
+  }
+  if (difficulty === 'HARD' && eligible.some((id) => ownSuspects.has(id) || (suspicion[id] ?? 0) >= 1.5)) {
+    abstainChance = Math.min(abstainChance, 0.05);
+  } else if (difficulty === 'EASY') {
+    abstainChance = Math.min(0.65, abstainChance + 0.1);
+  }
+
   if (eligible.length === 0 || abstainRoll.value < abstainChance) {
     return {
       decision: { kind: 'vote', targetId: null },
@@ -398,7 +529,7 @@ function decideVote(
     };
   }
 
-  // Defensive or aggressive Executioner prioritizes any active living mark on their contract
+  // Executioner prioritizes any active living mark on their contract
   const completedSet = new Set(observation.privateRole?.executionerCompletedTargetIds ?? []);
   const activeExecTargets =
     observation.privateRole?.executionerTargetIds &&
@@ -410,17 +541,48 @@ function decideVote(
         eligible.includes(observation.privateRole.executionerTargetId)
       ? [observation.privateRole.executionerTargetId]
       : [];
-  if (activeExecTargets.length > 0 && profile !== 'random') {
-    const execPick = drawIndex(state, activeExecTargets.length);
-    return {
-      decision: { kind: 'vote', targetId: activeExecTargets[execPick.index] ?? activeExecTargets[0] },
-      nextRngState: execPick.nextState,
-    };
+  if (activeExecTargets.length > 0 && (profile !== 'random' || difficulty === 'HARD')) {
+    const execChance = difficulty === 'EASY' ? 0.45 : difficulty === 'NORMAL' ? 0.8 : 1.0;
+    const execRoll = nextRng(state);
+    state = execRoll.nextState;
+    if (execRoll.value < execChance) {
+      const execPick = drawIndex(state, activeExecTargets.length);
+      return {
+        decision: { kind: 'vote', targetId: activeExecTargets[execPick.index] ?? activeExecTargets[0] },
+        nextRngState: execPick.nextState,
+      };
+    }
   }
 
   // Imposter bots avoid voting fellow imposters when other legal targets exist
   const avoid = getKnownImposterIds(observation);
-  const chosen = pickTargetAvoiding(eligible, avoid, state);
+  const isImposter = observation.privateRole?.faction === 'imposter';
+
+  // Use legitimate suspicion & own private event clues when not EASY
+  if (!context) {
+    const chosen = pickTargetAvoiding(eligible, avoid, state);
+    return {
+      decision: { kind: 'vote', targetId: chosen.targetId },
+      nextRngState: chosen.nextRngState,
+    };
+  }
+
+  const chosen = pickWeightedTarget(
+    eligible,
+    avoid,
+    (id) => {
+      if (isImposter) {
+        // Imposters steer votes toward non-fellow targets drawing public pressure
+        return Math.max(0, suspicion[id] ?? 0) * 1.1;
+      }
+      let score = suspicion[id] ?? 0;
+      if (ownSuspects.has(id)) score += difficulty === 'HARD' ? 6.0 : 3.0;
+      if (ownCleared.has(id)) score -= difficulty === 'HARD' ? 6.0 : 2.5;
+      return score;
+    },
+    difficulty,
+    state
+  );
   return {
     decision: { kind: 'vote', targetId: chosen.targetId },
     nextRngState: chosen.nextRngState,
@@ -428,14 +590,16 @@ function decideVote(
 }
 
 /**
- * Pure, stateless bot decision engine driven strictly by BotObservation and advancing RNG state.
+ * Pure, stateless bot decision engine driven strictly by BotObservation, optional
+ * legitimate BotReasoningContext, and advancing RNG state.
  * Never imports GameManager, ServerRoom, persistence, chat, or external AI APIs.
  */
 export function decideBotAction(
   observation: BotObservation,
   profile: BotProfile,
   rngState: number,
-  now: number
+  now: number,
+  context?: BotReasoningContext
 ): BotDecisionResult {
   if (!observation.selfIsAlive || observation.isPaused) {
     return { decision: { kind: 'none' }, nextRngState: rngState };
@@ -452,14 +616,14 @@ export function decideBotAction(
     if (prompt.actionType === 'instinct_card') {
       return decideInstinctCard(observation, profile, rngState);
     }
-    return decideRoleAbility(observation, profile, rngState);
+    return decideRoleAbility(observation, profile, rngState, context);
   }
 
   if (observation.phase === 'VOTING') {
     if (observation.phaseDeadlineAt !== null && now >= observation.phaseDeadlineAt) {
       return { decision: { kind: 'none' }, nextRngState: rngState };
     }
-    return decideVote(observation, profile, rngState);
+    return decideVote(observation, profile, rngState, context);
   }
 
   return { decision: { kind: 'none' }, nextRngState: rngState };

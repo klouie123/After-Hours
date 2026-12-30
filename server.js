@@ -37,6 +37,7 @@ var BOT_LANGUAGES = Object.freeze([
   "FILIPINO"
 ]);
 var DEFAULT_BOT_DIFFICULTY = "NORMAL";
+var DEFAULT_BOT_PERSONALITY = "UNPREDICTABLE";
 var DEFAULT_BOT_LANGUAGE = "ENGLISH";
 var BOT_NAME_POOL = Object.freeze([
   "Victor",
@@ -71,6 +72,9 @@ function isValidBotLanguage(value) {
 }
 function normalizeBotDifficulty(value) {
   return isValidBotDifficulty(value) ? value : DEFAULT_BOT_DIFFICULTY;
+}
+function normalizeBotPersonality(value) {
+  return isValidBotPersonality(value) ? value : DEFAULT_BOT_PERSONALITY;
 }
 function normalizeBotLanguage(value) {
   return isValidBotLanguage(value) ? value : DEFAULT_BOT_LANGUAGE;
@@ -318,6 +322,41 @@ function pickTargetAvoiding(candidates, avoidIds, rngState) {
   const pick = drawIndex(rngState, pool.length);
   return { targetId: pool[pick.index] ?? null, nextRngState: pick.nextState };
 }
+function pickWeightedTarget(candidates, avoidIds, scoreFn, difficulty, rngState) {
+  if (candidates.length === 0) {
+    return { targetId: null, nextRngState: rngState };
+  }
+  const preferred = candidates.filter((id) => !avoidIds.has(id));
+  const pool = preferred.length > 0 ? preferred : candidates;
+  if (difficulty === "EASY" || pool.length === 1) {
+    const pick = drawIndex(rngState, pool.length);
+    return { targetId: pool[pick.index] ?? null, nextRngState: pick.nextState };
+  }
+  const scored = pool.map((id) => ({ id, score: scoreFn(id) }));
+  scored.sort((a, b) => b.score - a.score);
+  const topScore = scored[0].score;
+  const minScore = scored[scored.length - 1].score;
+  if (topScore <= 0 && minScore >= 0) {
+    const pick = drawIndex(rngState, pool.length);
+    return { targetId: pool[pick.index] ?? null, nextRngState: pick.nextState };
+  }
+  if (difficulty === "HARD") {
+    const topBand = scored.filter((s) => s.score >= topScore - 0.15);
+    const pick = drawIndex(rngState, topBand.length);
+    return { targetId: topBand[pick.index]?.id ?? scored[0].id, nextRngState: pick.nextState };
+  }
+  const shifted = scored.map((s) => Math.max(0.25, s.score - minScore + 0.5));
+  const total = shifted.reduce((sum, w) => sum + w, 0);
+  const roll = nextRng(rngState);
+  let acc = roll.value * total;
+  for (let i = 0; i < scored.length; i++) {
+    acc -= shifted[i];
+    if (acc <= 0) {
+      return { targetId: scored[i].id, nextRngState: roll.nextState };
+    }
+  }
+  return { targetId: scored[0].id, nextRngState: roll.nextState };
+}
 function pickAnonymousTip(rngState) {
   const pick = drawIndex(rngState, ANONYMOUS_TIP_TEMPLATES.length);
   return {
@@ -407,7 +446,7 @@ function decideInstinctCard(observation, profile, rngState) {
     nextRngState: state
   };
 }
-function decideRoleAbility(observation, profile, rngState) {
+function decideRoleAbility(observation, profile, rngState, context) {
   const prompt = observation.activePrompt;
   if (!prompt || prompt.actionType !== "role_ability") {
     return { decision: { kind: "none" }, nextRngState: rngState };
@@ -505,7 +544,43 @@ function decideRoleAbility(observation, profile, rngState) {
       nextRngState: state
     };
   }
-  const chosen = pickTargetAvoiding(targets, avoid, state);
+  const difficulty = context?.difficulty ?? "NORMAL";
+  const ownSuspects = new Set(context?.ownSuspectIds ?? []);
+  const ownCleared = new Set(context?.ownClearedIds ?? []);
+  const suspicion = context?.suspicionByPlayerId ?? {};
+  let chosen;
+  if (roleId === "detective" || roleId === "sheriff" || roleId === "tracker") {
+    const avoidChecked = new Set(avoid);
+    if (difficulty !== "EASY") {
+      for (const id of ownCleared) avoidChecked.add(id);
+      for (const id of ownSuspects) avoidChecked.add(id);
+    }
+    chosen = pickWeightedTarget(
+      targets,
+      avoidChecked,
+      (id) => (suspicion[id] ?? 0) * 0.8 + (ownCleared.has(id) ? -2 : 0),
+      difficulty,
+      state
+    );
+  } else if (roleId === "doctor" || roleId === "bodyguard") {
+    chosen = pickWeightedTarget(
+      targets,
+      avoid,
+      (id) => (ownCleared.has(id) ? 2.5 : 0) - Math.max(0, suspicion[id] ?? 0) * 0.4,
+      difficulty,
+      state
+    );
+  } else if (roleId && OFFENSIVE_OR_DISRUPTION_ROLES.has(roleId)) {
+    chosen = pickWeightedTarget(
+      targets,
+      avoid,
+      (id) => Math.max(0, suspicion[id] ?? 0) * 0.35 + (ownCleared.has(id) ? 0.5 : 0),
+      difficulty,
+      state
+    );
+  } else {
+    chosen = pickTargetAvoiding(targets, avoid, state);
+  }
   state = chosen.nextRngState;
   if (!chosen.targetId) {
     if (prompt.allowsSkip) {
@@ -535,11 +610,16 @@ function decideRoleAbility(observation, profile, rngState) {
     nextRngState: state
   };
 }
-function decideVote(observation, profile, rngState) {
+function decideVote(observation, profile, rngState, context) {
   if (!observation.voteStatus?.votingOpen || observation.voteStatus.hasVoted) {
     return { decision: { kind: "none" }, nextRngState: rngState };
   }
   const eligible = observation.players.filter((p) => p.isAlive && p.id !== observation.selfId).map((p) => p.id);
+  const difficulty = context?.difficulty ?? "NORMAL";
+  const personality = context?.personality;
+  const suspicion = context?.suspicionByPlayerId ?? {};
+  const ownSuspects = new Set(context?.ownSuspectIds ?? []);
+  const ownCleared = new Set(context?.ownClearedIds ?? []);
   const abstainRoll = nextRng(rngState);
   let state = abstainRoll.nextState;
   let abstainChance = 1 / (eligible.length + 1);
@@ -547,6 +627,21 @@ function decideVote(observation, profile, rngState) {
     abstainChance = observation.dayNumber <= 1 ? 0.55 : 0.3;
   } else if (profile === "aggressive") {
     abstainChance = 0.05;
+  }
+  if (personality === "QUIET") abstainChance = Math.min(0.6, abstainChance + 0.12);
+  else if (personality === "FRIENDLY") abstainChance = Math.min(0.55, abstainChance + 0.08);
+  else if (personality === "SUSPICIOUS" || personality === "MANIPULATIVE") {
+    abstainChance = Math.max(0.03, abstainChance - 0.12);
+  } else if (personality === "ANALYTICAL") {
+    const hasStrongEvidence = eligible.some(
+      (id) => ownSuspects.has(id) || (suspicion[id] ?? 0) >= 1.2
+    );
+    abstainChance = hasStrongEvidence ? 0.03 : Math.min(0.5, abstainChance + 0.1);
+  }
+  if (difficulty === "HARD" && eligible.some((id) => ownSuspects.has(id) || (suspicion[id] ?? 0) >= 1.5)) {
+    abstainChance = Math.min(abstainChance, 0.05);
+  } else if (difficulty === "EASY") {
+    abstainChance = Math.min(0.65, abstainChance + 0.1);
   }
   if (eligible.length === 0 || abstainRoll.value < abstainChance) {
     return {
@@ -558,21 +653,48 @@ function decideVote(observation, profile, rngState) {
   const activeExecTargets = observation.privateRole?.executionerTargetIds && observation.privateRole.executionerTargetIds.length > 0 ? observation.privateRole.executionerTargetIds.filter(
     (id) => !completedSet.has(id) && eligible.includes(id)
   ) : observation.privateRole?.executionerTargetId && eligible.includes(observation.privateRole.executionerTargetId) ? [observation.privateRole.executionerTargetId] : [];
-  if (activeExecTargets.length > 0 && profile !== "random") {
-    const execPick = drawIndex(state, activeExecTargets.length);
-    return {
-      decision: { kind: "vote", targetId: activeExecTargets[execPick.index] ?? activeExecTargets[0] },
-      nextRngState: execPick.nextState
-    };
+  if (activeExecTargets.length > 0 && (profile !== "random" || difficulty === "HARD")) {
+    const execChance = difficulty === "EASY" ? 0.45 : difficulty === "NORMAL" ? 0.8 : 1;
+    const execRoll = nextRng(state);
+    state = execRoll.nextState;
+    if (execRoll.value < execChance) {
+      const execPick = drawIndex(state, activeExecTargets.length);
+      return {
+        decision: { kind: "vote", targetId: activeExecTargets[execPick.index] ?? activeExecTargets[0] },
+        nextRngState: execPick.nextState
+      };
+    }
   }
   const avoid = getKnownImposterIds(observation);
-  const chosen = pickTargetAvoiding(eligible, avoid, state);
+  const isImposter = observation.privateRole?.faction === "imposter";
+  if (!context) {
+    const chosen2 = pickTargetAvoiding(eligible, avoid, state);
+    return {
+      decision: { kind: "vote", targetId: chosen2.targetId },
+      nextRngState: chosen2.nextRngState
+    };
+  }
+  const chosen = pickWeightedTarget(
+    eligible,
+    avoid,
+    (id) => {
+      if (isImposter) {
+        return Math.max(0, suspicion[id] ?? 0) * 1.1;
+      }
+      let score = suspicion[id] ?? 0;
+      if (ownSuspects.has(id)) score += difficulty === "HARD" ? 6 : 3;
+      if (ownCleared.has(id)) score -= difficulty === "HARD" ? 6 : 2.5;
+      return score;
+    },
+    difficulty,
+    state
+  );
   return {
     decision: { kind: "vote", targetId: chosen.targetId },
     nextRngState: chosen.nextRngState
   };
 }
-function decideBotAction(observation, profile, rngState, now) {
+function decideBotAction(observation, profile, rngState, now, context) {
   if (!observation.selfIsAlive || observation.isPaused) {
     return { decision: { kind: "none" }, nextRngState: rngState };
   }
@@ -587,13 +709,13 @@ function decideBotAction(observation, profile, rngState, now) {
     if (prompt.actionType === "instinct_card") {
       return decideInstinctCard(observation, profile, rngState);
     }
-    return decideRoleAbility(observation, profile, rngState);
+    return decideRoleAbility(observation, profile, rngState, context);
   }
   if (observation.phase === "VOTING") {
     if (observation.phaseDeadlineAt !== null && now >= observation.phaseDeadlineAt) {
       return { decision: { kind: "none" }, nextRngState: rngState };
     }
-    return decideVote(observation, profile, rngState);
+    return decideVote(observation, profile, rngState, context);
   }
   return { decision: { kind: "none" }, nextRngState: rngState };
 }
@@ -604,6 +726,1406 @@ function drawBotThinkDelayMs(rngState, minMs, maxMs) {
     delayMs: minMs + Math.floor(step.value * (span + 1)),
     nextRngState: step.nextState
   };
+}
+
+// server/bots/botSocialObservation.ts
+var MAX_MESSAGES_PER_CHANNEL = 24;
+var MAX_NARRATOR_HISTORY = 6;
+var MAX_PRIVATE_EVENTS = 24;
+var MAX_MESSAGE_BODY_LEN = 400;
+function isValidChannel(value) {
+  return value === "lobby" || value === "public" || value === "imposter" || value === "ghost";
+}
+function sanitizeChannelMessages(rawList, expectedChannel, botIds) {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return Object.freeze([]);
+  }
+  const sliced = rawList.slice(-MAX_MESSAGES_PER_CHANNEL);
+  const out = [];
+  for (const item of sliced) {
+    if (!item || typeof item !== "object") continue;
+    const msg = item;
+    if (typeof msg.id !== "string" || typeof msg.senderId !== "string" || typeof msg.body !== "string") {
+      continue;
+    }
+    if (msg.channel !== expectedChannel) continue;
+    const trimmed = msg.body.trim().slice(0, MAX_MESSAGE_BODY_LEN);
+    if (!trimmed) continue;
+    out.push(
+      Object.freeze({
+        id: String(msg.id),
+        channel: expectedChannel,
+        senderId: String(msg.senderId),
+        senderName: typeof msg.senderName === "string" ? msg.senderName.slice(0, 48) : "Guest",
+        isSenderBot: botIds.has(String(msg.senderId)),
+        isSystem: Boolean(msg.isSystem),
+        body: trimmed,
+        timestamp: typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp) ? msg.timestamp : 0
+      })
+    );
+  }
+  return Object.freeze(out);
+}
+function buildBotSocialObservation(input) {
+  const state = input?.state;
+  if (!state || state.isDisplayMode || !state.self || typeof state.self.id !== "string") {
+    return null;
+  }
+  const players = [];
+  const botIds = /* @__PURE__ */ new Set();
+  if (Array.isArray(state.players)) {
+    for (const p of state.players) {
+      if (!p || typeof p.id !== "string") continue;
+      const isBot = Boolean(p.isBot);
+      if (isBot) botIds.add(String(p.id));
+      const entry = {
+        id: String(p.id),
+        name: typeof p.name === "string" ? p.name.slice(0, 48) : "Guest",
+        seatIndex: Number(p.seatIndex),
+        isAlive: Boolean(p.isAlive),
+        isBot
+      };
+      if (p.eliminationReason !== void 0) {
+        entry.eliminationReason = p.eliminationReason;
+      }
+      if (typeof p.eliminatedDay === "number") {
+        entry.eliminatedDay = p.eliminatedDay;
+      }
+      if (p.revealedRole !== void 0) {
+        entry.revealedRole = p.revealedRole;
+      }
+      if (p.revealedFaction !== void 0) {
+        entry.revealedFaction = p.revealedFaction;
+      }
+      players.push(Object.freeze(entry));
+    }
+  }
+  const selfId = String(state.self.id);
+  const selfName = typeof state.self.name === "string" ? state.self.name.slice(0, 48) : "Guest";
+  const selfIsAlive = Boolean(state.self.isAlive);
+  const selfIsBot = Boolean(state.self.isBot) || botIds.has(selfId);
+  let privateRole = null;
+  if (state.privateRole && typeof state.privateRole === "object") {
+    const srcRole = state.privateRole;
+    const builtRole = {
+      roleId: srcRole.roleId,
+      faction: srcRole.faction,
+      silencedThisNight: Boolean(srcRole.silencedThisNight)
+    };
+    if (typeof srcRole.usesRemaining === "number") {
+      builtRole.usesRemaining = srcRole.usesRemaining;
+    }
+    if (typeof srcRole.cooldownRemainingNights === "number") {
+      builtRole.cooldownRemainingNights = srcRole.cooldownRemainingNights;
+    }
+    if (typeof srcRole.lastProtectedTargetId === "string") {
+      builtRole.lastProtectedTargetId = srcRole.lastProtectedTargetId;
+    }
+    if (typeof srcRole.promotedToAssassin === "boolean") {
+      builtRole.promotedToAssassin = srcRole.promotedToAssassin;
+    }
+    if (typeof srcRole.executionerTargetId === "string") {
+      builtRole.executionerTargetId = srcRole.executionerTargetId;
+    }
+    if (typeof srcRole.executionerTargetName === "string") {
+      builtRole.executionerTargetName = srcRole.executionerTargetName.slice(0, 48);
+    }
+    if (Array.isArray(srcRole.executionerTargets)) {
+      builtRole.executionerTargetIds = Object.freeze(
+        srcRole.executionerTargets.filter((t) => t && typeof t.playerId === "string").map((t) => String(t.playerId))
+      );
+    }
+    if (Array.isArray(srcRole.executionerCompletedTargetIds)) {
+      builtRole.executionerCompletedTargetIds = Object.freeze(
+        srcRole.executionerCompletedTargetIds.map(String)
+      );
+    }
+    if (typeof srcRole.executionerQuota === "number") {
+      builtRole.executionerQuota = srcRole.executionerQuota;
+    }
+    if (srcRole.instinctCard && typeof srcRole.instinctCard === "object") {
+      builtRole.instinctCardId = srcRole.instinctCard.id;
+      builtRole.instinctCardUsed = Boolean(srcRole.instinctCard.used);
+    }
+    if (srcRole.faction === "imposter" && Array.isArray(srcRole.fellowImposters)) {
+      const fellows = [];
+      for (const f of srcRole.fellowImposters) {
+        if (!f || typeof f.id !== "string") continue;
+        fellows.push(
+          Object.freeze({
+            id: String(f.id),
+            name: typeof f.name === "string" ? f.name.slice(0, 48) : "Ally",
+            isAlive: Boolean(f.isAlive)
+          })
+        );
+      }
+      builtRole.fellowImposters = Object.freeze(fellows);
+    }
+    privateRole = Object.freeze(builtRole);
+  }
+  const isImposterFaction = privateRole?.faction === "imposter";
+  const rawRead = Array.isArray(state.allowedChatChannels) ? state.allowedChatChannels : [];
+  const allowedReadSet = /* @__PURE__ */ new Set();
+  for (const ch of rawRead) {
+    if (!isValidChannel(ch)) continue;
+    if (ch === "imposter" && !isImposterFaction) continue;
+    if (ch === "ghost" && selfIsAlive) continue;
+    allowedReadSet.add(ch);
+  }
+  const allowedReadChannels = Object.freeze(Array.from(allowedReadSet));
+  const rawWrite = Array.isArray(input.allowedWriteChannels) ? input.allowedWriteChannels : [];
+  const allowedWriteSet = /* @__PURE__ */ new Set();
+  for (const ch of rawWrite) {
+    if (!isValidChannel(ch)) continue;
+    if (ch === "imposter" && (!isImposterFaction || !selfIsAlive || !state.settings?.imposterChatEnabled)) {
+      continue;
+    }
+    if (ch === "ghost" && selfIsAlive) continue;
+    if (state.pause?.isPaused) continue;
+    allowedWriteSet.add(ch);
+  }
+  const allowedWriteChannels = Object.freeze(Array.from(allowedWriteSet));
+  const chatSrc = state.chat && typeof state.chat === "object" ? state.chat : void 0;
+  const lobbyMessages = allowedReadSet.has("lobby") ? sanitizeChannelMessages(chatSrc?.lobby, "lobby", botIds) : Object.freeze([]);
+  const publicMessages = allowedReadSet.has("public") ? sanitizeChannelMessages(chatSrc?.public, "public", botIds) : Object.freeze([]);
+  const imposterMessages = allowedReadSet.has("imposter") && isImposterFaction ? sanitizeChannelMessages(chatSrc?.imposter, "imposter", botIds) : Object.freeze([]);
+  const ghostMessages = allowedReadSet.has("ghost") && !selfIsAlive ? sanitizeChannelMessages(chatSrc?.ghost, "ghost", botIds) : Object.freeze([]);
+  const privateEvents = [];
+  if (Array.isArray(state.privateEvents)) {
+    for (const ev of state.privateEvents.slice(-MAX_PRIVATE_EVENTS)) {
+      if (!ev || typeof ev.id !== "string") continue;
+      privateEvents.push(
+        Object.freeze({
+          id: String(ev.id),
+          type: ev.type,
+          message: String(ev.message ?? "").slice(0, 300),
+          nightNumber: Number(ev.nightNumber ?? 0)
+        })
+      );
+    }
+  }
+  const narratorRecent = [];
+  if (Array.isArray(state.narratorHistory)) {
+    for (const nar of state.narratorHistory.slice(-MAX_NARRATOR_HISTORY)) {
+      if (!nar || typeof nar.id !== "string") continue;
+      const lines = Array.isArray(nar.lines) ? nar.lines.filter((l) => typeof l === "string").join(" ") : "";
+      narratorRecent.push(
+        Object.freeze({
+          id: String(nar.id),
+          type: typeof nar.type === "string" ? nar.type : "system",
+          title: typeof nar.title === "string" ? nar.title.slice(0, 80) : "",
+          text: lines.slice(0, 320),
+          dayNumber: Number(nar.dayNumber ?? 0),
+          phase: nar.phase,
+          timestamp: typeof nar.timestamp === "number" && Number.isFinite(nar.timestamp) ? nar.timestamp : 0
+        })
+      );
+    }
+  }
+  let lastVoteSummary = null;
+  if (state.phase !== "VOTING" && state.voteStatus?.tallySummary) {
+    const src = state.voteStatus.tallySummary;
+    const candidateResults = [];
+    if (Array.isArray(src.candidateResults)) {
+      for (const c of src.candidateResults) {
+        if (!c || typeof c.playerId !== "string") continue;
+        candidateResults.push(
+          Object.freeze({
+            playerId: String(c.playerId),
+            playerName: typeof c.playerName === "string" ? c.playerName.slice(0, 48) : "Guest",
+            votes: Number(c.votes ?? 0),
+            isEliminated: Boolean(c.isEliminated)
+          })
+        );
+      }
+    }
+    const builtSummary = {
+      eliminatedPlayerId: typeof src.eliminatedPlayerId === "string" ? src.eliminatedPlayerId : null,
+      eliminatedPlayerName: typeof src.eliminatedPlayerName === "string" ? src.eliminatedPlayerName.slice(0, 48) : null,
+      wasTie: Boolean(src.wasTie),
+      totalVotes: Number(src.totalVotes ?? 0),
+      abstainCount: Number(src.abstainCount ?? 0),
+      candidateResults: Object.freeze(candidateResults)
+    };
+    if (typeof src.dayNumber === "number") {
+      builtSummary.dayNumber = src.dayNumber;
+    }
+    if (src.revealedFaction !== void 0) {
+      builtSummary.revealedFaction = src.revealedFaction;
+    }
+    lastVoteSummary = Object.freeze(builtSummary);
+  }
+  const winningFaction = state.phase === "GAME_OVER" && state.victory ? state.victory.winningFaction : null;
+  return Object.freeze({
+    phase: state.phase,
+    dayNumber: Number(state.dayNumber),
+    serverTime: Number(state.serverTime),
+    phaseDeadlineAt: typeof state.phaseDeadlineAt === "number" ? state.phaseDeadlineAt : null,
+    isPaused: Boolean(state.pause?.isPaused),
+    imposterChatEnabled: Boolean(state.settings?.imposterChatEnabled),
+    selfId,
+    selfName,
+    selfIsAlive,
+    selfIsBot,
+    difficulty: normalizeBotDifficulty(input.botConfig?.difficulty),
+    personality: normalizeBotPersonality(input.botConfig?.personality),
+    language: normalizeBotLanguage(input.botConfig?.language),
+    players: Object.freeze(players),
+    privateRole,
+    privateEvents: Object.freeze(privateEvents),
+    allowedReadChannels,
+    allowedWriteChannels,
+    lobbyMessages,
+    publicMessages,
+    imposterMessages,
+    ghostMessages,
+    narratorRecent,
+    lastVoteSummary,
+    winningFaction
+  });
+}
+
+// server/bots/botConversationEngine.ts
+var PERSONALITY_BEHAVIOR_TABLE = Object.freeze({
+  QUIET: Object.freeze({
+    speakChance: 0.34,
+    initiateChance: 0.16,
+    replyToHumanChance: 0.55,
+    replyToBotChance: 0.18,
+    maxMessagesPerPhase: 1,
+    minCooldownMs: 14e3,
+    minDelayMs: 4500,
+    maxDelayMs: 9e3,
+    accuseBias: 0.18,
+    defendBias: 0.55,
+    questionBias: 0.35,
+    agreeBias: 0.35,
+    votingSpeakChance: 0.12,
+    lobbyGreetChance: 0.45,
+    imposterSpeakChance: 0.35,
+    ghostSpeakChance: 0.25,
+    concise: true
+  }),
+  TALKATIVE: Object.freeze({
+    speakChance: 0.88,
+    initiateChance: 0.78,
+    replyToHumanChance: 0.9,
+    replyToBotChance: 0.58,
+    maxMessagesPerPhase: 3,
+    minCooldownMs: 6500,
+    minDelayMs: 1800,
+    maxDelayMs: 4800,
+    accuseBias: 0.42,
+    defendBias: 0.65,
+    questionBias: 0.55,
+    agreeBias: 0.6,
+    votingSpeakChance: 0.52,
+    lobbyGreetChance: 0.92,
+    imposterSpeakChance: 0.78,
+    ghostSpeakChance: 0.72,
+    concise: false
+  }),
+  SUSPICIOUS: Object.freeze({
+    speakChance: 0.74,
+    initiateChance: 0.64,
+    replyToHumanChance: 0.82,
+    replyToBotChance: 0.45,
+    maxMessagesPerPhase: 2,
+    minCooldownMs: 8500,
+    minDelayMs: 2400,
+    maxDelayMs: 6e3,
+    accuseBias: 0.78,
+    defendBias: 0.6,
+    questionBias: 0.86,
+    agreeBias: 0.2,
+    votingSpeakChance: 0.4,
+    lobbyGreetChance: 0.62,
+    imposterSpeakChance: 0.64,
+    ghostSpeakChance: 0.5,
+    concise: false
+  }),
+  DEFENSIVE: Object.freeze({
+    speakChance: 0.64,
+    initiateChance: 0.35,
+    replyToHumanChance: 0.85,
+    replyToBotChance: 0.42,
+    maxMessagesPerPhase: 2,
+    minCooldownMs: 9e3,
+    minDelayMs: 2500,
+    maxDelayMs: 6200,
+    accuseBias: 0.32,
+    defendBias: 0.95,
+    questionBias: 0.45,
+    agreeBias: 0.38,
+    votingSpeakChance: 0.34,
+    lobbyGreetChance: 0.65,
+    imposterSpeakChance: 0.55,
+    ghostSpeakChance: 0.45,
+    concise: false
+  }),
+  ANALYTICAL: Object.freeze({
+    speakChance: 0.72,
+    initiateChance: 0.58,
+    replyToHumanChance: 0.8,
+    replyToBotChance: 0.4,
+    maxMessagesPerPhase: 2,
+    minCooldownMs: 9e3,
+    minDelayMs: 3e3,
+    maxDelayMs: 6800,
+    accuseBias: 0.52,
+    defendBias: 0.62,
+    questionBias: 0.74,
+    agreeBias: 0.44,
+    votingSpeakChance: 0.32,
+    lobbyGreetChance: 0.6,
+    imposterSpeakChance: 0.72,
+    ghostSpeakChance: 0.48,
+    concise: false
+  }),
+  MANIPULATIVE: Object.freeze({
+    speakChance: 0.78,
+    initiateChance: 0.62,
+    replyToHumanChance: 0.86,
+    replyToBotChance: 0.5,
+    maxMessagesPerPhase: 2,
+    minCooldownMs: 8e3,
+    minDelayMs: 2200,
+    maxDelayMs: 5600,
+    accuseBias: 0.68,
+    defendBias: 0.82,
+    questionBias: 0.58,
+    agreeBias: 0.56,
+    votingSpeakChance: 0.42,
+    lobbyGreetChance: 0.78,
+    imposterSpeakChance: 0.82,
+    ghostSpeakChance: 0.52,
+    concise: false
+  }),
+  FRIENDLY: Object.freeze({
+    speakChance: 0.7,
+    initiateChance: 0.52,
+    replyToHumanChance: 0.88,
+    replyToBotChance: 0.48,
+    maxMessagesPerPhase: 2,
+    minCooldownMs: 8500,
+    minDelayMs: 2200,
+    maxDelayMs: 5800,
+    accuseBias: 0.25,
+    defendBias: 0.55,
+    questionBias: 0.48,
+    agreeBias: 0.82,
+    votingSpeakChance: 0.28,
+    lobbyGreetChance: 0.9,
+    imposterSpeakChance: 0.58,
+    ghostSpeakChance: 0.62,
+    concise: false
+  }),
+  UNPREDICTABLE: Object.freeze({
+    speakChance: 0.62,
+    initiateChance: 0.48,
+    replyToHumanChance: 0.74,
+    replyToBotChance: 0.44,
+    maxMessagesPerPhase: 2,
+    minCooldownMs: 8e3,
+    minDelayMs: 2e3,
+    maxDelayMs: 7500,
+    accuseBias: 0.5,
+    defendBias: 0.5,
+    questionBias: 0.55,
+    agreeBias: 0.45,
+    votingSpeakChance: 0.36,
+    lobbyGreetChance: 0.7,
+    imposterSpeakChance: 0.62,
+    ghostSpeakChance: 0.56,
+    concise: false
+  })
+});
+var ACCUSE_KEYWORDS = [
+  "sus",
+  "suspect",
+  "suspicious",
+  "imposter",
+  "vote",
+  "accuse",
+  "lying",
+  "lie",
+  "shady",
+  "weird",
+  "quiet",
+  "blame",
+  "duda",
+  "kaduda",
+  "impostor",
+  "boto",
+  "iboto",
+  "sinungaling",
+  "bintang",
+  "kakaiba",
+  "tahimik",
+  "sino ba",
+  "ikaw",
+  "siya"
+];
+var DEFEND_KEYWORDS = [
+  "trust",
+  "innocent",
+  "clean",
+  "safe",
+  "clear",
+  "not me",
+  "defend",
+  "tiwala",
+  "inosente",
+  "malinis",
+  "ligtas",
+  "hindi ako"
+];
+var GREETING_KEYWORDS = [
+  "hi",
+  "hello",
+  "hey",
+  "good evening",
+  "good night",
+  "welcome",
+  "ready",
+  "yo",
+  "sup",
+  "kumusta",
+  "kamusta",
+  "magandang gabi",
+  "uy",
+  "handa"
+];
+function containsAnyKeyword(lower, keywords) {
+  for (const kw of keywords) {
+    if (kw.length <= 3) {
+      const re = new RegExp(`\\b${kw}\\b`, "i");
+      if (re.test(lower)) return true;
+    } else if (lower.includes(kw)) {
+      return true;
+    }
+  }
+  return false;
+}
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function mentionsPlayerName(text, playerName) {
+  const trimmed = playerName.trim();
+  if (!trimmed) return false;
+  const re = new RegExp(`\\b${escapeRegExp(trimmed)}\\b`, "i");
+  return re.test(text);
+}
+function extractLegitimateEvidence(obs) {
+  const scores = {};
+  const ownSuspects = /* @__PURE__ */ new Set();
+  const ownCleared = /* @__PURE__ */ new Set();
+  const otherPlayers = obs.players.filter((p) => p.id !== obs.selfId);
+  const bump = (id, delta) => {
+    scores[id] = (scores[id] ?? 0) + delta;
+  };
+  for (const ev of obs.privateEvents) {
+    const msg = ev.message;
+    for (const p of otherPlayers) {
+      if (!mentionsPlayerName(msg, p.name)) continue;
+      if (ev.type === "investigation") {
+        if (msg.includes("belongs to the Imposter faction") || msg.includes("appears suspicious")) {
+          ownSuspects.add(p.id);
+          bump(p.id, 4);
+        } else if (msg.includes("does not belong to the Imposter faction") || msg.includes("appears clean")) {
+          ownCleared.add(p.id);
+          bump(p.id, -3.5);
+        }
+      } else if (ev.type === "tracking") {
+        if (msg.includes("left their room")) {
+          bump(p.id, 0.9);
+        } else if (msg.includes("remained inside")) {
+          bump(p.id, -0.4);
+        }
+      }
+    }
+  }
+  if (obs.lastVoteSummary) {
+    for (const c of obs.lastVoteSummary.candidateResults) {
+      if (c.playerId === obs.selfId) continue;
+      const target = obs.players.find((p) => p.id === c.playerId);
+      if (target?.isAlive && c.votes > 0) {
+        bump(c.playerId, Math.min(1.5, c.votes * 0.45));
+      }
+    }
+  }
+  let accusedSelfByMessageId = null;
+  let lastMentionedPlayerId = null;
+  for (const msg of obs.publicMessages) {
+    if (msg.senderId === obs.selfId) continue;
+    const lower = msg.body.toLowerCase();
+    const isAccuse = containsAnyKeyword(lower, ACCUSE_KEYWORDS);
+    const isDefend = containsAnyKeyword(lower, DEFEND_KEYWORDS);
+    if (mentionsPlayerName(msg.body, obs.selfName) && isAccuse) {
+      accusedSelfByMessageId = msg.id;
+    }
+    for (const p of otherPlayers) {
+      if (!p.isAlive) continue;
+      if (mentionsPlayerName(msg.body, p.name)) {
+        lastMentionedPlayerId = p.id;
+        if (isAccuse) bump(p.id, msg.isSenderBot ? 0.35 : 0.75);
+        else if (isDefend) bump(p.id, msg.isSenderBot ? -0.25 : -0.5);
+      }
+    }
+  }
+  for (const p of obs.players) {
+    if (!p.isAlive || p.id === obs.selfId) {
+      delete scores[p.id];
+    }
+  }
+  return Object.freeze({
+    suspicionByPlayerId: Object.freeze(scores),
+    ownSuspectIds: Object.freeze(Array.from(ownSuspects)),
+    ownClearedIds: Object.freeze(Array.from(ownCleared)),
+    accusedSelfByMessageId,
+    lastMentionedPlayerId
+  });
+}
+var TEMPLATES = {
+  greeting: {
+    ENGLISH: [
+      "Good evening, everyone.",
+      "Evening, guests. Ready whenever the host is.",
+      "Glad to be here tonight. Should be an interesting gathering.",
+      "Hello everyone \u2014 who else is excited to start?",
+      "Hey all. Let us see how long we can trust each other tonight."
+    ],
+    FILIPINO: [
+      "Magandang gabi sa lahat.",
+      "Uy, kumusta kayong lahat? Handa na ba tayo?",
+      "Nandito na ako. Exciting itong gabi natin.",
+      "Hello sa lahat! Ready na ako pag nag-start si host.",
+      "Magandang gabi, sana maganda ang laban natin mamaya."
+    ]
+  },
+  lobby_reply: {
+    ENGLISH: [
+      "Hey {sender}! Ready when you are.",
+      "Good evening, {sender}. Looking forward to this match.",
+      "Hi {sender}, hope you are ready for some chaos.",
+      "Hey {sender}! Let us get a few more guests in.",
+      "Hello {sender}. Always nice to see a familiar face."
+    ],
+    FILIPINO: [
+      "Uy {sender}! Handa na rin ako.",
+      "Magandang gabi, {sender}. Ready na ba?",
+      "Hi {sender}! Exciting ito mamaya.",
+      "Kumusta, {sender}! Simulan na natin pag kumpleto na.",
+      "Hello {sender}, sana masaya ang round na ito."
+    ]
+  },
+  lobby_chatter: {
+    ENGLISH: [
+      "The manor feels unusually quiet before we begin.",
+      "Anyone else hoping for an easy first night?",
+      "Once the doors close, nobody is really safe.",
+      "Remember to pay attention to who gets defensive early."
+    ],
+    FILIPINO: [
+      "Parang ang tahimik ng mansyon bago tayo magsimula.",
+      "Sana naman maayos ang unang gabi natin.",
+      "Pag nagsimula na, maging mapanuri tayo sa usapan.",
+      "Tandaan niyo kung sino ang masyadong mabilis magbintang."
+    ]
+  },
+  discussion_open: {
+    ENGLISH: [
+      "Alright, what stood out to everyone from last night?",
+      "Let us compare notes calmly before jumping to conclusions.",
+      "Anyone notice something unusual before we vote?",
+      "Quiet room so far. Somebody has to start talking.",
+      "So where should we begin looking today?"
+    ],
+    FILIPINO: [
+      "Sige, ano ang napansin ninyo mula kagabi?",
+      "Pag-usapan muna natin nang maayos bago tayo magboto.",
+      "May nakapansin ba ng kakaiba bago ang botohan?",
+      "Ang tahimik natin ngayon. Sino ang gustong mauna?",
+      "Saan tayo magsisimulang mag-usisa ngayon?"
+    ]
+  },
+  discussion_question: {
+    ENGLISH: [
+      "{target}, what are your thoughts so far?",
+      "Has anyone noticed {target} being a bit cautious today?",
+      "{target}, who feels most trustworthy to you right now?",
+      "I am curious \u2014 {target}, who are you leaning toward?",
+      "What is everyone reading from {target} right now?"
+    ],
+    FILIPINO: [
+      "{target}, ano ang masasabi mo sa nangyari?",
+      "Napansin niyo rin ba na parang tahimik si {target}?",
+      "{target}, sino ang pinagkakatiwalaan mo sa ngayon?",
+      "Tanong lang, {target} \u2014 sino ang binabantayan mo?",
+      "Ano ang pakiramdam ninyo tungkol kay {target}?"
+    ]
+  },
+  discussion_accuse: {
+    ENGLISH: [
+      "Something feels off about {target} to me.",
+      "I cannot fully trust {target} right now. Anyone else seeing it?",
+      "If I had to pick a suspect today, {target} is near the top.",
+      "{target} is standing out for the wrong reasons.",
+      "I am keeping a close eye on {target} this round."
+    ],
+    FILIPINO: [
+      "Parang may mali sa kilos ni {target}, hindi ko maipaliwanag.",
+      "Hindi pa ako kampante kay {target} ngayon. Kayo ba?",
+      "Kung pipili ako ng babantayan ngayon, si {target} muna.",
+      "May kakaiba kay {target} sa usapang ito.",
+      "Binabantayan ko nang maigi si {target} sa round na ito."
+    ]
+  },
+  discussion_defend: {
+    ENGLISH: [
+      "Hold on \u2014 why point at me already? I am trying to solve this too.",
+      "Wait, I have nothing to hide. Let us check the actual facts first.",
+      "Easy now, blaming me without proof helps nobody.",
+      "If you vote me out on a hunch, you will regret it tomorrow.",
+      "I am not the threat here. Look closer at who is pushing fast votes."
+    ],
+    FILIPINO: [
+      "Teka lang, bakit ako agad? Sinusubukan ko lang din alamin ang totoo.",
+      "Wala akong tinatago. Tignan muna natin ang tunay na nangyari.",
+      "Dahan-dahan lang \u2014 hindi nakakatulong ang bintang na walang basehan.",
+      "Kung ako ang tatanggalin ninyo ngayon, sayang ang boto natin.",
+      "Hindi ako ang kalaban dito. Pansinin niyo kung sino ang nagmamadali."
+    ]
+  },
+  discussion_agree: {
+    ENGLISH: [
+      "I actually agree with {sender} on that.",
+      "Fair point, {sender}. That is worth checking.",
+      "Yeah, {sender} makes a solid point here.",
+      "I was thinking the same thing as {sender}.",
+      "That lines up with what I noticed too, {sender}."
+    ],
+    FILIPINO: [
+      "Sang-ayon ako sa sinabi ni {sender}.",
+      "May punto si {sender} doon. Dapat nating tignan iyan.",
+      "Oo, tama ang obserbasyon ni {sender}.",
+      "Ganoon din ang iniisip ko katulad ni {sender}.",
+      "Tumutugma iyan sa napansin ko rin, {sender}."
+    ]
+  },
+  discussion_disagree: {
+    ENGLISH: [
+      "Not sure I buy that yet, {sender}.",
+      "Let us slow down, {sender} \u2014 we do not have enough proof yet.",
+      "I read that differently than you do, {sender}.",
+      "Wait, {sender}, why are you so sure about that?",
+      "I am hesitant to jump on that theory yet, {sender}."
+    ],
+    FILIPINO: [
+      "Hindi pa ako kumbinsido diyan, {sender}.",
+      "Sandali lang, {sender} \u2014 kulang pa tayo sa ebidensya.",
+      "Iba ang pagkakabasa ko sa nangyari, {sender}.",
+      "Teka, {sender}, bakit ganoon ka kasigurado?",
+      "Medyo alangan pa ako sa hinalang iyan, {sender}."
+    ]
+  },
+  discussion_evidence: {
+    ENGLISH: [
+      "My gut says we should watch {target} closely after last night.",
+      "Looking at what happened so far, {target} deserves a closer look.",
+      "I cannot prove it completely yet, but {target} worries me.",
+      "Before we rush, think carefully about the clues around {target}.",
+      "We still lack full certainty, though {target} looks risky to ignore."
+    ],
+    FILIPINO: [
+      "May kutob ako na dapat nating bantayan si {target} pagkatapos kagabi.",
+      "Sa mga nangyari ngayon, karapat-dapat tignan nang maigi si {target}.",
+      "Hindi pa ako 100% sigurado, pero nakakabahala si {target}.",
+      "Bago tayo magmadali, pag-isipan natin ang mga pahiwatig kay {target}.",
+      "Wala pang buong katiyakan, pero delikadong balewalain si {target}."
+    ]
+  },
+  discussion_elimination: {
+    ENGLISH: [
+      "Losing {eliminated} hurts. We need to be sharper today.",
+      "So {eliminated} is gone. Who pushed hardest before that happened?",
+      "I did not expect {eliminated} to fall so soon.",
+      "Think about how {eliminated} was acting before they were eliminated.",
+      "That loss changes the math. Let us not waste this day."
+    ],
+    FILIPINO: [
+      "Sayang si {eliminated}. Kailangan nating maging mas maingat ngayon.",
+      "Wala na si {eliminated}. Sino ang pinakamaingay bago mangyari iyon?",
+      "Hindi ko inasahan na agad mawawala si {eliminated}.",
+      "Balikan natin kung sino ang nakapaligid kay {eliminated} dati.",
+      "Malaking kawalan ito. Huwag natin sayangin ang araw na ito."
+    ]
+  },
+  discussion_reply: {
+    ENGLISH: [
+      "I hear you, {sender}. We should keep our options open.",
+      "Good question, {sender}. I am still weighing everyone carefully.",
+      "Maybe, {sender}, though we should hear from the quiet guests too.",
+      "That is worth thinking about, {sender}. Let us see who else speaks up.",
+      "Hard to say for certain yet, {sender}."
+    ],
+    FILIPINO: [
+      "Naiintindihan kita, {sender}. Bukas pa ang lahat ng posibilidad.",
+      "Magandang tanong, {sender}. Pinag-aaralan ko pa ang lahat.",
+      "Siguro, {sender}, pero pakinggan din natin ang mga tahimik.",
+      "Dapat nating pag-isipan iyan, {sender}. Hintayin natin ang iba.",
+      "Mahirap pang siguraduhin sa ngayon, {sender}."
+    ]
+  },
+  voting_note: {
+    ENGLISH: [
+      "Time to decide. Go with your best judgment.",
+      "I have mixed feelings, let us hope we get this right.",
+      "Think carefully before locking your choice.",
+      "Not an easy round at all.",
+      "Good luck, everyone. Let us see how this plays out."
+    ],
+    FILIPINO: [
+      "Oras na para magdesisyon. Piliin niyo ang pinakamabuti.",
+      "Medyo alanganin ang round na ito, sana tama tayo.",
+      "Pag-isipan nang mabuti bago magpasa ng boto.",
+      "Hindi madali ang desisyong ito.",
+      "Good luck sa lahat. Tignan natin ang kalalabasan."
+    ]
+  },
+  imposter_plan: {
+    ENGLISH: [
+      "Stay calm in public. {target} could be a solid pressure pick.",
+      "Do not push the same person too hard together \u2014 keep it natural.",
+      "Maybe we watch {target} for tonight and keep our votes spread.",
+      "We should avoid defending each other openly next day.",
+      "Let the guests argue among themselves. {target} is an easy target."
+    ],
+    FILIPINO: [
+      "Kalma lang sa public. Puwedeng si {target} ang bantayan natin.",
+      "Huwag tayong sabay-sabay magbintang para hindi halata.",
+      "Tignan natin si {target} mamayang gabi at hatiin ang usapan.",
+      "Iwasan nating halatang magkampihan sa harap nila bukas.",
+      "Hayaan natin silang magtalo. Maayos na target si {target}."
+    ]
+  },
+  imposter_reply: {
+    ENGLISH: [
+      "Got it, {sender}. I will play along carefully.",
+      "Agreed, {sender}. Keep blending in with the discussion.",
+      "Makes sense, {sender}. Let us keep suspicion elsewhere.",
+      "Sounds good, {sender}. I will stay subtle."
+    ],
+    FILIPINO: [
+      "Sige, {sender}. Sasabay lang ako nang maingat.",
+      "Tama iyan, {sender}. Huwag tayong magpahalatang magkasama.",
+      "Magandang plano, {sender}. Ililihis natin ang hinala.",
+      "Copy, {sender}. Low profile lang muna tayo."
+    ]
+  },
+  ghost_comment: {
+    ENGLISH: [
+      "Well, that ended quickly for me. Good luck to the living.",
+      "Watching from the shadows now. Wonder who actually called that.",
+      "I really thought I was safe for another night.",
+      "This seat is a lot quieter on the other side."
+    ],
+    FILIPINO: [
+      "Ayun, natanggal na rin ako. Good luck na lang sa mga buhay.",
+      "Manonood na lang ako mula dito. Sino kaya talaga ang gumawa noon?",
+      "Akala ko tatagal pa ako ng isa pang gabi.",
+      "Ang tahimik pala dito sa kabila."
+    ]
+  },
+  ghost_reply: {
+    ENGLISH: [
+      "Same here, {sender}. Watching closely now.",
+      "Haha, right {sender}? Things look very different from out here.",
+      "Tough break, {sender}. Let us see if the guests figure it out."
+    ],
+    FILIPINO: [
+      "Ako rin, {sender}. Manood na lang tayo.",
+      "Totoo iyan, {sender}! Iba pala ang tingin pag wala na sa laro.",
+      "Sayang, {sender}. Sana mahuli nila ang totoo."
+    ]
+  },
+  gameover_win: {
+    ENGLISH: [
+      "Good game, everyone! That worked out cleanly.",
+      "What a finish! Well played by everyone.",
+      "Glad we pulled that off. Great match!"
+    ],
+    FILIPINO: [
+      "Magandang laban, everyone! Nanalo rin sa wakas.",
+      "Ang ganda ng ending! Galing ng laro ng lahat.",
+      "GG sa lahat! Masayang laban ito."
+    ]
+  },
+  gameover_loss: {
+    ENGLISH: [
+      "Good game! You all got us fair and square.",
+      "Well played, everyone. I did not see that ending coming.",
+      "GG! Next round will be different."
+    ],
+    FILIPINO: [
+      "GG sa lahat! Nahuli ninyo kami doon.",
+      "Magaling ang laro ninyo! Hindi ko inasahan iyon.",
+      "Magandang laban! Bawi ako sa susunod."
+    ]
+  },
+  gameover_tie: {
+    ENGLISH: [
+      "Good game, everyone \u2014 wild ending!",
+      "What a strange finish. Well played all."
+    ],
+    FILIPINO: [
+      "GG sa lahat \u2014 kakaiba ang ending na iyon!",
+      "Magandang laban pa rin, everyone."
+    ]
+  }
+};
+var QUIET_SHORT_OVERRIDES = {
+  greeting: {
+    ENGLISH: ["Evening.", "Hello.", "Ready."],
+    FILIPINO: ["Magandang gabi.", "Hello.", "Ready na."]
+  },
+  lobby_reply: {
+    ENGLISH: ["Hey {sender}.", "Hi {sender}.", "Ready, {sender}."],
+    FILIPINO: ["Uy {sender}.", "Hi {sender}.", "Handa na, {sender}."]
+  },
+  discussion_open: {
+    ENGLISH: ["Any leads?", "Listening.", "Who seems off?"],
+    FILIPINO: ["May clue ba?", "Nakikinig lang.", "Sino kaduda-duda?"]
+  },
+  discussion_question: {
+    ENGLISH: ["{target}?", "Thoughts, {target}?"],
+    FILIPINO: ["{target}?", "Ikaw, {target}?"]
+  },
+  discussion_accuse: {
+    ENGLISH: ["{target} feels off.", "Watching {target}."],
+    FILIPINO: ["Si {target} muna.", "Bantay kay {target}."]
+  },
+  discussion_defend: {
+    ENGLISH: ["Not me.", "Check facts first."],
+    FILIPINO: ["Hindi ako.", "Check muna facts."]
+  },
+  discussion_agree: {
+    ENGLISH: ["Agreed, {sender}.", "Fair point."],
+    FILIPINO: ["Tama, {sender}.", "Sang-ayon."]
+  },
+  discussion_disagree: {
+    ENGLISH: ["Not sure, {sender}.", "Too early."],
+    FILIPINO: ["Hindi sure, {sender}.", "Maaga pa."]
+  },
+  discussion_evidence: {
+    ENGLISH: ["Watch {target}.", "Not sold on {target}."],
+    FILIPINO: ["Bantayan si {target}.", "Alangan kay {target}."]
+  },
+  voting_note: {
+    ENGLISH: ["Tough vote.", "Choose wisely."],
+    FILIPINO: ["Mahirap ito.", "Mag-ingat sa boto."]
+  },
+  ghost_comment: {
+    ENGLISH: ["Good luck.", "Watching now."],
+    FILIPINO: ["Good luck.", "Nood na lang."]
+  }
+};
+var PERSONALITY_FLAVOR = {
+  SUSPICIOUS: {
+    discussion_open: {
+      ENGLISH: [
+        "Who changed their story already? Speak up.",
+        "Something about how quiet this group is feels wrong."
+      ],
+      FILIPINO: [
+        "Sino ang biglang nagbago ng kuwento? Magsalita kayo.",
+        "Nakakapagtaka kung bakit ang tahimik ng iba ngayon."
+      ]
+    },
+    discussion_accuse: {
+      ENGLISH: [
+        "I do not trust {target} at all right now. Too convenient.",
+        "Stop ignoring {target} \u2014 check how they reacted earlier."
+      ],
+      FILIPINO: [
+        "Hindi talaga ako nagtitiwala kay {target} ngayon.",
+        "Huwag ninyong palampasin si {target} \u2014 ang bilis umiwas."
+      ]
+    }
+  },
+  ANALYTICAL: {
+    discussion_open: {
+      ENGLISH: [
+        "Let us line up the timeline and see who actually stayed consistent.",
+        "Before accusing anyone, let us review the public facts we have."
+      ],
+      FILIPINO: [
+        "Ihanay muna natin ang mga pangyayari at tignan kung sino ang consistent.",
+        "Bago magbintang, balikan natin ang mga publikong detalye."
+      ]
+    },
+    discussion_evidence: {
+      ENGLISH: [
+        "The public pattern puts {target} high on my list, though I want confirmation.",
+        "Logically, {target} deserves scrutiny based on what we have seen so far."
+      ],
+      FILIPINO: [
+        "Base sa pattern ng mga nangyari, dapat usisain si {target}, kahit wala pang katiyakan.",
+        "Kung susuriin natin nang lohikal, kailangang bantayan si {target}."
+      ]
+    }
+  },
+  MANIPULATIVE: {
+    discussion_accuse: {
+      ENGLISH: [
+        "Do not take this personally, {target}, but everyone else is thinking it too.",
+        "I would rather be wrong now than let {target} steer us off course."
+      ],
+      FILIPINO: [
+        "Walang personalan, {target}, pero halatang marami ang nagtataka sa iyo.",
+        "Mas mabuting usisain na si {target} kaysa huli na ang lahat."
+      ]
+    },
+    discussion_defend: {
+      ENGLISH: [
+        "Think carefully \u2014 pointing at me only helps whoever actually struck last night.",
+        "Funny how quickly focus lands on me instead of the quiet ones."
+      ],
+      FILIPINO: [
+        "Mag-isip kayo \u2014 kung ako ang pag-iinitan ninyo, sino ang nakikinabang?",
+        "Nakakatawa na ako agad ang pinupuntirya imbes na ang mga tahimik."
+      ]
+    }
+  },
+  FRIENDLY: {
+    discussion_open: {
+      ENGLISH: [
+        "Hey everyone, no stress \u2014 let us share what we noticed and work together.",
+        "Hope we can figure this out as a team today!"
+      ],
+      FILIPINO: [
+        "Kalma lang tayo lahat \u2014 magtulungan tayong alamin ang totoo.",
+        "Sana magkaintindihan tayo ngayon bilang grupo!"
+      ]
+    },
+    discussion_agree: {
+      ENGLISH: [
+        "Totally agree with you, {sender}! Appreciate you speaking up.",
+        "Good catch, {sender} \u2014 thanks for pointing that out."
+      ],
+      FILIPINO: [
+        "Oo nga, {sender}! Salamat sa pagsabi niyan.",
+        "Ganda ng punto mo, {sender}. Magtulungan tayo."
+      ]
+    }
+  },
+  DEFENSIVE: {
+    discussion_defend: {
+      ENGLISH: [
+        "I have been completely upfront with everyone. Please double-check before blaming me.",
+        "That accusation feels unfair \u2014 I am doing my best to help the group."
+      ],
+      FILIPINO: [
+        "Naging tapat naman ako sa usapan. Suriin muna ninyo bago ako pagbintangan.",
+        "Hindi makatarungan ang bintang na iyan \u2014 tumutulong lang ako dito."
+      ]
+    }
+  }
+};
+function drawIndex2(rngState, length) {
+  if (length <= 1) {
+    const step2 = nextRng(rngState);
+    return { index: 0, nextRngState: step2.nextState };
+  }
+  const step = nextRng(rngState);
+  return {
+    index: Math.floor(step.value * length) % length,
+    nextRngState: step.nextState
+  };
+}
+function drawDelayMs(rngState, minMs, maxMs) {
+  const step = nextRng(rngState);
+  const span = Math.max(0, maxMs - minMs);
+  return {
+    delayMs: minMs + Math.floor(step.value * (span + 1)),
+    nextRngState: step.nextState
+  };
+}
+function formatTemplate(template, vars) {
+  return template.replaceAll("{sender}", vars.sender ?? "").replaceAll("{target}", vars.target ?? "").replaceAll("{eliminated}", vars.eliminated ?? "").replace(/\s+/g, " ").trim();
+}
+function pickTemplate(category, personality, language, vars, recentOwnBodies, rngState) {
+  const quietList = personality === "QUIET" ? QUIET_SHORT_OVERRIDES[category]?.[language] : void 0;
+  const flavorList = PERSONALITY_FLAVOR[personality]?.[category]?.[language];
+  const baseList = TEMPLATES[category][language];
+  const pool = quietList && quietList.length > 0 ? quietList : flavorList && flavorList.length > 0 ? [...flavorList, ...baseList] : [...baseList];
+  if (pool.length === 0) {
+    return { body: null, nextRngState: rngState };
+  }
+  const recentSet = new Set(recentOwnBodies.map((s) => s.trim().toLowerCase()));
+  const rendered = pool.map((t) => formatTemplate(t, vars)).filter((s) => s.length > 0 && s.length <= 360);
+  const fresh = rendered.filter((s) => !recentSet.has(s.toLowerCase()));
+  if (fresh.length === 0) {
+    return { body: null, nextRngState: rngState };
+  }
+  const pick = drawIndex2(rngState, fresh.length);
+  return { body: fresh[pick.index] ?? null, nextRngState: pick.nextRngState };
+}
+function pickTargetPlayer(obs, evidence, options, rngState) {
+  const livingOthers = obs.players.filter((p) => p.isAlive && p.id !== obs.selfId);
+  if (livingOthers.length === 0) {
+    return { player: null, nextRngState: rngState };
+  }
+  const filtered = options.avoidIds ? livingOthers.filter((p) => !options.avoidIds.has(p.id)) : livingOthers;
+  const pool = filtered.length > 0 ? filtered : livingOthers;
+  if (options.preferHighSuspicion) {
+    const scored = [...pool].sort(
+      (a, b) => (evidence.suspicionByPlayerId[b.id] ?? 0) - (evidence.suspicionByPlayerId[a.id] ?? 0)
+    );
+    if ((evidence.suspicionByPlayerId[scored[0].id] ?? 0) > 0) {
+      const topScore = evidence.suspicionByPlayerId[scored[0].id] ?? 0;
+      const ties = scored.filter(
+        (p) => (evidence.suspicionByPlayerId[p.id] ?? 0) >= topScore - 0.1
+      );
+      const pick2 = drawIndex2(rngState, ties.length);
+      return { player: ties[pick2.index] ?? ties[0], nextRngState: pick2.nextRngState };
+    }
+  }
+  const pick = drawIndex2(rngState, pool.length);
+  return { player: pool[pick.index] ?? null, nextRngState: pick.nextRngState };
+}
+function getLatestOtherMessage(messages, selfId, lastRepliedMessageId) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.isSystem || msg.senderId === selfId) continue;
+    if (lastRepliedMessageId && msg.id === lastRepliedMessageId) return null;
+    return msg;
+  }
+  return null;
+}
+function sanitizeOutgoingMessage(body, channel, obs) {
+  const trimmed = body.trim().slice(0, 400);
+  if (!trimmed) return null;
+  if (channel !== "imposter" && obs.phase !== "GAME_OVER") {
+    const lower = trimmed.toLowerCase();
+    if (lower.includes("fellow imposter") || lower.includes("i am the assassin") || lower.includes("i am an imposter") || lower.includes("ako ang assassin") || lower.includes("ako ang impostor")) {
+      return null;
+    }
+  }
+  return trimmed;
+}
+function decideBotConversation(obs, memory, rngState, now, maxBotChainLength = 2) {
+  let state = rngState;
+  if (!obs || !obs.selfIsBot || obs.isPaused || obs.allowedWriteChannels.length === 0) {
+    return { kind: "remain_silent", reason: "not_eligible_or_paused", nextRngState: state };
+  }
+  const params = PERSONALITY_BEHAVIOR_TABLE[obs.personality];
+  if (memory.messagesThisPhase >= params.maxMessagesPerPhase) {
+    return { kind: "remain_silent", reason: "phase_bot_cap_reached", nextRngState: state };
+  }
+  if (memory.lastSpokeAt !== null && now - memory.lastSpokeAt < params.minCooldownMs) {
+    const waitMs = Math.max(500, params.minCooldownMs - (now - memory.lastSpokeAt));
+    return { kind: "wait", waitMs, reason: "cooldown_active", nextRngState: state };
+  }
+  if (obs.phaseDeadlineAt !== null && now >= obs.phaseDeadlineAt - 1500) {
+    return { kind: "remain_silent", reason: "deadline_near", nextRngState: state };
+  }
+  const canWrite = (ch) => obs.allowedWriteChannels.includes(ch);
+  const evidence = extractLegitimateEvidence(obs);
+  const finalize = (channel, category, vars, extra) => {
+    if (!canWrite(channel)) {
+      return { kind: "remain_silent", reason: "channel_unauthorized", nextRngState: state };
+    }
+    const picked = pickTemplate(
+      category,
+      obs.personality,
+      obs.language,
+      vars,
+      memory.recentOwnBodies,
+      state
+    );
+    state = picked.nextRngState;
+    if (!picked.body) {
+      return { kind: "remain_silent", reason: "no_non_repeating_template", nextRngState: state };
+    }
+    const safeBody = sanitizeOutgoingMessage(picked.body, channel, obs);
+    if (!safeBody) {
+      return { kind: "remain_silent", reason: "safety_guard_blocked", nextRngState: state };
+    }
+    const delay = drawDelayMs(state, params.minDelayMs, params.maxDelayMs);
+    state = delay.nextRngState;
+    return {
+      kind: "speak",
+      channel,
+      body: safeBody,
+      category,
+      ...extra?.targetPlayerId ? { targetPlayerId: extra.targetPlayerId } : {},
+      ...extra?.replyToMessageId ? { replyToMessageId: extra.replyToMessageId } : {},
+      delayMs: delay.delayMs,
+      nextRngState: state
+    };
+  };
+  if (obs.phase === "LOBBY" && canWrite("lobby")) {
+    const latest = getLatestOtherMessage(obs.lobbyMessages, obs.selfId, memory.lastRepliedMessageId);
+    if (latest) {
+      if (latest.isSenderBot && memory.botChainLength >= maxBotChainLength) {
+        return { kind: "remain_silent", reason: "bot_chain_capped", nextRngState: state };
+      }
+      const lower = latest.body.toLowerCase();
+      const isGreeting = containsAnyKeyword(lower, GREETING_KEYWORDS);
+      const replyProb = latest.isSenderBot ? params.replyToBotChance * 0.45 : isGreeting ? params.replyToHumanChance : params.replyToHumanChance * 0.5;
+      const roll = nextRng(state);
+      state = roll.nextState;
+      if (roll.value < replyProb) {
+        return finalize(
+          "lobby",
+          "lobby_reply",
+          { sender: latest.senderName },
+          { replyToMessageId: latest.id }
+        );
+      }
+    }
+    if (memory.messagesThisPhase === 0) {
+      const greetRoll = nextRng(state);
+      state = greetRoll.nextState;
+      if (greetRoll.value < params.lobbyGreetChance) {
+        const useChatter = memory.phaseMessagesTotal >= 2;
+        if (useChatter) {
+          const chatterRoll = nextRng(state);
+          state = chatterRoll.nextState;
+          if (chatterRoll.value < 0.35) {
+            return finalize("lobby", "lobby_chatter", {});
+          }
+        }
+        return finalize("lobby", "greeting", {});
+      }
+    }
+    return { kind: "remain_silent", reason: "lobby_quiet_roll", nextRngState: state };
+  }
+  if (obs.phase === "GAME_OVER" && canWrite("public")) {
+    if (memory.messagesThisPhase >= 1) {
+      return { kind: "remain_silent", reason: "gameover_already_spoke", nextRngState: state };
+    }
+    const roll = nextRng(state);
+    state = roll.nextState;
+    if (roll.value > Math.max(0.35, params.speakChance)) {
+      return { kind: "remain_silent", reason: "gameover_silent_roll", nextRngState: state };
+    }
+    const ownFaction = obs.privateRole?.faction;
+    if (!obs.winningFaction || obs.winningFaction === "none") {
+      return finalize("public", "gameover_tie", {});
+    }
+    if (ownFaction && obs.winningFaction === ownFaction) {
+      return finalize("public", "gameover_win", {});
+    }
+    return finalize("public", "gameover_loss", {});
+  }
+  if (!obs.selfIsAlive && canWrite("ghost")) {
+    const latestGhost = getLatestOtherMessage(
+      obs.ghostMessages,
+      obs.selfId,
+      memory.lastRepliedMessageId
+    );
+    if (latestGhost) {
+      if (latestGhost.isSenderBot && memory.botChainLength >= maxBotChainLength) {
+        return { kind: "remain_silent", reason: "bot_chain_capped", nextRngState: state };
+      }
+      const replyRoll = nextRng(state);
+      state = replyRoll.nextState;
+      if (replyRoll.value < params.ghostSpeakChance * 0.8) {
+        return finalize(
+          "ghost",
+          "ghost_reply",
+          { sender: latestGhost.senderName },
+          { replyToMessageId: latestGhost.id }
+        );
+      }
+    }
+    const speakRoll = nextRng(state);
+    state = speakRoll.nextState;
+    if (memory.messagesThisPhase === 0 && speakRoll.value < params.ghostSpeakChance) {
+      return finalize("ghost", "ghost_comment", {});
+    }
+    return { kind: "remain_silent", reason: "ghost_quiet_roll", nextRngState: state };
+  }
+  if (obs.selfIsAlive && obs.privateRole?.faction === "imposter" && canWrite("imposter") && (obs.phase === "NIGHT_INTRO" || obs.phase === "NIGHT_ACTIONS" || obs.phase === "MORNING_ANNOUNCEMENT")) {
+    const avoid = /* @__PURE__ */ new Set([obs.selfId]);
+    for (const f of obs.privateRole.fellowImposters ?? []) {
+      avoid.add(f.id);
+    }
+    const latestImp = getLatestOtherMessage(
+      obs.imposterMessages,
+      obs.selfId,
+      memory.lastRepliedMessageId
+    );
+    if (latestImp) {
+      if (latestImp.isSenderBot && memory.botChainLength >= maxBotChainLength) {
+        return { kind: "remain_silent", reason: "bot_chain_capped", nextRngState: state };
+      }
+      const roll = nextRng(state);
+      state = roll.nextState;
+      if (roll.value < params.imposterSpeakChance * 0.85) {
+        return finalize(
+          "imposter",
+          "imposter_reply",
+          { sender: latestImp.senderName },
+          { replyToMessageId: latestImp.id }
+        );
+      }
+    }
+    const impRoll = nextRng(state);
+    state = impRoll.nextState;
+    if (memory.messagesThisPhase === 0 && impRoll.value < params.imposterSpeakChance) {
+      const targetPick = pickTargetPlayer(obs, evidence, { avoidIds: avoid }, state);
+      state = targetPick.nextRngState;
+      if (targetPick.player) {
+        return finalize(
+          "imposter",
+          "imposter_plan",
+          { target: targetPick.player.name },
+          { targetPlayerId: targetPick.player.id }
+        );
+      }
+    }
+    return { kind: "remain_silent", reason: "imposter_quiet_roll", nextRngState: state };
+  }
+  if (obs.phase === "VOTING" && canWrite("public")) {
+    if (memory.messagesThisPhase >= 1) {
+      return { kind: "remain_silent", reason: "voting_already_spoke", nextRngState: state };
+    }
+    const roll = nextRng(state);
+    state = roll.nextState;
+    if (roll.value < params.votingSpeakChance) {
+      return finalize("public", "voting_note", {});
+    }
+    return { kind: "remain_silent", reason: "voting_silent_roll", nextRngState: state };
+  }
+  if (obs.phase === "DISCUSSION" && canWrite("public")) {
+    const knownFellows = /* @__PURE__ */ new Set();
+    if (obs.privateRole?.faction === "imposter") {
+      for (const f of obs.privateRole.fellowImposters ?? []) {
+        knownFellows.add(f.id);
+      }
+    }
+    if (evidence.accusedSelfByMessageId && evidence.accusedSelfByMessageId !== memory.lastRepliedMessageId) {
+      const accuserMsg = obs.publicMessages.find((m) => m.id === evidence.accusedSelfByMessageId);
+      if (accuserMsg && (!accuserMsg.isSenderBot || memory.botChainLength < maxBotChainLength)) {
+        const defRoll = nextRng(state);
+        state = defRoll.nextState;
+        if (defRoll.value < params.defendBias) {
+          return finalize(
+            "public",
+            "discussion_defend",
+            { sender: accuserMsg.senderName },
+            { replyToMessageId: accuserMsg.id }
+          );
+        }
+      }
+    }
+    const latestPub = getLatestOtherMessage(
+      obs.publicMessages,
+      obs.selfId,
+      memory.lastRepliedMessageId
+    );
+    if (latestPub) {
+      if (latestPub.isSenderBot && memory.botChainLength >= maxBotChainLength) {
+        return { kind: "remain_silent", reason: "bot_chain_capped", nextRngState: state };
+      }
+      const replyProb = latestPub.isSenderBot ? params.replyToBotChance : params.replyToHumanChance;
+      const replyRoll = nextRng(state);
+      state = replyRoll.nextState;
+      if (replyRoll.value < replyProb) {
+        const lower = latestPub.body.toLowerCase();
+        const styleRoll = nextRng(state);
+        state = styleRoll.nextState;
+        if (containsAnyKeyword(lower, ACCUSE_KEYWORDS)) {
+          if (styleRoll.value < params.agreeBias) {
+            return finalize(
+              "public",
+              "discussion_agree",
+              { sender: latestPub.senderName },
+              { replyToMessageId: latestPub.id }
+            );
+          }
+          return finalize(
+            "public",
+            "discussion_disagree",
+            { sender: latestPub.senderName },
+            { replyToMessageId: latestPub.id }
+          );
+        }
+        return finalize(
+          "public",
+          "discussion_reply",
+          { sender: latestPub.senderName },
+          { replyToMessageId: latestPub.id }
+        );
+      }
+    }
+    const speakRoll = nextRng(state);
+    state = speakRoll.nextState;
+    const threshold = memory.messagesThisPhase === 0 ? params.speakChance : params.initiateChance * 0.6;
+    if (speakRoll.value >= threshold) {
+      return { kind: "remain_silent", reason: "discussion_silent_roll", nextRngState: state };
+    }
+    const livingOwnSuspects = evidence.ownSuspectIds.filter(
+      (id) => obs.players.some((p) => p.id === id && p.isAlive && p.id !== obs.selfId)
+    );
+    if (livingOwnSuspects.length > 0 && obs.difficulty !== "EASY") {
+      const target = obs.players.find((p) => p.id === livingOwnSuspects[0]);
+      if (target) {
+        return finalize(
+          "public",
+          "discussion_evidence",
+          { target: target.name },
+          { targetPlayerId: target.id }
+        );
+      }
+    }
+    const recentElim = obs.players.find(
+      (p) => !p.isAlive && p.eliminatedDay !== void 0 && p.eliminatedDay >= obs.dayNumber - 1
+    );
+    if (recentElim && memory.messagesThisPhase === 0) {
+      const elimRoll = nextRng(state);
+      state = elimRoll.nextState;
+      if (elimRoll.value < 0.35) {
+        return finalize("public", "discussion_elimination", { eliminated: recentElim.name });
+      }
+    }
+    const actionRoll = nextRng(state);
+    state = actionRoll.nextState;
+    const totalBias = params.accuseBias + params.questionBias + 0.55;
+    const accuseCut = params.accuseBias / totalBias;
+    const questionCut = (params.accuseBias + params.questionBias) / totalBias;
+    const targetPick = pickTargetPlayer(
+      obs,
+      evidence,
+      {
+        avoidIds: knownFellows,
+        preferHighSuspicion: obs.difficulty !== "EASY"
+      },
+      state
+    );
+    state = targetPick.nextRngState;
+    if (targetPick.player && actionRoll.value < accuseCut) {
+      return finalize(
+        "public",
+        "discussion_accuse",
+        { target: targetPick.player.name },
+        { targetPlayerId: targetPick.player.id }
+      );
+    }
+    if (targetPick.player && actionRoll.value < questionCut) {
+      return finalize(
+        "public",
+        "discussion_question",
+        { target: targetPick.player.name },
+        { targetPlayerId: targetPick.player.id }
+      );
+    }
+    return finalize("public", "discussion_open", {});
+  }
+  return { kind: "remain_silent", reason: "no_social_action_for_phase", nextRngState: state };
 }
 
 // game/roles/roleRegistry.ts
@@ -2450,6 +3972,9 @@ function safeTokenEqual(aHash, bHash) {
 function secureRandomFloat() {
   return crypto.randomBytes(4).readUInt32BE(0) / 4294967296;
 }
+var ROOM_BOT_MIN_GAP_MS = 1800;
+var MAX_BOT_CHAIN_LENGTH = 2;
+var MAX_RECENT_OWN_BODIES = 12;
 var DEFAULT_HOST_DISCONNECT_GRACE_MS = 6e4;
 var DEFAULT_PLAYER_DISCONNECT_GRACE_MS = 6e4;
 var AfterHoursGameManager = class {
@@ -2461,6 +3986,7 @@ var AfterHoursGameManager = class {
     this.eventCounter = 0;
     this.writeChains = /* @__PURE__ */ new Map();
     this.botSchedules = /* @__PURE__ */ new Map();
+    this.botSocialStates = /* @__PURE__ */ new Map();
     this.inFlightNightActionKeys = /* @__PURE__ */ new Set();
     this.lastPersistError = null;
     this.persistence = persistence2 ?? null;
@@ -2772,6 +4298,14 @@ var AfterHoursGameManager = class {
       if (key.startsWith(prefix)) {
         this.botSchedules.delete(key);
       }
+    }
+    this.botSocialStates.delete(roomId);
+  }
+  cancelPendingBotSpeechForRoom(roomId) {
+    const social = this.botSocialStates.get(roomId);
+    if (!social) return;
+    for (const entry of social.bots.values()) {
+      entry.pendingSpeak = null;
     }
   }
   async flushPendingWrites() {
@@ -3275,6 +4809,7 @@ var AfterHoursGameManager = class {
       for (const bot of added) {
         room.players.delete(bot.id);
         this.botSchedules.delete(`${room.id}:${bot.id}`);
+        this.botSocialStates.get(room.id)?.bots.delete(bot.id);
       }
       room.revision = prevRevision;
       return { ok: false, status: 500, error: "Unable to save bot players right now. Please try again." };
@@ -3433,6 +4968,7 @@ var AfterHoursGameManager = class {
         room.players.delete(targetPlayerId);
         room.revision = prevRevision + 1;
         this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
+        this.botSocialStates.get(room.id)?.bots.delete(targetPlayerId);
         this.broadcastRoom(room);
         return {
           ok: false,
@@ -3442,6 +4978,7 @@ var AfterHoursGameManager = class {
       }
     }
     this.botSchedules.delete(`${room.id}:${targetPlayerId}`);
+    this.botSocialStates.get(room.id)?.bots.delete(targetPlayerId);
     this.broadcastRoom(room);
     return { ok: true };
   }
@@ -3759,6 +5296,7 @@ var AfterHoursGameManager = class {
     room.phaseDeadlineAt = null;
     room.nightStepDeadlineAt = null;
     room.pendingAdvanceAfterSubmitTimer = null;
+    this.cancelPendingBotSpeechForRoom(room.id);
     this.pushNarrator(
       room,
       buildPauseNarration(this.nextId("nar"), session.player.name, room.dayNumber, room.phase)
@@ -4079,6 +5617,45 @@ var AfterHoursGameManager = class {
     this.emit(room);
     return { ok: true, message };
   }
+  /**
+   * Internal server-only bot chat posting path.
+   * - Has NO public HTTP or WebSocket endpoint.
+   * - Keeps sendChatMessage() strictly rejecting bots.
+   * - Enforces real server-assigned isBot identity, pause freeze, length bounds,
+   *   and the exact same authoritative getWritableChatChannels() rules as humans.
+   */
+  postInternalBotChat(room, botId, channel, rawBody, now = Date.now()) {
+    const bot = room.players.get(botId);
+    if (!bot || !bot.isBot) {
+      return { ok: false, status: 403, error: "Only server-managed bot players may use internal bot chat." };
+    }
+    if (room.pause.isPaused) {
+      return { ok: false, status: 409, error: "Bot chat is frozen while the match is paused." };
+    }
+    const body = rawBody.trim().slice(0, 400);
+    if (!body) {
+      return { ok: false, status: 400, error: "Message cannot be empty." };
+    }
+    const allowedWrite = this.getWritableChatChannels(room, bot);
+    if (!allowedWrite.includes(channel)) {
+      return { ok: false, status: 403, error: "Bot does not have permission to post in this channel." };
+    }
+    const message = {
+      id: this.nextId("msg"),
+      channel,
+      senderId: bot.id,
+      senderName: bot.name,
+      senderAvatar: bot.avatar,
+      body,
+      timestamp: now
+    };
+    room.chat[channel].push(message);
+    if (room.chat[channel].length > 200) {
+      room.chat[channel].shift();
+    }
+    this.emit(room);
+    return { ok: true, message };
+  }
   requestAdvance(session, now = Date.now()) {
     const room = session.room;
     if (!session.player?.isHost) {
@@ -4183,7 +5760,12 @@ var AfterHoursGameManager = class {
   }
   tickRoom(room, now) {
     this.checkHostGraceExpiry(room, now);
-    if (!isMatchActive(room.phase)) return;
+    if (!isMatchActive(room.phase)) {
+      if (!room.pause.isPaused && (room.phase === "LOBBY" || room.phase === "GAME_OVER")) {
+        this.processBotSocial(room, now);
+      }
+      return;
+    }
     if (room.pause.isPaused) return;
     if (room.phase === "ROLE_BRIEFING") {
       if (this.areAllBriefingPlayersReady(room)) {
@@ -4197,6 +5779,7 @@ var AfterHoursGameManager = class {
         return;
       }
       this.processBots(room, now);
+      this.processBotSocial(room, now);
       return;
     }
     if (room.phase === "VOTING") {
@@ -4206,6 +5789,7 @@ var AfterHoursGameManager = class {
       }
       if (room.phase === "VOTING") {
         this.processBots(room, now);
+        this.processBotSocial(room, now);
       }
       return;
     }
@@ -4231,6 +5815,7 @@ var AfterHoursGameManager = class {
       }
     }
     this.processBots(room, now);
+    this.processBotSocial(room, now);
   }
   /**
    * Executes host-controlled QA bot decisions strictly within the existing 500ms tick.
@@ -4301,7 +5886,14 @@ var AfterHoursGameManager = class {
             continue;
           }
           const currentRng = typeof bot.botRngState === "number" ? bot.botRngState : bot.botSeed ?? 1;
-          const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? "random", currentRng, now);
+          const reasoningCtx = this.buildBotReasoningContext(room, bot, now);
+          const { decision, nextRngState } = decideBotAction(
+            obs,
+            bot.botProfile ?? "random",
+            currentRng,
+            now,
+            reasoningCtx
+          );
           bot.botRngState = nextRngState;
           if (decision.kind !== "night_action" || decision.payload.promptId !== active.promptId) {
             sched.status = "permanent_failed";
@@ -4366,7 +5958,14 @@ var AfterHoursGameManager = class {
           continue;
         }
         const currentRng = typeof bot.botRngState === "number" ? bot.botRngState : bot.botSeed ?? 1;
-        const { decision, nextRngState } = decideBotAction(obs, bot.botProfile ?? "random", currentRng, now);
+        const reasoningCtx = this.buildBotReasoningContext(room, bot, now);
+        const { decision, nextRngState } = decideBotAction(
+          obs,
+          bot.botProfile ?? "random",
+          currentRng,
+          now,
+          reasoningCtx
+        );
         bot.botRngState = nextRngState;
         if (decision.kind !== "vote") {
           sched.status = "permanent_failed";
@@ -4387,6 +5986,201 @@ var AfterHoursGameManager = class {
       } catch (err) {
         console.error(`[Bots] Transient vote error for ${bot.name} in ${room.code}:`, err instanceof Error ? err.message : String(err));
         this.handleTransientBotFailure(sched, now, room.phaseDeadlineAt);
+      }
+    }
+  }
+  getSingleBotConfig(room, bot) {
+    const roomCfg = this.getRoomBotConfig(room);
+    const botCfg = roomCfg.bots[bot.id];
+    return {
+      difficulty: normalizeBotDifficulty(botCfg?.difficulty ?? bot.botDifficulty),
+      personality: normalizeBotPersonality(botCfg?.personality ?? bot.botPersonality),
+      language: normalizeBotLanguage(roomCfg.language)
+    };
+  }
+  buildBotReasoningContext(room, bot, now) {
+    const singleCfg = this.getSingleBotConfig(room, bot);
+    const socialObs = buildBotSocialObservation({
+      state: this.buildClientState(room, bot, false, now),
+      allowedWriteChannels: this.getWritableChatChannels(room, bot),
+      botConfig: singleCfg
+    });
+    if (!socialObs) {
+      return {
+        difficulty: singleCfg.difficulty,
+        personality: singleCfg.personality
+      };
+    }
+    const evidence = extractLegitimateEvidence(socialObs);
+    return {
+      difficulty: singleCfg.difficulty,
+      personality: singleCfg.personality,
+      suspicionByPlayerId: evidence.suspicionByPlayerId,
+      ownSuspectIds: evidence.ownSuspectIds,
+      ownClearedIds: evidence.ownClearedIds
+    };
+  }
+  getRoomPhaseMessageCap(botCount, phase) {
+    if (phase === "LOBBY") return Math.min(6, Math.max(2, botCount));
+    if (phase === "GAME_OVER") return Math.min(4, Math.max(1, botCount));
+    if (phase === "VOTING") return Math.min(3, Math.max(1, Math.ceil(botCount * 0.5)));
+    if (phase === "DISCUSSION") return Math.min(10, Math.max(3, botCount * 2));
+    return Math.min(6, Math.max(2, botCount));
+  }
+  /**
+   * Bounded, deterministic, server-only bot social conversation scheduler.
+   * - Runs strictly inside the existing 500ms server tick (no uncontrolled timers).
+   * - Completely frozen when paused.
+   * - Staggers messages across bots (ROOM_BOT_MIN_GAP_MS) and caps bot-to-bot chains.
+   * - Cancels pending speech automatically on phase changes, pause, restart, or bot removal.
+   */
+  processBotSocial(room, now = Date.now()) {
+    if (room.pause.isPaused) return;
+    if (room.phase === "ROLE_ASSIGNMENT" || room.phase === "ROLE_BRIEFING") return;
+    const bots = Array.from(room.players.values()).filter((p) => p.isBot).sort((a, b) => a.seatIndex - b.seatIndex);
+    if (bots.length === 0) {
+      this.botSocialStates.delete(room.id);
+      return;
+    }
+    const phaseKey = `${room.phase}:${room.dayNumber}`;
+    let social = this.botSocialStates.get(room.id);
+    if (!social) {
+      social = {
+        phaseKey,
+        phaseMessagesTotal: 0,
+        botChainLength: 0,
+        lastBotMessageAt: 0,
+        lastBotSenderId: null,
+        lastObservedHumanMsgId: null,
+        bots: /* @__PURE__ */ new Map()
+      };
+      this.botSocialStates.set(room.id, social);
+    } else if (social.phaseKey !== phaseKey) {
+      social.phaseKey = phaseKey;
+      social.phaseMessagesTotal = 0;
+      social.botChainLength = 0;
+      social.lastBotSenderId = null;
+      social.lastObservedHumanMsgId = null;
+      for (const entry of social.bots.values()) {
+        entry.messagesThisPhase = 0;
+        entry.lastRepliedMessageId = null;
+        entry.pendingSpeak = null;
+        entry.nextEvalAt = now;
+      }
+    }
+    const liveBotIds = new Set(bots.map((b) => b.id));
+    for (const pid of social.bots.keys()) {
+      if (!liveBotIds.has(pid)) social.bots.delete(pid);
+    }
+    const primaryChannel = room.phase === "LOBBY" ? "lobby" : "public";
+    const primaryList = room.chat[primaryChannel];
+    if (primaryList.length > 0) {
+      const latest = primaryList[primaryList.length - 1];
+      if (!liveBotIds.has(latest.senderId) && latest.id !== social.lastObservedHumanMsgId) {
+        social.lastObservedHumanMsgId = latest.id;
+        social.botChainLength = 0;
+      }
+    }
+    const roomCap = this.getRoomPhaseMessageCap(bots.length, room.phase);
+    if (social.phaseMessagesTotal >= roomCap) return;
+    for (const bot of bots) {
+      const entry = social.bots.get(bot.id);
+      if (!entry?.pendingSpeak) continue;
+      if (entry.pendingSpeak.phaseKey !== phaseKey) {
+        entry.pendingSpeak = null;
+        continue;
+      }
+      if (now < entry.pendingSpeak.sendAt) continue;
+      if (social.lastBotMessageAt > 0 && now - social.lastBotMessageAt < ROOM_BOT_MIN_GAP_MS) {
+        return;
+      }
+      const pending = entry.pendingSpeak;
+      entry.pendingSpeak = null;
+      if (room.phaseDeadlineAt !== null && now >= room.phaseDeadlineAt - 1e3) continue;
+      const res = this.postInternalBotChat(room, bot.id, pending.channel, pending.body, now);
+      if (res.ok) {
+        entry.messagesThisPhase += 1;
+        entry.lastSpokeAt = now;
+        if (pending.replyToMessageId) entry.lastRepliedMessageId = pending.replyToMessageId;
+        entry.recentOwnBodies.push(pending.body);
+        if (entry.recentOwnBodies.length > MAX_RECENT_OWN_BODIES) {
+          entry.recentOwnBodies.shift();
+        }
+        social.phaseMessagesTotal += 1;
+        social.lastBotMessageAt = now;
+        social.lastBotSenderId = bot.id;
+        social.botChainLength += 1;
+      }
+      return;
+    }
+    for (const bot of bots) {
+      if (room.pause.isPaused) return;
+      let entry = social.bots.get(bot.id);
+      if (!entry) {
+        const currentRng = typeof bot.botRngState === "number" ? bot.botRngState : bot.botSeed ?? 1;
+        const stagger = drawBotThinkDelayMs(currentRng, 2200, 6500);
+        bot.botRngState = stagger.nextRngState;
+        entry = {
+          recentOwnBodies: [],
+          messagesThisPhase: 0,
+          lastSpokeAt: null,
+          lastRepliedMessageId: null,
+          nextEvalAt: now + stagger.delayMs,
+          pendingSpeak: null
+        };
+        social.bots.set(bot.id, entry);
+      }
+      if (entry.pendingSpeak || now < entry.nextEvalAt) continue;
+      const writable = this.getWritableChatChannels(room, bot);
+      if (writable.length === 0) {
+        entry.nextEvalAt = now + 2500;
+        continue;
+      }
+      try {
+        const singleCfg = this.getSingleBotConfig(room, bot);
+        const obs = buildBotSocialObservation({
+          state: this.buildClientState(room, bot, false, now),
+          allowedWriteChannels: writable,
+          botConfig: singleCfg
+        });
+        if (!obs) {
+          entry.nextEvalAt = now + 3e3;
+          continue;
+        }
+        const memory = {
+          recentOwnBodies: entry.recentOwnBodies,
+          messagesThisPhase: entry.messagesThisPhase,
+          phaseMessagesTotal: social.phaseMessagesTotal,
+          lastSpokeAt: entry.lastSpokeAt,
+          lastRepliedMessageId: entry.lastRepliedMessageId,
+          botChainLength: social.botChainLength,
+          lastBotSenderId: social.lastBotSenderId
+        };
+        const currentRng = typeof bot.botRngState === "number" ? bot.botRngState : bot.botSeed ?? 1;
+        const decision = decideBotConversation(obs, memory, currentRng, now, MAX_BOT_CHAIN_LENGTH);
+        bot.botRngState = decision.nextRngState;
+        if (decision.kind === "speak") {
+          const desiredAt = now + decision.delayMs;
+          const sendAt = room.phaseDeadlineAt !== null ? Math.min(desiredAt, Math.max(now, room.phaseDeadlineAt - 1500)) : desiredAt;
+          entry.pendingSpeak = {
+            channel: decision.channel,
+            body: decision.body,
+            sendAt,
+            phaseKey,
+            ...decision.replyToMessageId ? { replyToMessageId: decision.replyToMessageId } : {}
+          };
+          entry.nextEvalAt = sendAt + 2e3;
+        } else if (decision.kind === "wait") {
+          entry.nextEvalAt = now + Math.max(1e3, decision.waitMs);
+        } else {
+          entry.nextEvalAt = now + 4500;
+        }
+      } catch (err) {
+        console.error(
+          `[Bots] Social evaluation error for ${bot.name} in ${room.code}:`,
+          err instanceof Error ? err.message : String(err)
+        );
+        entry.nextEvalAt = now + 5e3;
       }
     }
   }

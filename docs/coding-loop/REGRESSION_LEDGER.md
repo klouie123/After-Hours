@@ -238,3 +238,16 @@
 | Non-Fatal Test Mock Log | Stage 6B (4) Supabase mock output | **`this.client.from(...).delete is not a function`** | `VERIFIED` | Mock builder stubbed `upsert` without `delete`; caught safely inside `persistRoom`; all assertions passed |
 | Live Browser / Mobile / Live Supabase QA | Real Chrome/Safari & live PostgreSQL instance | **NOT RUN** | `UNKNOWN` | Headless container only; requires human verification before Stage 6C / release |
 
+---
+
+## Stage 6C Bot Intelligence, Conversation & Social Behaviour Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 188 test suites passed** | `VERIFIED` | `182` prior suites + `6` Stage 6C suites (`tests/stage6cBotIntelligence.test.ts`): privacy/channel isolation & deep freeze, internal bot chat auth & human rejection, 8 personalities & Quiet < Talkative & strict EN/FIL separation, staggered scheduler / chain cap / pause & phase cancellation, difficulty scaling with legitimate own clues, zero Three.js / external AI / public bot chat endpoint |
+| TypeScript & Applet Lint | `npm run lint` (`tsc --noEmit`) + `lint_applet` | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` | **Passed** (`dist/` `1.33s`, `server.js` `335.8kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-C19Fktab.js` (`21.86 kB`), `Game3DPage-hmP_RWwC.js` (`39.00 kB`), `GothicManorCanvas-Db1n0ed4.js` (`592.68 kB`); `index-hv0k8Gav.js` (`1,098.61 kB`) |
+| 2D Entry Bundle Isolation | `grep -lE 'WebGLRenderer\|PerspectiveCamera\|lightingChoreography' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE` (0 matches)** | `VERIFIED` | `src/*`, `server.ts`, `supabase/migrations/*`, and `package.json` untouched |
+| Non-Blocking Pre-Existing Warnings | Console output inspection | **3 pre-existing warnings** | `VERIFIED` | `attachEvent` in `Stage 4 Privacy (2)` (React 19 + `jsdom`), `__dirname` in `vite.config.ts:81:40`, mock `.delete is not a function` in `Stage 6B (4)` |
+| Live Browser / Mobile / Live Supabase QA | Real Chrome/Safari, EN/FIL pacing, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; requires human review before Stage 6D |
+
