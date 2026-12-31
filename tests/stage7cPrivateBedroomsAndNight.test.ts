@@ -182,7 +182,8 @@ export function registerStage7cPrivateBedroomsAndNightTests(test: TestFn): void 
     mm.onPhaseTransition(room, baseTime + 1500);
     assert.equal(mm.requestBedroomAccess(room, bob.id, bobBedroom.bedroomId, false).ok, false);
     const deadSnap = gm.getMovementSnapshot(room, baseTime + 1500, { playerId: bob.id, isDisplayMode: false })!;
-    assert.equal(deadSnap.zone, 'council');
+    // Stage 7E-1 activated Ghost Realm for eliminated non-exiling participants
+    assert.equal(deadSnap.zone, 'ghost_realm');
     assert.equal(
       Object.values(deadSnap.actors).every((a) => !isBedroomZone(a.zone)),
       true
@@ -218,7 +219,8 @@ export function registerStage7cPrivateBedroomsAndNightTests(test: TestFn): void 
     room.phase = 'NIGHT_INTRO';
     assert.equal(isMovementAllowedInPhase('NIGHT_INTRO'), true);
     assert.equal(getSceneZoneForPhase('NIGHT_INTRO', { isAlive: true, isDisplayMode: false }), 'bedroom');
-    assert.equal(getSceneZoneForPhase('NIGHT_INTRO', { isAlive: false, isDisplayMode: false }), 'council');
+    // Stage 7E-1 routes eliminated viewers into the dedicated Ghost Realm
+    assert.equal(getSceneZoneForPhase('NIGHT_INTRO', { isAlive: false, isDisplayMode: false }), 'ghost_realm');
     assert.equal(getSceneZoneForPhase('NIGHT_INTRO', { isAlive: true, isDisplayMode: true }), 'council');
     assert.equal(getZoneForPhase('NIGHT_INTRO'), 'council');
 

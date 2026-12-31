@@ -151,15 +151,24 @@ function parseBedroomZone(zone) {
   return null;
 }
 function canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, actorZone, scope) {
+  if (!isDisplayMode && !viewerPlayerId) {
+    return false;
+  }
   if (actorZone === "foyer" || actorZone === "council") {
-    return true;
+    if (isDisplayMode) return true;
+    if (scope?.phase === "LOBBY" || scope?.phase === "GAME_OVER" || scope?.isViewerCurrentlyExiling) {
+      return true;
+    }
+    return isViewerAlive;
   }
   if (actorZone === "ghost_realm") {
     if (isDisplayMode || !viewerPlayerId) return false;
+    if (scope?.phase === "GAME_OVER") return false;
+    if (scope?.isViewerCurrentlyExiling) return false;
     return !isViewerAlive;
   }
   if (actorZone.startsWith("bedroom:")) {
-    if (isDisplayMode || !viewerPlayerId) return false;
+    if (isDisplayMode || !viewerPlayerId || !isViewerAlive) return false;
     const parsed = parseBedroomZone(actorZone);
     if (!parsed) return false;
     if (scope?.roomId && parsed.roomId && parsed.roomId !== scope.roomId.replace(/:/g, "_")) {
@@ -481,6 +490,9 @@ function isValidManorPosition(graph, x, z2, options) {
   if (graph.zone === "foyer") {
     return isValidFoyerPosition(x, z2);
   }
+  if (graph.zone === "ghost_realm") {
+    return isValidGhostRealmPosition(x, z2);
+  }
   if (isBedroomZone(graph.zone)) {
     return isValidBedroomPosition(x, z2);
   }
@@ -777,6 +789,125 @@ function evaluateExileTimeline(rawProgress, seatIndex, playerCount, councilGraph
     inCutTransition: false
   };
 }
+var GHOST_REALM_HALF_WIDTH = 9.2;
+var GHOST_REALM_HALF_DEPTH = 8.4;
+var GHOST_REALM_ACTOR_RADIUS = 0.4;
+var GHOST_REALM_WALKABLE_BOUNDS = {
+  minX: -GHOST_REALM_HALF_WIDTH + 0.9,
+  maxX: GHOST_REALM_HALF_WIDTH - 0.9,
+  minZ: -GHOST_REALM_HALF_DEPTH + 0.9,
+  maxZ: GHOST_REALM_HALF_DEPTH - 0.9
+};
+var GHOST_REALM_OBSTACLES = [
+  // Central sunken moonlit cenotaph & reflecting basin
+  { id: "central_basin", minX: -1.35, maxX: 1.35, minZ: -1.35, maxZ: 1.35, height: 0.72 },
+  // Four gothic cloister pillars framing the courtyard
+  { id: "pillar_nw", minX: -5.15, maxX: -4.25, minZ: -4.55, maxZ: -3.65, height: 5.4 },
+  { id: "pillar_ne", minX: 4.25, maxX: 5.15, minZ: -4.55, maxZ: -3.65, height: 5.4 },
+  { id: "pillar_sw", minX: -5.15, maxX: -4.25, minZ: 3.65, maxZ: 4.55, height: 5.4 },
+  { id: "pillar_se", minX: 4.25, maxX: 5.15, minZ: 3.65, maxZ: 4.55, height: 5.4 },
+  // Side architectural stone plinths & north memorial wall buttress (decorative only)
+  { id: "west_plinth", minX: -7.9, maxX: -6.95, minZ: -1.1, maxZ: 1.1, height: 1.6 },
+  { id: "east_plinth", minX: 6.95, maxX: 7.9, minZ: -1.1, maxZ: 1.1, height: 1.6 },
+  { id: "north_memorial", minX: -1.8, maxX: 1.8, minZ: -7.25, maxZ: -6.25, height: 2.6 }
+];
+var GHOST_REALM_WAYPOINTS = [
+  { id: "ghost_south", kind: "ghost_center", x: 0, z: 3.15, yaw: Math.PI, neighbors: ["ghost_sw", "ghost_se", "ghost_south_deep"] },
+  { id: "ghost_north", kind: "ghost_center", x: 0, z: -3.15, yaw: 0, neighbors: ["ghost_nw", "ghost_ne", "ghost_north_arc"] },
+  { id: "ghost_west", kind: "ghost_center", x: -3.15, z: 0, yaw: Math.PI * 0.5, neighbors: ["ghost_nw", "ghost_sw", "ghost_outer_w"] },
+  { id: "ghost_east", kind: "ghost_center", x: 3.15, z: 0, yaw: -Math.PI * 0.5, neighbors: ["ghost_ne", "ghost_se", "ghost_outer_e"] },
+  { id: "ghost_nw", kind: "ghost_cloister", x: -2.65, z: -2.65, yaw: Math.PI * 0.25, neighbors: ["ghost_north", "ghost_west"] },
+  { id: "ghost_ne", kind: "ghost_cloister", x: 2.65, z: -2.65, yaw: -Math.PI * 0.25, neighbors: ["ghost_north", "ghost_east"] },
+  { id: "ghost_sw", kind: "ghost_cloister", x: -2.65, z: 2.65, yaw: Math.PI * 0.75, neighbors: ["ghost_south", "ghost_west"] },
+  { id: "ghost_se", kind: "ghost_cloister", x: 2.65, z: 2.65, yaw: -Math.PI * 0.75, neighbors: ["ghost_south", "ghost_east"] },
+  { id: "ghost_outer_w", kind: "ghost_cloister", x: -5.65, z: 0, yaw: Math.PI * 0.5, neighbors: ["ghost_west", "ghost_alcove_nw", "ghost_alcove_sw"] },
+  { id: "ghost_outer_e", kind: "ghost_cloister", x: 5.65, z: 0, yaw: -Math.PI * 0.5, neighbors: ["ghost_east", "ghost_alcove_ne", "ghost_alcove_se"] },
+  { id: "ghost_south_deep", kind: "ghost_alcove", x: 0, z: 5.65, yaw: Math.PI, neighbors: ["ghost_south", "ghost_alcove_sw", "ghost_alcove_se"] },
+  { id: "ghost_north_arc", kind: "ghost_alcove", x: 0, z: -5.15, yaw: 0, neighbors: ["ghost_north", "ghost_alcove_nw", "ghost_alcove_ne"] },
+  { id: "ghost_alcove_nw", kind: "ghost_alcove", x: -6.25, z: -5.45, yaw: Math.PI * 0.25, neighbors: ["ghost_outer_w", "ghost_north_arc"] },
+  { id: "ghost_alcove_ne", kind: "ghost_alcove", x: 6.25, z: -5.45, yaw: -Math.PI * 0.25, neighbors: ["ghost_outer_e", "ghost_north_arc"] },
+  { id: "ghost_alcove_sw", kind: "ghost_alcove", x: -6.25, z: 5.45, yaw: Math.PI * 0.75, neighbors: ["ghost_outer_w", "ghost_south_deep"] },
+  { id: "ghost_alcove_se", kind: "ghost_alcove", x: 6.25, z: 5.45, yaw: -Math.PI * 0.75, neighbors: ["ghost_outer_e", "ghost_south_deep"] }
+];
+var GHOST_REALM_ROAM_NODE_IDS = GHOST_REALM_WAYPOINTS.map((n) => n.id);
+function buildGhostRealmWaypointGraph() {
+  const nodes = {};
+  for (const raw of GHOST_REALM_WAYPOINTS) {
+    nodes[raw.id] = {
+      ...raw,
+      neighbors: raw.neighbors.slice()
+    };
+  }
+  return {
+    zone: "ghost_realm",
+    playerCount: 1,
+    seatRadius: 0,
+    tableRadius: 0,
+    daisRadius: 0,
+    pillarRingRadius: 0,
+    outerWallRadius: GHOST_REALM_HALF_WIDTH,
+    nodes,
+    seatNodeIds: [],
+    standNodeIds: GHOST_REALM_ROAM_NODE_IDS.slice(),
+    ringNodeIds: GHOST_REALM_ROAM_NODE_IDS.slice(),
+    alcoveNodeIds: GHOST_REALM_WAYPOINTS.filter((n) => n.kind === "ghost_alcove").map((n) => n.id)
+  };
+}
+function isValidGhostRealmPosition(x, z2, radius = GHOST_REALM_ACTOR_RADIUS) {
+  if (!Number.isFinite(x) || !Number.isFinite(z2)) return false;
+  if (x < GHOST_REALM_WALKABLE_BOUNDS.minX || x > GHOST_REALM_WALKABLE_BOUNDS.maxX || z2 < GHOST_REALM_WALKABLE_BOUNDS.minZ || z2 > GHOST_REALM_WALKABLE_BOUNDS.maxZ) {
+    return false;
+  }
+  for (const obs of GHOST_REALM_OBSTACLES) {
+    if (x > obs.minX - radius && x < obs.maxX + radius && z2 > obs.minZ - radius && z2 < obs.maxZ + radius) {
+      return false;
+    }
+  }
+  return true;
+}
+function clampAndSlideGhostRealmStep(curX, curZ, targetX, targetZ, radius = GHOST_REALM_ACTOR_RADIUS) {
+  const cx = clamp(targetX, GHOST_REALM_WALKABLE_BOUNDS.minX, GHOST_REALM_WALKABLE_BOUNDS.maxX);
+  const cz = clamp(targetZ, GHOST_REALM_WALKABLE_BOUNDS.minZ, GHOST_REALM_WALKABLE_BOUNDS.maxZ);
+  if (isValidGhostRealmPosition(cx, cz, radius)) {
+    return { x: cx, z: cz };
+  }
+  if (isValidGhostRealmPosition(cx, curZ, radius)) {
+    return { x: cx, z: curZ };
+  }
+  if (isValidGhostRealmPosition(curX, cz, radius)) {
+    return { x: curX, z: cz };
+  }
+  return { x: curX, z: curZ };
+}
+var GHOST_SPAWN_RING = [
+  { x: 0, z: 3.15, yaw: Math.PI, nodeId: "ghost_south" },
+  { x: -2.65, z: 2.65, yaw: Math.PI * 0.75, nodeId: "ghost_sw" },
+  { x: 2.65, z: 2.65, yaw: -Math.PI * 0.75, nodeId: "ghost_se" },
+  { x: -3.15, z: 0, yaw: Math.PI * 0.5, nodeId: "ghost_west" },
+  { x: 3.15, z: 0, yaw: -Math.PI * 0.5, nodeId: "ghost_east" },
+  { x: -2.65, z: -2.65, yaw: Math.PI * 0.25, nodeId: "ghost_nw" },
+  { x: 2.65, z: -2.65, yaw: -Math.PI * 0.25, nodeId: "ghost_ne" },
+  { x: 0, z: -3.15, yaw: 0, nodeId: "ghost_north" },
+  { x: -5.65, z: 0, yaw: Math.PI * 0.5, nodeId: "ghost_outer_w" },
+  { x: 5.65, z: 0, yaw: -Math.PI * 0.5, nodeId: "ghost_outer_e" },
+  { x: 0, z: 5.65, yaw: Math.PI, nodeId: "ghost_south_deep" },
+  { x: 0, z: -5.15, yaw: 0, nodeId: "ghost_north_arc" }
+];
+function computeGhostSpawnPosition(slotIndex, playerCount = 20) {
+  const safeCount = Math.max(1, playerCount);
+  const slot = (slotIndex % safeCount + safeCount) % safeCount;
+  const candidate = GHOST_SPAWN_RING[slot % GHOST_SPAWN_RING.length];
+  if (candidate && isValidGhostRealmPosition(candidate.x, candidate.z)) {
+    return candidate;
+  }
+  const angle = slot / Math.max(6, safeCount) * Math.PI * 2;
+  const rx = roundCoord(Math.sin(angle) * 3.15);
+  const rz = roundCoord(Math.cos(angle) * 3.15);
+  if (isValidGhostRealmPosition(rx, rz)) {
+    return { x: rx, z: rz, yaw: roundCoord(computeSeatYaw(rx, rz)), nodeId: "ghost_south" };
+  }
+  return { x: 0, z: 3.15, yaw: Math.PI, nodeId: "ghost_south" };
+}
 
 // server/movementManager.ts
 var BOT_WALK_SPEED_MPS = 1.45;
@@ -832,11 +963,23 @@ function hasMaterialChange(actor) {
 }
 function getGraphForZone(state, zone) {
   if (zone === "foyer") return state.foyerGraph;
+  if (zone === "ghost_realm") return state.ghostRealmGraph;
   if (isBedroomZone(zone)) return state.bedroomGraph;
   return state.councilGraph;
 }
 function isNightBedroomPhase(phase) {
   return phase === "NIGHT_INTRO" || phase === "NIGHT_ACTIONS" || phase === "NIGHT_RESOLUTION";
+}
+function isPlayerCurrentlyExiling(room, playerId) {
+  return Boolean(
+    playerId && room.phase === "EXECUTION" && room.judgment?.exilePlayerId === playerId
+  );
+}
+function shouldActorResideInGhostRealm(room, playerId, isAlive) {
+  if (isAlive) return false;
+  if (room.phase === "LOBBY" || room.phase === "GAME_OVER") return false;
+  if (isPlayerCurrentlyExiling(room, playerId)) return false;
+  return true;
 }
 function resolveMatchId(room) {
   return typeof room.matchId === "string" && room.matchId.trim().length > 0 ? room.matchId.trim() : "m1";
@@ -877,6 +1020,8 @@ var MovementManager = class {
     if (!state) return null;
     if (zone === "foyer") return state.foyerGraph;
     if (zone === "council") return state.councilGraph;
+    if (zone === "ghost_realm") return state.ghostRealmGraph;
+    if (zone && isBedroomZone(zone)) return state.bedroomGraph;
     return state.activeZone === "foyer" ? state.foyerGraph : state.councilGraph;
   }
   removeBot(roomId, botId) {
@@ -966,10 +1111,14 @@ var MovementManager = class {
    */
   filterMessageForViewer(room, message, viewerPlayerId, isDisplayMode) {
     if (room.settings.gameMode !== "3d") return null;
+    if (!isDisplayMode && !viewerPlayerId) return null;
     const state = this.rooms.get(room.id);
+    const isViewerCurrentlyExiling = isPlayerCurrentlyExiling(room, viewerPlayerId);
     const scope = {
       roomId: room.id,
-      matchId: state?.matchId ?? resolveMatchId(room)
+      matchId: state?.matchId ?? resolveMatchId(room),
+      isViewerCurrentlyExiling,
+      phase: room.phase
     };
     const viewer = viewerPlayerId ? room.players.get(viewerPlayerId) ?? null : null;
     const isViewerAlive = viewer ? Boolean(viewer.isAlive) : false;
@@ -980,7 +1129,12 @@ var MovementManager = class {
           filteredActors[id] = actor;
         }
       }
-      const resolvedZone = isBedroomZone(message.zone) && !canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, message.zone, scope) ? "council" : message.zone;
+      let resolvedZone = message.zone;
+      if (!isDisplayMode && viewerPlayerId && !isViewerAlive && !isViewerCurrentlyExiling && room.phase !== "LOBBY" && room.phase !== "GAME_OVER") {
+        resolvedZone = "ghost_realm";
+      } else if (!canViewerObserveActor(viewerPlayerId, isViewerAlive, isDisplayMode, message.zone, scope)) {
+        resolvedZone = state?.activeZone ?? getZoneForPhase(room.phase);
+      }
       return {
         type: "movement:snapshot",
         roomId: message.roomId,
@@ -1001,17 +1155,25 @@ var MovementManager = class {
     };
   }
   /**
-   * Builds a zone-filtered snapshot for a specific viewer socket (or public-only view when omitted).
-   * During night phases, a living player receives ONLY their own private bedroom snapshot;
-   * Display Mode and eliminated viewers receive `'council'` with zero bedroom actors.
+   * Builds a zone-filtered snapshot for a specific viewer socket (or Display Mode when omitted).
+   * - Ghost viewers (eliminated & not actively exiling) receive `'ghost_realm'` ONLY with zero living/bedroom actors.
+   * - Living viewers during night phases receive ONLY their own private bedroom snapshot (zero `'ghost_realm'`).
+   * - Display Mode receives `'foyer'` / `'council'` ONLY with zero bedroom or Ghost Realm actors.
    */
   buildSnapshot(room, now = Date.now(), viewer) {
     if (room.settings.gameMode !== "3d") return null;
     const state = this.ensureRoomState(room, now);
     this.syncExileFromRoom(state, room, now);
-    const scope = { roomId: room.id, matchId: state.matchId };
     const viewerPlayerId = viewer?.playerId ?? null;
     const isDisplayMode = viewer ? viewer.isDisplayMode : true;
+    if (!isDisplayMode && !viewerPlayerId) return null;
+    const isViewerCurrentlyExiling = isPlayerCurrentlyExiling(room, viewerPlayerId);
+    const scope = {
+      roomId: room.id,
+      matchId: state.matchId,
+      isViewerCurrentlyExiling,
+      phase: room.phase
+    };
     const viewerPlayer = viewerPlayerId ? room.players.get(viewerPlayerId) ?? null : null;
     const isViewerAlive = viewerPlayer ? Boolean(viewerPlayer.isAlive) : false;
     const actors = {};
@@ -1021,7 +1183,10 @@ var MovementManager = class {
       }
     }
     let snapshotZone = state.activeZone;
-    if (isNightBedroomPhase(room.phase) && !isDisplayMode && viewerPlayerId && isViewerAlive) {
+    const viewerActor = viewerPlayerId ? state.actors.get(viewerPlayerId) ?? null : null;
+    if (!isDisplayMode && viewerPlayerId && !isViewerAlive && !isViewerCurrentlyExiling && room.phase !== "GAME_OVER" && (room.phase !== "LOBBY" || viewerActor?.zone === "ghost_realm")) {
+      snapshotZone = "ghost_realm";
+    } else if (isNightBedroomPhase(room.phase) && !isDisplayMode && viewerPlayerId && isViewerAlive) {
       const ownBedroom = state.bedrooms.get(viewerPlayerId);
       if (ownBedroom) {
         snapshotZone = ownBedroom.zone;
@@ -1045,16 +1210,10 @@ var MovementManager = class {
     }
     const player = room.players.get(playerId);
     if (!player || player.isBot) {
-      return { ok: false, reason: "Only living human participants can submit movement input." };
-    }
-    if (!player.isAlive) {
-      return { ok: false, reason: "Eliminated players cannot roam the manor." };
+      return { ok: false, reason: "Only human participants can submit movement input." };
     }
     if (room.pause.isPaused) {
       return { ok: false, reason: "Movement is frozen while paused." };
-    }
-    if (!isMovementAllowedInPhase(room.phase)) {
-      return { ok: false, reason: "Movement is not permitted in this phase." };
     }
     const seq = typeof rawInput.seq === "number" && Number.isInteger(rawInput.seq) && rawInput.seq >= 0 ? rawInput.seq : null;
     if (seq === null) {
@@ -1065,14 +1224,22 @@ var MovementManager = class {
       return { ok: false, reason: "Invalid movement direction vector." };
     }
     const state = this.ensureRoomState(room, now);
+    this.syncExileFromRoom(state, room, now);
     const actor = state.actors.get(playerId);
     if (!actor || actor.isBot) {
       return { ok: false, reason: "Human movement state missing." };
     }
+    const inGhostRealm = shouldActorResideInGhostRealm(room, playerId, player.isAlive) && actor.zone === "ghost_realm";
+    if (!player.isAlive && !inGhostRealm) {
+      return { ok: false, reason: "Eliminated players cannot roam outside the Ghost Realm." };
+    }
+    if (player.isAlive && !isMovementAllowedInPhase(room.phase)) {
+      return { ok: false, reason: "Movement is not permitted in this phase." };
+    }
     const ownBedroom = state.bedrooms.get(playerId);
-    const inAllowedFoyer = (room.phase === "LOBBY" || room.phase === "MORNING_ANNOUNCEMENT") && actor.zone === "foyer";
-    const inOwnBedroomIntro = room.phase === "NIGHT_INTRO" && ownBedroom !== void 0 && actor.zone === ownBedroom.zone;
-    if (!inAllowedFoyer && !inOwnBedroomIntro) {
+    const inAllowedFoyer = player.isAlive && (room.phase === "LOBBY" || room.phase === "MORNING_ANNOUNCEMENT") && actor.zone === "foyer";
+    const inOwnBedroomIntro = player.isAlive && room.phase === "NIGHT_INTRO" && ownBedroom !== void 0 && actor.zone === ownBedroom.zone;
+    if (!inGhostRealm && !inAllowedFoyer && !inOwnBedroomIntro) {
       return { ok: false, reason: "Free roaming is restricted to your active allowed zone." };
     }
     if (seq <= actor.lastInputSeq && actor.lastInputSeq !== -1) {
@@ -1134,6 +1301,16 @@ var MovementManager = class {
       }
       if (!player.isAlive) {
         return { ok: false, reason: "Eliminated bots cannot roam the foyer." };
+      }
+      if (room.pause.isPaused) {
+        return { ok: false, reason: "Movement is frozen while paused." };
+      }
+      if (this.isNodeCrowded(state, graph, botId, destinationNodeId)) {
+        return { ok: false, reason: "Waypoint is currently occupied." };
+      }
+    } else if (actor.zone === "ghost_realm") {
+      if (!shouldActorResideInGhostRealm(room, botId, player.isAlive)) {
+        return { ok: false, reason: "Bot is not authorized inside the Ghost Realm." };
       }
       if (room.pause.isPaused) {
         return { ok: false, reason: "Movement is frozen while paused." };
@@ -1239,6 +1416,18 @@ var MovementManager = class {
         continue;
       }
       if (!player.isAlive) {
+        if (shouldActorResideInGhostRealm(room, actor.id, player.isAlive)) {
+          state.bedrooms.delete(actor.id);
+          if (actor.zone !== "ghost_realm" || !isValidGhostRealmPosition(actor.x, actor.z)) {
+            this.placeActorInGhostRealmSpawn(state, actor, room.players.size, now);
+            actor.dwellUntilMs = now + 700 + Math.floor(actor.seatSlotIndex * 180);
+          }
+          if (prevPhase !== room.phase || zoneChanged || hasMaterialChange(actor)) {
+            markEmitted(actor);
+            updates.push(toPublicActor(actor));
+          }
+          continue;
+        }
         if (actor.zone === "council" && this.isActorStationaryAtSeat(state, actor)) {
           const seatNode = state.councilGraph.nodes[actor.seatNodeId];
           actor.pathQueue = [];
@@ -1280,7 +1469,7 @@ var MovementManager = class {
         }
         continue;
       }
-      if (zoneChanged || isBedroomZone(actor.zone)) {
+      if (zoneChanged || actor.zone !== nextZone) {
         if (nextZone === "foyer") {
           this.placeActorAtFoyerSpawn(state, actor, room.players.size, now);
           actor.dwellUntilMs = now + 900 + Math.floor(actor.seatSlotIndex * 280);
@@ -1368,7 +1557,39 @@ var MovementManager = class {
         continue;
       }
       actor.isBot = Boolean(player.isBot);
+      if (shouldActorResideInGhostRealm(room, actor.id, player.isAlive)) {
+        state.bedrooms.delete(actor.id);
+        if (actor.zone !== "ghost_realm" || !isValidGhostRealmPosition(actor.x, actor.z)) {
+          this.placeActorInGhostRealmSpawn(state, actor, room.players.size, now);
+          actor.dwellUntilMs = now + 700 + Math.floor(actor.seatSlotIndex * 180);
+        } else if (actor.isBot) {
+          if (actor.targetNodeId && actor.pathQueue.length > 0) {
+            this.stepActorAlongPath(state, state.ghostRealmGraph, actor, BOT_WALK_SPEED_MPS, dtSec, now, false);
+          } else if (now >= actor.dwellUntilMs) {
+            this.chooseNextGhostBotMove(state, actor, now);
+          }
+        } else {
+          this.stepHumanGhostActor(state, actor, dtSec, now);
+        }
+        if (hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
+        continue;
+      }
       if (actor.zone === "ghost_realm") {
+        if (!player.isAlive && room.phase === "LOBBY") {
+          continue;
+        }
+        if (state.activeZone === "foyer") {
+          this.placeActorAtFoyerSpawn(state, actor, room.players.size, now);
+        } else {
+          this.placeActorAtCouncilSeat(state, actor, now);
+        }
+        if (hasMaterialChange(actor)) {
+          markEmitted(actor);
+          updates.push(toPublicActor(actor));
+        }
         continue;
       }
       if (isBedroomZone(actor.zone)) {
@@ -1585,6 +1806,85 @@ var MovementManager = class {
     actor.speed = 0;
     actor.updatedAt = now;
   }
+  placeActorInGhostRealmSpawn(state, actor, playerCount, now) {
+    const spawn = computeGhostSpawnPosition(actor.seatSlotIndex, playerCount);
+    const nearest = findNearestWaypointId(
+      state.ghostRealmGraph.nodes,
+      GHOST_REALM_ROAM_NODE_IDS.slice(),
+      spawn.x,
+      spawn.z
+    );
+    actor.zone = "ghost_realm";
+    actor.pathQueue = [];
+    actor.targetNodeId = null;
+    actor.nodeId = nearest ?? spawn.nodeId;
+    actor.x = spawn.x;
+    actor.z = spawn.z;
+    actor.yaw = spawn.yaw;
+    actor.vx = 0;
+    actor.vz = 0;
+    actor.inputDx = 0;
+    actor.inputDz = 0;
+    actor.pose = "standing";
+    actor.speed = 0;
+    actor.updatedAt = now;
+  }
+  stepHumanGhostActor(state, actor, dtSec, now) {
+    const inputFresh = now - actor.lastInputAtMs <= HUMAN_INPUT_STALE_MS;
+    const intentDx = inputFresh ? actor.inputDx : 0;
+    const intentDz = inputFresh ? actor.inputDz : 0;
+    if (!inputFresh) {
+      actor.inputDx = 0;
+      actor.inputDz = 0;
+    }
+    const targetVx = intentDx * HUMAN_MAX_SPEED_MPS;
+    const targetVz = intentDz * HUMAN_MAX_SPEED_MPS;
+    const accelRate = Math.hypot(intentDx, intentDz) > 0.01 ? HUMAN_ACCEL_MPS2 : HUMAN_DECEL_MPS2;
+    const dvMax = accelRate * dtSec;
+    const dvx = targetVx - actor.vx;
+    const dvz = targetVz - actor.vz;
+    const dvMag = Math.hypot(dvx, dvz);
+    if (dvMag <= dvMax) {
+      actor.vx = targetVx;
+      actor.vz = targetVz;
+    } else if (dvMag > 0) {
+      actor.vx += dvx / dvMag * dvMax;
+      actor.vz += dvz / dvMag * dvMax;
+    }
+    const curSpeed = Math.hypot(actor.vx, actor.vz);
+    if (curSpeed < 0.03) {
+      actor.vx = 0;
+      actor.vz = 0;
+      actor.speed = 0;
+      actor.pose = "standing";
+      return;
+    }
+    const rawNextX = actor.x + actor.vx * dtSec;
+    const rawNextZ = actor.z + actor.vz * dtSec;
+    const slid = clampAndSlideGhostRealmStep(actor.x, actor.z, rawNextX, rawNextZ, GHOST_REALM_ACTOR_RADIUS);
+    if (Math.abs(slid.x - rawNextX) > 1e-3) actor.vx = 0;
+    if (Math.abs(slid.z - rawNextZ) > 1e-3) actor.vz = 0;
+    const movedDist = Math.hypot(slid.x - actor.x, slid.z - actor.z);
+    actor.x = slid.x;
+    actor.z = slid.z;
+    const actualSpeed = dtSec > 0 ? movedDist / dtSec : 0;
+    if (actualSpeed < 0.05) {
+      actor.speed = 0;
+      actor.pose = "standing";
+    } else {
+      actor.speed = Math.min(HUMAN_MAX_SPEED_MPS, actualSpeed);
+      actor.yaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      actor.pose = "walking";
+    }
+    const nearest = findNearestWaypointId(
+      state.ghostRealmGraph.nodes,
+      GHOST_REALM_ROAM_NODE_IDS.slice(),
+      actor.x,
+      actor.z
+    );
+    if (nearest) actor.nodeId = nearest;
+    actor.updatedAt = now;
+  }
   stepHumanBedroomActor(state, actor, dtSec, now) {
     const inputFresh = now - actor.lastInputAtMs <= HUMAN_INPUT_STALE_MS;
     const intentDx = inputFresh ? actor.inputDx : 0;
@@ -1723,6 +2023,7 @@ var MovementManager = class {
         councilGraph: buildManorWaypointGraph(count),
         foyerGraph: buildFoyerWaypointGraph(count),
         bedroomGraph: buildBedroomWaypointGraph(),
+        ghostRealmGraph: buildGhostRealmWaypointGraph(),
         bedrooms: /* @__PURE__ */ new Map(),
         activeExile: null,
         lastPhase: room.phase,
@@ -1731,6 +2032,7 @@ var MovementManager = class {
         actors: /* @__PURE__ */ new Map()
       };
       this.rooms.set(room.id, state);
+      this.syncExileFromRoom(state, room, now);
       this.syncActorsWithRoster(state, orderedPlayers, room.phase, now);
       return state;
     }
@@ -1838,13 +2140,15 @@ var MovementManager = class {
       if (!existing) {
         const seed = ((player.botSeed ?? hashString(player.id)) ^ 2654435769) >>> 0;
         const r = nextMovementRng(seed);
-        let initialZone = player.isAlive ? state.activeZone : "council";
+        const startInGhostRealm = !player.isAlive && phase !== "LOBBY" && phase !== "GAME_OVER" && !(state.activeExile && state.activeExile.playerId === player.id);
+        let initialZone = startInGhostRealm ? "ghost_realm" : player.isAlive ? state.activeZone : "council";
         const foyerSpawn = computeFoyerSpawnPosition(slotIdx, playerCount);
-        let initialX = initialZone === "foyer" ? foyerSpawn.x : seatNode.x;
-        let initialZ = initialZone === "foyer" ? foyerSpawn.z : seatNode.z;
-        let initialYaw = initialZone === "foyer" ? foyerSpawn.yaw : seatNode.yaw;
-        let initialPose = initialZone === "foyer" ? "standing" : "seated";
-        let initialNodeId = initialZone === "foyer" ? findNearestWaypointId(
+        const ghostSpawn = computeGhostSpawnPosition(slotIdx, playerCount);
+        let initialX = startInGhostRealm ? ghostSpawn.x : initialZone === "foyer" ? foyerSpawn.x : seatNode.x;
+        let initialZ = startInGhostRealm ? ghostSpawn.z : initialZone === "foyer" ? foyerSpawn.z : seatNode.z;
+        let initialYaw = startInGhostRealm ? ghostSpawn.yaw : initialZone === "foyer" ? foyerSpawn.yaw : seatNode.yaw;
+        let initialPose = startInGhostRealm || initialZone === "foyer" ? "standing" : "seated";
+        let initialNodeId = startInGhostRealm ? ghostSpawn.nodeId : initialZone === "foyer" ? findNearestWaypointId(
           state.foyerGraph.nodes,
           Object.keys(state.foyerGraph.nodes),
           initialX,
@@ -1903,10 +2207,12 @@ var MovementManager = class {
       existing.isBot = Boolean(player.isBot);
       existing.seatSlotIndex = slotIdx;
       existing.seatNodeId = seatNode.id;
-      if (!player.isAlive && !(state.activeExile && state.activeExile.playerId === player.id) && (existing.zone === "foyer" || isBedroomZone(existing.zone))) {
-        state.bedrooms.delete(player.id);
-        this.placeActorAtCouncilSeat(state, existing, now);
-        markEmitted(existing);
+      if (!player.isAlive && phase !== "LOBBY" && phase !== "GAME_OVER" && !(state.activeExile && state.activeExile.playerId === player.id)) {
+        if (existing.zone !== "ghost_realm" || !isValidGhostRealmPosition(existing.x, existing.z)) {
+          state.bedrooms.delete(player.id);
+          this.placeActorInGhostRealmSpawn(state, existing, playerCount, now);
+          markEmitted(existing);
+        }
         return;
       }
       const graph = getGraphForZone(state, existing.zone);
@@ -1921,6 +2227,9 @@ var MovementManager = class {
         }
       } else if (existing.zone === "foyer" && !isValidFoyerPosition(existing.x, existing.z)) {
         this.placeActorAtFoyerSpawn(state, existing, playerCount, now);
+        markEmitted(existing);
+      } else if (existing.zone === "ghost_realm" && !isValidGhostRealmPosition(existing.x, existing.z)) {
+        this.placeActorInGhostRealmSpawn(state, existing, playerCount, now);
         markEmitted(existing);
       } else if (isBedroomZone(existing.zone) && existing.pose !== "sleeping" && !isValidBedroomPosition(existing.x, existing.z)) {
         this.placeActorInBedroomSpawn(state, existing, existing.zone, now);
@@ -1984,6 +2293,15 @@ var MovementManager = class {
         actor.z = stepZ;
       } else {
         const slid = clampAndSlideBedroomStep(actor.x, actor.z, stepX, stepZ);
+        actor.x = slid.x;
+        actor.z = slid.z;
+      }
+    } else if (actor.zone === "ghost_realm") {
+      if (isValidGhostRealmPosition(stepX, stepZ)) {
+        actor.x = stepX;
+        actor.z = stepZ;
+      } else {
+        const slid = clampAndSlideGhostRealmStep(actor.x, actor.z, stepX, stepZ, GHOST_REALM_ACTOR_RADIUS);
         actor.x = slid.x;
         actor.z = slid.z;
       }
@@ -2059,6 +2377,38 @@ var MovementManager = class {
     const path2 = findShortestWaypointPath(state.bedroomGraph, actor.nodeId, destId);
     if (path2.length <= 1) {
       actor.dwellUntilMs = now + 1200;
+      return;
+    }
+    actor.pathQueue = path2.slice(1);
+    actor.targetNodeId = actor.pathQueue[0];
+    actor.pose = "walking";
+    actor.speed = BOT_WALK_SPEED_MPS;
+    actor.updatedAt = now;
+  }
+  chooseNextGhostBotMove(state, actor, now) {
+    const rChoice = nextMovementRng(actor.rngState);
+    actor.rngState = rChoice.next;
+    const rPick = nextMovementRng(actor.rngState);
+    actor.rngState = rPick.next;
+    const rDwell = nextMovementRng(actor.rngState);
+    actor.rngState = rDwell.next;
+    if (rChoice.value < 0.25) {
+      actor.dwellUntilMs = now + 1800 + Math.floor(rDwell.value * 2600);
+      return;
+    }
+    const candidates = GHOST_REALM_ROAM_NODE_IDS.filter((nodeId) => {
+      if (nodeId === actor.nodeId) return false;
+      if (this.isNodeCrowded(state, state.ghostRealmGraph, actor.id, nodeId)) return false;
+      return true;
+    });
+    if (candidates.length === 0) {
+      actor.dwellUntilMs = now + 1600 + Math.floor(rDwell.value * 1800);
+      return;
+    }
+    const destId = candidates[Math.floor(rPick.value * candidates.length) % candidates.length];
+    const path2 = findShortestWaypointPath(state.ghostRealmGraph, actor.nodeId, destId);
+    if (path2.length <= 1) {
+      actor.dwellUntilMs = now + 1600;
       return;
     }
     actor.pathQueue = path2.slice(1);
@@ -6139,6 +6489,12 @@ var AfterHoursGameManager = class {
       hostDisconnectedAt: room.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: room.pendingAdvanceAfterSubmitTimer ?? null,
       judgment: room.judgment ? { ...room.judgment } : null,
+      ...room.phase !== "LOBBY" && room.ghostEnteredPlayerIds && room.ghostEnteredPlayerIds.size > 0 ? {
+        ghostRealmState: {
+          matchId: room.ghostEnteredMatchId ?? room.matchId ?? "m1",
+          ghostPlayerIds: Array.from(room.ghostEnteredPlayerIds)
+        }
+      } : {},
       isQaBotMatch: Boolean(room.hasBotParticipants),
       botLanguage: normalizeBotLanguage(room.botLanguage)
     };
@@ -6206,7 +6562,11 @@ var AfterHoursGameManager = class {
       return !a.skipped && !skippedActionKeys.has(`${a.actorId}:${a.actionType}`);
     }).map((a) => ({ ...a }));
     const defaultSettings = createDefaultSettings();
-    const rawSettings = snapshot.settings ?? {};
+    const rawSettings = { ...snapshot.settings ?? {} };
+    delete rawSettings._ghost_realm_state;
+    delete rawSettings.qa_bots;
+    delete rawSettings.qa_bot_match;
+    delete rawSettings.qa_bot_language;
     const hydratedSettings = {
       ...defaultSettings,
       ...rawSettings,
@@ -6278,6 +6638,19 @@ var AfterHoursGameManager = class {
       hostDisconnectedAt: snapshot.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer,
       judgment: hydratedJudgment,
+      ghostEnteredMatchId: snapshot.ghostRealmState?.matchId ?? "m1",
+      ghostEnteredPlayerIds: (() => {
+        const set = new Set(snapshot.ghostRealmState?.ghostPlayerIds ?? []);
+        if (snapshot.phase !== "LOBBY" && snapshot.phase !== "GAME_OVER") {
+          for (const p of players.values()) {
+            if (!p.isAlive && !(snapshot.phase === "EXECUTION" && hydratedJudgment?.exilePlayerId === p.id)) {
+              set.add(p.id);
+            }
+          }
+        }
+        if (snapshot.phase === "LOBBY") set.clear();
+        return set;
+      })(),
       hasBotParticipants: Boolean(snapshot.isQaBotMatch),
       botLanguage: normalizeBotLanguage(snapshot.botLanguage),
       nightSkippedPromptIds
@@ -6504,10 +6877,10 @@ var AfterHoursGameManager = class {
   }
   createRoom(params) {
     const now = params.now ?? Date.now();
-    let code = generateRoomCode();
+    let code = generateRoomCode().toUpperCase();
     let guard = 0;
     while (this.roomIdByCode.has(code) && guard < 20) {
-      code = generateRoomCode();
+      code = generateRoomCode().toUpperCase();
       guard += 1;
     }
     const roomId = crypto.randomUUID();
@@ -6568,6 +6941,8 @@ var AfterHoursGameManager = class {
       hostDisconnectedAt: null,
       pendingAdvanceAfterSubmitTimer: null,
       judgment: null,
+      ghostEnteredMatchId: "m1",
+      ghostEnteredPlayerIds: /* @__PURE__ */ new Set(),
       botLanguage: DEFAULT_BOT_LANGUAGE
     };
     room.narratorHistory.push(room.narrator);
@@ -7259,6 +7634,8 @@ var AfterHoursGameManager = class {
     room.dayNumber = 1;
     room.cameFromMorning = false;
     room.matchId = this.nextId("match");
+    room.ghostEnteredMatchId = room.matchId;
+    room.ghostEnteredPlayerIds = /* @__PURE__ */ new Set();
     this.movementManager.resetMatchBedrooms(room.id, room.matchId);
     assertTransition(room.phase, "ROLE_ASSIGNMENT");
     room.phase = "ROLE_ASSIGNMENT";
@@ -7295,6 +7672,8 @@ var AfterHoursGameManager = class {
     room.victory = null;
     room.pendingAdvanceAfterSubmitTimer = null;
     room.matchId = this.nextId("match");
+    room.ghostEnteredMatchId = room.matchId;
+    room.ghostEnteredPlayerIds = /* @__PURE__ */ new Set();
     this.movementManager.resetMatchBedrooms(room.id, room.matchId);
     this.clearBotSchedulesForRoom(room.id);
     for (const p of room.players.values()) {
@@ -8463,6 +8842,7 @@ var AfterHoursGameManager = class {
     room.lastNightSummaryClue = resolution.lastNightSummaryClue;
     room.nightSilenceIds = resolution.silencedPlayerIds;
     const nightDeadIds = /* @__PURE__ */ new Set();
+    if (!room.ghostEnteredPlayerIds) room.ghostEnteredPlayerIds = /* @__PURE__ */ new Set();
     for (const d of resolution.deaths) {
       const target = room.players.get(d.playerId);
       const rec = room.roles.get(d.playerId);
@@ -8471,6 +8851,7 @@ var AfterHoursGameManager = class {
       target.eliminationReason = d.reason;
       target.eliminatedDay = room.dayNumber;
       nightDeadIds.add(d.playerId);
+      room.ghostEnteredPlayerIds.add(d.playerId);
       if (room.settings.revealRoleOnElimination && rec) {
         target.revealedRole = rec.roleId;
         target.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
@@ -8704,6 +9085,12 @@ var AfterHoursGameManager = class {
       assertTransition("VICTORY_CHECK", "GAME_OVER");
       this.finalizeGameOver(room, result, now);
       return;
+    }
+    if (!room.ghostEnteredPlayerIds) room.ghostEnteredPlayerIds = /* @__PURE__ */ new Set();
+    for (const p of room.players.values()) {
+      if (!p.isAlive) {
+        room.ghostEnteredPlayerIds.add(p.id);
+      }
     }
     room.lastVoteSummary = void 0;
     room.dayNumber += 1;
@@ -8983,10 +9370,17 @@ var AfterHoursGameManager = class {
       phaseStartedAt: room.phaseStartedAt,
       phaseDeadlineAt: room.pause.isPaused ? null : room.phaseDeadlineAt,
       isDisplayMode,
-      settings: {
-        ...room.settings,
-        gameMode: normalizeGameMode(room.settings?.gameMode)
-      },
+      settings: (() => {
+        const clean = { ...room.settings };
+        delete clean._ghost_realm_state;
+        delete clean.qa_bots;
+        delete clean.qa_bot_match;
+        delete clean.qa_bot_language;
+        return {
+          ...clean,
+          gameMode: normalizeGameMode(room.settings?.gameMode)
+        };
+      })(),
       players,
       self,
       pause: pauseDTO,
@@ -9072,6 +9466,13 @@ var SupabasePersistenceStore = class {
     delete persistedSettings.qa_bots;
     delete persistedSettings.qa_bot_match;
     delete persistedSettings.qa_bot_language;
+    delete persistedSettings._ghost_realm_state;
+    if (snapshot.phase !== "LOBBY" && snapshot.ghostRealmState && snapshot.ghostRealmState.ghostPlayerIds.length > 0) {
+      persistedSettings._ghost_realm_state = {
+        matchId: snapshot.ghostRealmState.matchId,
+        ghostPlayerIds: [...snapshot.ghostRealmState.ghostPlayerIds]
+      };
+    }
     if (hasBots) {
       const qaBots = {};
       for (const p of snapshot.players) {
@@ -9393,10 +9794,16 @@ var SupabasePersistenceStore = class {
       const rawQaBots = rawSettings.qa_bots && typeof rawSettings.qa_bots === "object" ? rawSettings.qa_bots : {};
       const botLanguage = normalizeBotLanguage(rawSettings.qa_bot_language);
       const isQaBotMatch = Boolean(rawSettings.qa_bot_match);
+      const rawGhostState = rawSettings._ghost_realm_state && typeof rawSettings._ghost_realm_state === "object" ? rawSettings._ghost_realm_state : null;
+      const ghostRealmState = rawGhostState && typeof rawGhostState.matchId === "string" && Array.isArray(rawGhostState.ghostPlayerIds) ? {
+        matchId: rawGhostState.matchId,
+        ghostPlayerIds: rawGhostState.ghostPlayerIds.filter((id) => typeof id === "string" && id.trim().length > 0)
+      } : void 0;
       const cleanSettings = { ...rawSettings };
       delete cleanSettings.qa_bots;
       delete cleanSettings.qa_bot_match;
       delete cleanSettings.qa_bot_language;
+      delete cleanSettings._ghost_realm_state;
       cleanSettings.gameMode = normalizeGameMode(rawSettings.gameMode);
       const seenPlayerIds = /* @__PURE__ */ new Set();
       const players = [];
@@ -9558,7 +9965,8 @@ var SupabasePersistenceStore = class {
         chat,
         idempotencyKeys: Array.isArray(sess.idempotency_keys) ? sess.idempotency_keys.map(String) : [],
         hostDisconnectedAt: toMs(sess.host_disconnected_at),
-        pendingAdvanceAfterSubmitTimer: toMs(sess.pending_advance_after_submit_at)
+        pendingAdvanceAfterSubmitTimer: toMs(sess.pending_advance_after_submit_at),
+        ...ghostRealmState ? { ghostRealmState } : {}
       });
     }
     return snapshots;
@@ -10415,6 +10823,13 @@ var movementInputSchema = z.object({
 });
 var MOVEMENT_INPUT_MIN_INTERVAL_MS = 38;
 var clients = /* @__PURE__ */ new Set();
+function computeViewerMovementZoneKey(room, playerId, isDisplayMode) {
+  if (!room) return "";
+  const player = playerId ? room.players.get(playerId) ?? null : null;
+  const lifeTag = player ? player.isAlive ? "A" : "D" : isDisplayMode ? "DISP" : "NONE";
+  const exileTag = room.phase === "EXECUTION" && playerId && room.judgment?.exilePlayerId === playerId ? "EXILE" : "STD";
+  return `${room.matchId ?? "m1"}:${room.phase}:${lifeTag}:${exileTag}`;
+}
 function pushStateToSocket(client) {
   if (client.ws.readyState !== WebSocket.OPEN) return;
   const room = manager.getRoomById(client.roomId);
@@ -10422,6 +10837,19 @@ function pushStateToSocket(client) {
   const player = client.playerId ? room.players.get(client.playerId) ?? null : null;
   const state = manager.buildClientState(room, player, client.isDisplayMode);
   client.ws.send(JSON.stringify({ type: "state", payload: state }));
+  if (room.settings.gameMode === "3d") {
+    const nextZoneKey = computeViewerMovementZoneKey(room, client.playerId, client.isDisplayMode);
+    if (nextZoneKey !== client.lastMovementZoneKey) {
+      client.lastMovementZoneKey = nextZoneKey;
+      const snapshot = manager.getMovementSnapshot(room, Date.now(), {
+        playerId: client.playerId,
+        isDisplayMode: client.isDisplayMode
+      });
+      if (snapshot && client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(JSON.stringify(snapshot));
+      }
+    }
+  }
 }
 manager.onRoomUpdate((room) => {
   for (const client of clients) {
@@ -11111,6 +11539,11 @@ wss.on("connection", (ws, req) => {
     const nextPlayerId = session.player?.id ?? null;
     if (activeClient && activeClient.roomId === session.room.id && activeClient.playerId === nextPlayerId && activeClient.isDisplayMode === session.isDisplayMode) {
       activeClient.lastPongAt = Date.now();
+      activeClient.lastMovementZoneKey = computeViewerMovementZoneKey(
+        session.room,
+        nextPlayerId,
+        session.isDisplayMode
+      );
       pushStateToSocket(activeClient);
       if (session.room.settings.gameMode === "3d") {
         const snapshot = manager.getMovementSnapshot(session.room, Date.now(), {
@@ -11130,7 +11563,12 @@ wss.on("connection", (ws, req) => {
       playerId: nextPlayerId,
       isDisplayMode: session.isDisplayMode,
       lastPongAt: Date.now(),
-      lastMovementInputAt: 0
+      lastMovementInputAt: 0,
+      lastMovementZoneKey: computeViewerMovementZoneKey(
+        session.room,
+        nextPlayerId,
+        session.isDisplayMode
+      )
     };
     clients.add(activeClient);
     manager.markConnection(session, true);

@@ -4,6 +4,7 @@ import { CouncilCharacterManager } from './councilCharacters.ts';
 import { buildProceduralGothicManor, type ProceduralManorHandle } from './proceduralManor.ts';
 import { buildProceduralGrandFoyer, type ProceduralFoyerHandle } from './proceduralFoyer.ts';
 import { buildProceduralPrivateBedroom, type ProceduralBedroomHandle } from './proceduralBedroom.ts';
+import { buildProceduralGhostRealm, type ProceduralGhostRealmHandle } from './proceduralGhostRealm.ts';
 import {
   detectWebGLSupport,
   resolveManorQualityProfile,
@@ -11,7 +12,7 @@ import {
 } from './qualityProfile.ts';
 import {
   computeExecutionAccentMultiplier,
-  resolveManorLightingPreset,
+  resolveZoneLightingPreset,
   type ManorLightingPreset,
 } from './lightingChoreography.ts';
 import type {
@@ -125,6 +126,7 @@ export class ManorEngine {
   public readonly manor: ProceduralManorHandle;
   public readonly foyer: ProceduralFoyerHandle;
   public readonly bedroom: ProceduralBedroomHandle;
+  public readonly ghostRealm: ProceduralGhostRealmHandle;
   public readonly characters: CouncilCharacterManager;
 
   private renderer: ManorRendererLike | null = null;
@@ -175,7 +177,8 @@ export class ManorEngine {
     this.quality = this.computeQualityProfile(false);
     this.lastAppliedPhase = this.sceneInput.phase;
     this.activeZone = this.resolveActiveSceneZone(this.sceneInput);
-    this.targetLighting = resolveManorLightingPreset(
+    this.targetLighting = resolveZoneLightingPreset(
+      this.activeZone,
       this.sceneInput.phase,
       this.sceneInput.isPaused
     );
@@ -210,6 +213,12 @@ export class ManorEngine {
     });
     this.scene.add(this.bedroom.root);
 
+    this.ghostRealm = buildProceduralGhostRealm({
+      shadowsEnabled: this.quality.shadowsEnabled,
+      shadowMapSize: this.quality.shadowMapSize,
+    });
+    this.scene.add(this.ghostRealm.root);
+
     this.characters = new CouncilCharacterManager(this.quality.shadowsEnabled);
     this.scene.add(this.characters.root);
 
@@ -233,9 +242,15 @@ export class ManorEngine {
     const localId = !input.isDisplayMode ? input.localPlayerId ?? null : null;
     const localPlayer = localId ? input.players.find((p) => p.id === localId) ?? null : null;
     const isAlive = localPlayer ? Boolean(localPlayer.isAlive) : false;
+    const isActiveExileParticipant = Boolean(
+      localId &&
+        input.phase === 'EXECUTION' &&
+        input.judgment?.exilePlayerId === localId
+    );
     return getSceneZoneForPhase(input.phase, {
       isAlive,
       isDisplayMode: Boolean(input.isDisplayMode || !localId),
+      isActiveExileParticipant,
     });
   }
 
@@ -295,6 +310,7 @@ export class ManorEngine {
     this.manor.setShadowsEnabled(this.quality.shadowsEnabled);
     this.foyer.setShadowsEnabled(this.quality.shadowsEnabled);
     this.bedroom.setShadowsEnabled(this.quality.shadowsEnabled);
+    this.ghostRealm.setShadowsEnabled(this.quality.shadowsEnabled);
     this.characters.setShadowsEnabled(this.quality.shadowsEnabled);
 
     try {
@@ -545,7 +561,11 @@ export class ManorEngine {
     const phaseChanged = input.phase !== this.lastAppliedPhase;
     this.lastAppliedPhase = input.phase;
 
-    this.targetLighting = resolveManorLightingPreset(input.phase, input.isPaused);
+    this.targetLighting = resolveZoneLightingPreset(
+      this.activeZone,
+      input.phase,
+      input.isPaused
+    );
 
     if (zoneChanged) {
       this.applyCameraPreset(this.camera.aspect, true, 0);
@@ -597,6 +617,7 @@ export class ManorEngine {
       this.manor.root.visible = nextZone === 'council';
       this.foyer.root.visible = nextZone === 'foyer';
       this.bedroom.root.visible = nextZone === 'bedroom';
+      this.ghostRealm.root.visible = nextZone === 'ghost_realm';
       this.characters.setActiveZone(nextZone);
       return prevZone !== nextZone;
     }
@@ -633,11 +654,25 @@ export class ManorEngine {
     const frame = evaluateExileTimeline(progress, seatSlot, ordered.length || 6);
     this.activeExileFrame = frame;
 
+    // Prior ghosts (not the active exile victim) stay isolated inside Ghost Realm even while living spectators watch Exile
+    const resolvedViewerZone = this.resolveActiveSceneZone(input);
+    if (resolvedViewerZone === 'ghost_realm') {
+      this.activeZone = 'ghost_realm';
+      this.manor.root.visible = false;
+      this.foyer.root.visible = false;
+      this.bedroom.root.visible = false;
+      this.ghostRealm.root.visible = true;
+      this.characters.setExileOverride(null);
+      this.characters.setActiveZone('ghost_realm');
+      return prevZone !== 'ghost_realm';
+    }
+
     const nextZone: ActiveSceneZone = frame.zone;
     this.activeZone = nextZone;
     this.manor.root.visible = nextZone === 'council';
     this.foyer.root.visible = nextZone === 'foyer';
     this.bedroom.root.visible = false;
+    this.ghostRealm.root.visible = false;
 
     this.manor.setPassageDoorOpen(frame.passageDoorOpen);
     this.foyer.setFrontDoorOpen(frame.frontDoorOpen);
@@ -805,6 +840,37 @@ export class ManorEngine {
       return;
     }
 
+    if (this.activeZone === 'ghost_realm') {
+      const targetFov = aspect < 1 ? 54 : 46;
+      if (this.camera.fov !== targetFov) {
+        this.camera.fov = targetFov;
+        this.camera.updateProjectionMatrix();
+      }
+      const localId = !this.sceneInput.isDisplayMode ? this.sceneInput.localPlayerId ?? null : null;
+      const focus = localId ? this.characters.getAvatarPosition(localId) : null;
+      if (focus) {
+        _camTarget.set(focus.x * 0.72, 0.95, focus.z * 0.68 - 0.35);
+        _camDesired.set(
+          THREE.MathUtils.clamp(focus.x * 0.65, -4.4, 4.4),
+          5.35,
+          THREE.MathUtils.clamp(focus.z * 0.55 + 6.4, -1.8, 7.6)
+        );
+      } else {
+        _camTarget.set(0, 0.95, -0.4);
+        _camDesired.set(0, aspect < 1 ? 6.2 : 5.5, aspect < 1 ? 7.6 : 7.2);
+      }
+      if (immediate) {
+        this.camera.position.copy(_camDesired);
+      } else {
+        const lambda = 4.4;
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, lambda, dtSec);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, lambda, dtSec);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, lambda, dtSec);
+      }
+      this.camera.lookAt(_camTarget);
+      return;
+    }
+
     // Grand Foyer camera: fixed threshold framing for Exile, or interior elevated follow/overview for Lobby/Morning
     if (this.activeExileFrame && this.activeExileFrame.zone === 'foyer') {
       const targetFov = aspect < 1 ? 56 : 50;
@@ -862,7 +928,9 @@ export class ManorEngine {
           ? this.foyer.flames
           : this.activeZone === 'bedroom'
             ? this.bedroom.flames
-            : this.manor.flames;
+            : this.activeZone === 'ghost_realm'
+              ? this.ghostRealm.flames
+              : this.manor.flames;
       for (const f of activeFlames) {
         const wave = Math.sin(this.elapsedSec * 4.2 + f.phaseOffset);
         f.mesh.scale.y = f.baseScaleY * (1 + wave * amp);
@@ -873,6 +941,8 @@ export class ManorEngine {
       } else if (this.activeZone === 'bedroom') {
         this.bedroom.candleLight.intensity = 1.85 + Math.sin(this.elapsedSec * 5.1) * 0.12;
         this.bedroom.hearthLight.intensity = 1.45 + Math.sin(this.elapsedSec * 6.8 + 0.9) * 0.14;
+      } else if (this.activeZone === 'ghost_realm') {
+        this.ghostRealm.basinGlowLight.intensity = 1.9 + Math.sin(this.elapsedSec * 2.4) * 0.14;
       }
       this.characters.animateMovement(dtSec, this.elapsedSec, false, false);
     } else if (this.prefersReducedMotion) {

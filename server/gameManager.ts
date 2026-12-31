@@ -220,6 +220,8 @@ export interface ServerRoom {
   abandonedVoterIds?: Set<string>;
   nightSkippedPromptIds?: Set<string>;
   judgment?: JudgmentStateDTO | null;
+  ghostEnteredMatchId?: string;
+  ghostEnteredPlayerIds?: Set<string>;
 }
 
 type BotStepStatus = 'pending' | 'completed' | 'permanent_failed' | 'retry_exhausted';
@@ -529,6 +531,16 @@ export class AfterHoursGameManager {
       hostDisconnectedAt: room.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: room.pendingAdvanceAfterSubmitTimer ?? null,
       judgment: room.judgment ? { ...room.judgment } : null,
+      ...(room.phase !== 'LOBBY' &&
+      room.ghostEnteredPlayerIds &&
+      room.ghostEnteredPlayerIds.size > 0
+        ? {
+            ghostRealmState: {
+              matchId: room.ghostEnteredMatchId ?? room.matchId ?? 'm1',
+              ghostPlayerIds: Array.from(room.ghostEnteredPlayerIds),
+            },
+          }
+        : {}),
       isQaBotMatch: Boolean(room.hasBotParticipants),
       botLanguage: normalizeBotLanguage(room.botLanguage),
     };
@@ -610,11 +622,15 @@ export class AfterHoursGameManager {
       .map((a) => ({ ...a }));
 
     const defaultSettings = createDefaultSettings();
-    const rawSettings = (snapshot.settings ?? {}) as Partial<RoomSettings>;
+    const rawSettings = { ...((snapshot.settings ?? {}) as unknown as Record<string, unknown>) };
+    delete rawSettings._ghost_realm_state;
+    delete rawSettings.qa_bots;
+    delete rawSettings.qa_bot_match;
+    delete rawSettings.qa_bot_language;
     const hydratedSettings: RoomSettings = {
       ...defaultSettings,
-      ...rawSettings,
-      gameMode: normalizeGameMode(rawSettings.gameMode),
+      ...(rawSettings as Partial<RoomSettings>),
+      gameMode: normalizeGameMode((rawSettings as Partial<RoomSettings>).gameMode),
     };
 
     let hydratedJudgment: JudgmentStateDTO | null = snapshot.judgment
@@ -696,6 +712,19 @@ export class AfterHoursGameManager {
       hostDisconnectedAt: snapshot.hostDisconnectedAt,
       pendingAdvanceAfterSubmitTimer: snapshot.pendingAdvanceAfterSubmitTimer,
       judgment: hydratedJudgment,
+      ghostEnteredMatchId: snapshot.ghostRealmState?.matchId ?? 'm1',
+      ghostEnteredPlayerIds: (() => {
+        const set = new Set<string>(snapshot.ghostRealmState?.ghostPlayerIds ?? []);
+        if (snapshot.phase !== 'LOBBY' && snapshot.phase !== 'GAME_OVER') {
+          for (const p of players.values()) {
+            if (!p.isAlive && !(snapshot.phase === 'EXECUTION' && hydratedJudgment?.exilePlayerId === p.id)) {
+              set.add(p.id);
+            }
+          }
+        }
+        if (snapshot.phase === 'LOBBY') set.clear();
+        return set;
+      })(),
       hasBotParticipants: Boolean(snapshot.isQaBotMatch),
       botLanguage: normalizeBotLanguage(snapshot.botLanguage),
       nightSkippedPromptIds,
@@ -987,10 +1016,10 @@ export class AfterHoursGameManager {
     now?: number;
   }): { room: ServerRoom; host: ServerPlayer; sessionToken: string } {
     const now = params.now ?? Date.now();
-    let code = generateRoomCode();
+    let code = generateRoomCode().toUpperCase();
     let guard = 0;
     while (this.roomIdByCode.has(code) && guard < 20) {
-      code = generateRoomCode();
+      code = generateRoomCode().toUpperCase();
       guard += 1;
     }
 
@@ -1054,6 +1083,8 @@ export class AfterHoursGameManager {
       hostDisconnectedAt: null,
       pendingAdvanceAfterSubmitTimer: null,
       judgment: null,
+      ghostEnteredMatchId: 'm1',
+      ghostEnteredPlayerIds: new Set(),
       botLanguage: DEFAULT_BOT_LANGUAGE,
     };
     room.narratorHistory.push(room.narrator);
@@ -1943,6 +1974,8 @@ export class AfterHoursGameManager {
     room.dayNumber = 1;
     room.cameFromMorning = false;
     room.matchId = this.nextId('match');
+    room.ghostEnteredMatchId = room.matchId;
+    room.ghostEnteredPlayerIds = new Set();
     this.movementManager.resetMatchBedrooms(room.id, room.matchId);
 
     assertTransition(room.phase, 'ROLE_ASSIGNMENT');
@@ -1985,6 +2018,8 @@ export class AfterHoursGameManager {
     room.pendingAdvanceAfterSubmitTimer = null;
     // NOTE: Do NOT clear room.hasBotParticipants because room.sessionId is reused across restarts.
     room.matchId = this.nextId('match');
+    room.ghostEnteredMatchId = room.matchId;
+    room.ghostEnteredPlayerIds = new Set();
     this.movementManager.resetMatchBedrooms(room.id, room.matchId);
     this.clearBotSchedulesForRoom(room.id);
 
@@ -3451,8 +3486,9 @@ export class AfterHoursGameManager {
     room.lastNightSummaryClue = resolution.lastNightSummaryClue;
     room.nightSilenceIds = resolution.silencedPlayerIds;
 
-    // Apply deaths
+    // Apply deaths and transfer fallen guests into Ghost Realm upon Dawn
     const nightDeadIds = new Set<string>();
+    if (!room.ghostEnteredPlayerIds) room.ghostEnteredPlayerIds = new Set();
     for (const d of resolution.deaths) {
       const target = room.players.get(d.playerId);
       const rec = room.roles.get(d.playerId);
@@ -3461,6 +3497,7 @@ export class AfterHoursGameManager {
       target.eliminationReason = d.reason;
       target.eliminatedDay = room.dayNumber;
       nightDeadIds.add(d.playerId);
+      room.ghostEnteredPlayerIds.add(d.playerId);
       if (room.settings.revealRoleOnElimination && rec) {
         target.revealedRole = rec.roleId;
         target.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
@@ -3759,6 +3796,14 @@ export class AfterHoursGameManager {
       assertTransition('VICTORY_CHECK', 'GAME_OVER');
       this.finalizeGameOver(room, result, now);
       return;
+    }
+
+    // Transfer any newly exiled / eliminated participant cleanly into Ghost Realm after Judgment ends
+    if (!room.ghostEnteredPlayerIds) room.ghostEnteredPlayerIds = new Set();
+    for (const p of room.players.values()) {
+      if (!p.isAlive) {
+        room.ghostEnteredPlayerIds.add(p.id);
+      }
     }
 
     // Clear stale voting tally summary before entering the next night cycle
@@ -4115,10 +4160,17 @@ export class AfterHoursGameManager {
       phaseStartedAt: room.phaseStartedAt,
       phaseDeadlineAt: room.pause.isPaused ? null : room.phaseDeadlineAt,
       isDisplayMode,
-      settings: {
-        ...room.settings,
-        gameMode: normalizeGameMode(room.settings?.gameMode),
-      },
+      settings: (() => {
+        const clean = { ...(room.settings as unknown as Record<string, unknown>) };
+        delete clean._ghost_realm_state;
+        delete clean.qa_bots;
+        delete clean.qa_bot_match;
+        delete clean.qa_bot_language;
+        return {
+          ...(clean as unknown as RoomSettings),
+          gameMode: normalizeGameMode(room.settings?.gameMode),
+        };
+      })(),
       players,
       self,
       pause: pauseDTO,

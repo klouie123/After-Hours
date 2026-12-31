@@ -248,6 +248,27 @@ export class CouncilCharacterManager {
     transparent: true,
     opacity: 1,
   });
+  // Uniform neutral spectral appearance shared identically by ALL ghosts (zero role/faction/hue leaks)
+  private readonly spectralCloakMat = new THREE.MeshStandardMaterial({
+    color: 0x8eaad4,
+    emissive: 0x274469,
+    emissiveIntensity: 0.36,
+    roughness: 0.58,
+    metalness: 0.08,
+    flatShading: true,
+    transparent: true,
+    opacity: 0.62,
+  });
+  private readonly spectralHeadMat = new THREE.MeshStandardMaterial({
+    color: 0xb7cce6,
+    emissive: 0x2b4b73,
+    emissiveIntensity: 0.3,
+    roughness: 0.55,
+    metalness: 0.05,
+    flatShading: true,
+    transparent: true,
+    opacity: 0.66,
+  });
   private exileOverride: ExileCharacterOverride | null = null;
   private fadedExileRigId: string | null = null;
   private shadowsEnabled = false;
@@ -350,17 +371,39 @@ export class CouncilCharacterManager {
     }
   }
 
+  private applySpectralAppearance(rig: AvatarRig, spectral: boolean): void {
+    const targetCloak = spectral ? this.spectralCloakMat : rig.baseCloakMat;
+    const targetHead = spectral ? this.spectralHeadMat : rig.baseHeadMat;
+    for (const m of rig.cloakMeshes) {
+      if (m.material !== targetCloak) {
+        m.material = targetCloak;
+      }
+    }
+    if (rig.headMesh && rig.headMesh.material !== targetHead) {
+      rig.headMesh.material = targetHead;
+    }
+  }
+
   private refreshZoneVisibility(): void {
     this.chairsRoot.visible = this.activeZone === 'council';
     for (const rig of this.avatarRigs) {
       if (this.exileOverride && this.exileOverride.playerId === rig.playerId) {
+        if (this.fadedExileRigId !== rig.playerId) {
+          this.applySpectralAppearance(rig, false);
+        }
         rig.group.visible =
           this.activeZone === this.exileOverride.zone && this.exileOverride.exteriorFade < 0.995;
         continue;
       }
-      if (this.activeZone === 'council') {
-        rig.group.visible = true;
-      } else if (this.activeZone === 'foyer') {
+      if (this.activeZone === 'ghost_realm') {
+        rig.group.visible = rig.isEliminated;
+        this.applySpectralAppearance(rig, rig.isEliminated);
+        continue;
+      }
+      if (this.fadedExileRigId !== rig.playerId) {
+        this.applySpectralAppearance(rig, false);
+      }
+      if (this.activeZone === 'council' || this.activeZone === 'foyer') {
         rig.group.visible = !rig.isEliminated;
       } else {
         // Strict bedroom isolation: show ONLY the authenticated living owner's avatar.
@@ -464,8 +507,8 @@ export class CouncilCharacterManager {
           this.applyActorTarget(rig, actor, reducedMotion);
         }
       }
-      // Return any player absent from the snapshot smoothly back to their own seat (outside bedroom)
-      if (this.activeZone !== 'bedroom') {
+      // Return any player absent from the snapshot smoothly back to their own seat (outside bedroom and ghost_realm)
+      if (this.activeZone !== 'bedroom' && this.activeZone !== 'ghost_realm') {
         for (const rig of this.avatarRigs) {
           if (!seen.has(rig.playerId)) {
             this.lastMovementByPlayerId.delete(rig.playerId);
@@ -558,8 +601,8 @@ export class CouncilCharacterManager {
         continue;
       }
 
-      if (rig.isEliminated) {
-        // Eliminated players always stay seated and still at their chair
+      if (rig.isEliminated && this.activeZone !== 'ghost_realm') {
+        // Eliminated players outside Ghost Realm (or in Game Over wrap-up) stay seated and still at their chair
         rig.group.position.set(rig.seatX, rig.seatY, rig.seatZ);
         rig.group.rotation.set(0, rig.seatYaw, 0);
         this.applyPoseGeometry(rig, 'seated', 0);
@@ -586,7 +629,14 @@ export class CouncilCharacterManager {
 
       rig.group.rotation.x = 0;
       rig.group.rotation.z = 0;
-      const groundY = this.activeZone === 'foyer' || this.activeZone === 'bedroom' ? 0 : rig.seatY;
+      const inGhostRealm = this.activeZone === 'ghost_realm' && rig.isEliminated;
+      const spectralHoverY = inGhostRealm
+        ? 0.14 + Math.sin(elapsedSec * 2.0 + rig.phaseOffset) * 0.045
+        : 0;
+      const groundY =
+        this.activeZone === 'foyer' || this.activeZone === 'bedroom' || inGhostRealm
+          ? spectralHoverY
+          : rig.seatY;
 
       if (dtSec > 0) {
         rig.group.position.x = THREE.MathUtils.damp(
@@ -613,16 +663,16 @@ export class CouncilCharacterManager {
         (rig.pose === 'walking' && rig.speed > 0.08) || distToTarget > 0.08;
       const effectivePose: MovementPose = isMoving
         ? 'walking'
-        : this.activeZone === 'foyer' || this.activeZone === 'bedroom'
+        : this.activeZone === 'foyer' || this.activeZone === 'bedroom' || inGhostRealm
           ? 'standing'
           : rig.pose;
 
       if (effectivePose === 'walking') {
         const strideSpeed = Math.max(0.5, Math.min(2.8, rig.speed || 1.4));
         rig.walkPhase += dtSec * (4.6 * strideSpeed);
-        const swing = Math.sin(rig.walkPhase) * 0.28 * Math.min(1, strideSpeed / 1.4);
+        const swing = Math.sin(rig.walkPhase) * (inGhostRealm ? 0.18 : 0.28) * Math.min(1, strideSpeed / 1.4);
         this.applyPoseGeometry(rig, 'walking', swing);
-        rig.group.position.y = groundY + Math.abs(Math.sin(rig.walkPhase)) * 0.025;
+        rig.group.position.y = groundY + (inGhostRealm ? 0 : Math.abs(Math.sin(rig.walkPhase)) * 0.025);
       } else if (effectivePose === 'standing') {
         rig.walkPhase = 0;
         this.applyPoseGeometry(rig, 'standing', 0);
@@ -676,13 +726,16 @@ export class CouncilCharacterManager {
     actor: MovementActorState,
     reducedMotion: boolean
   ): void {
-    if (rig.isEliminated) {
+    if (rig.isEliminated && this.activeZone !== 'ghost_realm') {
       rig.targetX = rig.seatX;
       rig.targetZ = rig.seatZ;
       rig.targetYaw = rig.seatYaw;
       rig.pose = 'seated';
       rig.speed = 0;
       this.snapRigToTarget(rig);
+      return;
+    }
+    if (this.activeZone === 'ghost_realm' && !rig.isEliminated) {
       return;
     }
 
@@ -718,15 +771,23 @@ export class CouncilCharacterManager {
       this.applyPoseGeometry(rig, 'sleeping', 0);
       return;
     }
-    const groundY = this.activeZone === 'foyer' || this.activeZone === 'bedroom' ? 0 : rig.seatY;
+    const inGhostRealm = this.activeZone === 'ghost_realm' && rig.isEliminated;
+    const groundY =
+      this.activeZone === 'foyer' || this.activeZone === 'bedroom'
+        ? 0
+        : inGhostRealm
+          ? 0.14
+          : rig.seatY;
     rig.group.position.set(rig.targetX, groundY, rig.targetZ);
     rig.group.rotation.set(0, rig.targetYaw, 0);
     rig.walkPhase = 0;
-    const pose: MovementPose = rig.isEliminated
-      ? 'seated'
-      : (this.activeZone === 'foyer' || this.activeZone === 'bedroom') && rig.pose === 'seated'
-        ? 'standing'
-        : rig.pose;
+    const pose: MovementPose =
+      rig.isEliminated && !inGhostRealm
+        ? 'seated'
+        : (this.activeZone === 'foyer' || this.activeZone === 'bedroom' || inGhostRealm) &&
+            rig.pose === 'seated'
+          ? 'standing'
+          : rig.pose;
     this.applyPoseGeometry(rig, pose, 0);
   }
 
@@ -1034,7 +1095,7 @@ export class CouncilCharacterManager {
 
       // Re-apply last known movement state so roster updates never cause a visual jump
       const known = this.lastMovementByPlayerId.get(player.id);
-      if (known && !rig.isEliminated) {
+      if (known && (!rig.isEliminated || this.activeZone === 'ghost_realm')) {
         this.applyActorTarget(rig, known, true);
       }
 
@@ -1061,6 +1122,8 @@ export class CouncilCharacterManager {
     this.eliminatedCloakMat.dispose();
     this.exileFadeCloakMat.dispose();
     this.exileFadeHeadMat.dispose();
+    this.spectralCloakMat.dispose();
+    this.spectralHeadMat.dispose();
     this.candleWaxMat.dispose();
     this.readyFlameMat.dispose();
     for (const mat of this.playerCloakMats.values()) {

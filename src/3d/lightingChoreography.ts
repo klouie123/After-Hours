@@ -1,4 +1,5 @@
 import type { GamePhase } from '../../shared/types.ts';
+import type { ActiveSceneZone } from '../../shared/manorMovement.ts';
 
 export interface ManorLightingPreset {
   phase: GamePhase;
@@ -315,6 +316,48 @@ export function resolveManorLightingPreset(
     chandelierIntensity: base.chandelierIntensity * 0.8,
     windowEmissiveIntensity: base.windowEmissiveIntensity * 0.82,
     fogDensity: Math.min(0.05, base.fogDensity + 0.004),
+    flameBreathAmplitude: 0,
+  };
+}
+
+export function resolveZoneLightingPreset(
+  zone: ActiveSceneZone,
+  phase: GamePhase,
+  isPaused: boolean
+): ManorLightingPreset {
+  if (zone !== 'ghost_realm') {
+    return resolveManorLightingPreset(phase, isPaused);
+  }
+  const base: ManorLightingPreset = {
+    phase,
+    moodLabel: 'ghost_realm_sanctuary',
+    hemiSkyColor: 0x4c6896,
+    hemiGroundColor: 0x0f1422,
+    hemiIntensity: 0.66,
+    keyColor: 0x9ec4f0,
+    keyIntensity: 1.15,
+    rimColor: 0x6e98cf,
+    rimIntensity: 0.82,
+    candelabraColor: 0x76b2f0,
+    candelabraIntensity: 1.9,
+    chandelierColor: 0x80a8d8,
+    chandelierIntensity: 0.9,
+    windowEmissiveColor: 0x2c4b75,
+    windowEmissiveIntensity: 0.95,
+    flameColor: 0x9bd0ff,
+    backgroundColor: 0x070b14,
+    fogDensity: 0.044,
+    dampLambda: 2.0,
+    flameBreathAmplitude: 0.06,
+  };
+  if (!isPaused) return base;
+  return {
+    ...base,
+    moodLabel: 'ghost_realm_sanctuary_paused',
+    hemiIntensity: base.hemiIntensity * 0.88,
+    keyIntensity: base.keyIntensity * PAUSED_LIGHTING_SCALE,
+    candelabraIntensity: base.candelabraIntensity * 0.85,
+    fogDensity: Math.min(0.052, base.fogDensity + 0.004),
     flameBreathAmplitude: 0,
   };
 }

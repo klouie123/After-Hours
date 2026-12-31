@@ -90,6 +90,7 @@ export interface PersistedRoomSnapshot {
   hostDisconnectedAt: number | null;
   pendingAdvanceAfterSubmitTimer: number | null;
   judgment?: JudgmentStateDTO | null;
+  ghostRealmState?: { matchId: string; ghostPlayerIds: string[] };
   isQaBotMatch?: boolean;
   botLanguage?: BotLanguage;
 }

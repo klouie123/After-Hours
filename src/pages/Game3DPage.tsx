@@ -399,12 +399,25 @@ export function Game3DPage({
       remainingMs <= NIGHT_ACTION_CUTOFF_MS
   );
 
+  const isActiveExileTarget = Boolean(
+    state.phase === 'EXECUTION' &&
+      state.judgment?.exilePlayerId &&
+      state.self &&
+      state.judgment.exilePlayerId === state.self.id
+  );
+  const isGhostInGhostRealm = Boolean(
+    !state.isDisplayMode &&
+      state.self &&
+      !state.self.isAlive &&
+      !isActiveExileTarget &&
+      state.phase !== 'LOBBY' &&
+      state.phase !== 'GAME_OVER'
+  );
   const movementActive = Boolean(
     !state.isDisplayMode &&
       state.self &&
-      state.self.isAlive &&
       !state.pause.isPaused &&
-      isMovementAllowedInPhase(state.phase)
+      ((state.self.isAlive && isMovementAllowedInPhase(state.phase)) || isGhostInGhostRealm)
   );
   const { setJoystickVector } = useHumanMovement({
     enabled: movementActive,
@@ -1069,7 +1082,9 @@ export function Game3DPage({
 
       {state.self && !state.self.isAlive && state.phase !== 'GAME_OVER' && (
         <PixelNotice tone="info" icon={<Skull className="w-4 h-4 text-[#95BCE5]" aria-hidden="true" />}>
-          You have been eliminated and are now observing. Ghost chat is open in Chat.
+          {isGhostInGhostRealm
+            ? 'Inside the Ghost Realm sanctuary — roam freely and speak in Ghost chat.'
+            : 'You have been eliminated and are now observing. Ghost chat is open in Chat.'}
         </PixelNotice>
       )}
 
@@ -1306,7 +1321,9 @@ export function Game3DPage({
     rawOverlayNotices.push({
       id: `eliminated:${state.phase}`,
       tone: 'info',
-      text: 'Eliminated — Ghost chat is open in Chat.',
+      text: isGhostInGhostRealm
+        ? 'Ghost Realm — roam freely and use Ghost chat.'
+        : 'Eliminated — Ghost chat is open in Chat.',
       dismissible: true,
     });
   }

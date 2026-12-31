@@ -89,6 +89,17 @@ export class SupabasePersistenceStore implements PersistenceRepository {
     delete persistedSettings.qa_bots;
     delete persistedSettings.qa_bot_match;
     delete persistedSettings.qa_bot_language;
+    delete persistedSettings._ghost_realm_state;
+    if (
+      snapshot.phase !== 'LOBBY' &&
+      snapshot.ghostRealmState &&
+      snapshot.ghostRealmState.ghostPlayerIds.length > 0
+    ) {
+      persistedSettings._ghost_realm_state = {
+        matchId: snapshot.ghostRealmState.matchId,
+        ghostPlayerIds: [...snapshot.ghostRealmState.ghostPlayerIds],
+      };
+    }
     if (hasBots) {
       const qaBots: Record<
         string,
@@ -531,10 +542,25 @@ export class SupabasePersistenceStore implements PersistenceRepository {
           : {};
       const botLanguage: BotLanguage = normalizeBotLanguage(rawSettings.qa_bot_language);
       const isQaBotMatch = Boolean(rawSettings.qa_bot_match);
+      const rawGhostState =
+        rawSettings._ghost_realm_state && typeof rawSettings._ghost_realm_state === 'object'
+          ? (rawSettings._ghost_realm_state as { matchId?: unknown; ghostPlayerIds?: unknown })
+          : null;
+      const ghostRealmState =
+        rawGhostState &&
+        typeof rawGhostState.matchId === 'string' &&
+        Array.isArray(rawGhostState.ghostPlayerIds)
+          ? {
+              matchId: rawGhostState.matchId,
+              ghostPlayerIds: rawGhostState.ghostPlayerIds
+                .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
+            }
+          : undefined;
       const cleanSettings: Record<string, unknown> = { ...rawSettings };
       delete cleanSettings.qa_bots;
       delete cleanSettings.qa_bot_match;
       delete cleanSettings.qa_bot_language;
+      delete cleanSettings._ghost_realm_state;
       cleanSettings.gameMode = normalizeGameMode(rawSettings.gameMode);
 
       const seenPlayerIds = new Set<string>();
@@ -740,6 +766,7 @@ export class SupabasePersistenceStore implements PersistenceRepository {
           : [],
         hostDisconnectedAt: toMs(sess.host_disconnected_at),
         pendingAdvanceAfterSubmitTimer: toMs(sess.pending_advance_after_submit_at),
+        ...(ghostRealmState ? { ghostRealmState } : {}),
       });
     }
 

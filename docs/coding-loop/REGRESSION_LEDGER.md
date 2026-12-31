@@ -375,5 +375,28 @@
 | Production & Applet Build | `compile_applet` + `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `1.42s`, `server.js` `422.3kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-CfXgPBPH.js` (`22.29 kB`), `Game3DPage-Dd6PRVaH.js` (`48.83 kB`), `useHumanMovement-BdMzOt6K.js` (`642.30 kB`); `index-BE3Pw9Aa.js` (`1,100.93 kB`) |
 | 2D Entry Bundle Isolation | `grep -oE ... dist/assets/index-BE3Pw9Aa.js` | **`ZERO_MATCHES`** | `VERIFIED` | Zero `WebGLRenderer`/`PerspectiveCamera`/`proceduralFoyer`/`proceduralBedroom`/`VirtualJoystick`/`LandscapeOrientationGate`/`NightSkillCardFlight`/`evaluateExileTimeline`/`FOYER_OBSTACLES`/`BEDROOM_OBSTACLES`/`exile-banner`; `GamePage.tsx`, `LobbyPage.tsx`, `game/*`, and `supabase/migrations/*` untouched |
 | Non-Blocking Pre-Existing Note | Headless test & Stage 6E (23) timing note | **Recorded** | `VERIFIED` | `THREE.Material: parameter 'map' has value of undefined.` in Node without browser canvas; Stage 6E (23) observed once (~5.8% probability) rolling two consecutive idle dwells inside its 12s loop before passing cleanly in final 259/259 suite run |
+| Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; unlocked Stage 7E-A audit |
+
+---
+
+## Stage 7E-A *THE FORGOTTEN EVIDENCE* Ghost Realm Audit Ledger (Read-Only)
+
+| Check / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- |
+| Application Source Code Integrity | **0 source files modified** | `VERIFIED` | Strictly read-only audit: `src/`, `server/`, `game/`, `shared/`, `server.ts`, `tests/`, `supabase/`, and `package.json` 100% untouched |
+| Stage 7E-A Audit Report | Created `docs/dual-mode-architecture/STAGE7E_A_GHOST_REALM_FORGOTTEN_EVIDENCE_AUDIT.md` | `VERIFIED` | Covers Ghost Realm `ProceduralGhostRealm` (`<=4` lights), non-role spectral avatars, `canViewerObserveActor` ghost-to-living exclusion fix, Stage 7D exile handoff, 5 server-verified task categories + `6–20` scaling, equal-weight fairness, truthful non-identifying Clue engine, bot ghost pathing/tasks, threat model, zero-migration JSONB persistence, and 24-case Stage 7E test plan |
+| Automated Tests / Lint / Build | **NOT RE-RUN (read-only docs turn)** | `VERIFIED` | Last verified code baseline remains Stage 7D (`259/259` suites, `tsc --noEmit` 0 errors, `npm run build` green, `ZERO_MATCHES` 2D entry bundle) |
 | Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7E without explicit human approval** |
 
+---
+
+## Stage 7E-1 Ghost Realm Foundation & Server-Authoritative Zone Isolation Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 264 test suites passed** | `VERIFIED` | `259` prior suites + `5` Stage 7E-1 suites (`tests/stage7e1GhostRealmFoundation.test.ts`): bidirectional zone isolation & cache quarantine, Stage 7D exile/Dawn handoff, Cloister bounds/movement/pause freeze/uniform spectral avatars (`<=4` lights, zero 7E-2 objects), ghost chat/HUD gating/JSONB membership round-trip, and 2D isolation |
+| TypeScript & Applet Lint | `npm run lint` (`tsc --noEmit`) + `lint_applet` | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `2.36s`, `server.js` `442.8kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-CHxzBgLg.js` (`22.29 kB`), `Game3DPage-DIG858_n.js` (`49.16 kB`), `useHumanMovement-C99VR7vo.js` (`652.06 kB`); `index-Dbhe_GbP.js` (`1,101.55 kB`) |
+| 2D Entry Bundle Isolation | `grep -qIE 'proceduralGhostRealm\|GhostRealm\|ManorEngine\|THREE\.WebGLRenderer\|WebGLRenderer' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE`** | `VERIFIED` | Zero Three.js / Ghost Realm runtime imports in `dist/assets/index-*.js`; `GamePage.tsx` and `LobbyPage.tsx` untouched |
+| Real Bug Caught & Fixed | `SupabasePersistenceStore.loadActiveRoomSnapshots()` + `server/gameManager.ts` + `tests/stage7e1GhostRealmFoundation.test.ts` | **Fixed** | `VERIFIED` | Returned hydrated `ghostRealmState` in `loadActiveRoomSnapshots()`; fixed `snapshot.settings` strict cast; aligned Stage 7E-1 test calls (`roomCode`, `submitNightAction`, `buildClientState`, `sendChatMessage`, `flushPendingWrites`, `recoverFromPersistence`, `pauseGame`/`resumeGame`, `updatePlayers`/`animateIdle`/`getAvatarRigs`, `data-virtual-joystick="true"`) and added deterministic night-kill helper |
+| Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7E-2 / 7E-3 without explicit human approval** |

@@ -449,9 +449,25 @@ interface SocketClient {
   isDisplayMode: boolean;
   lastPongAt: number;
   lastMovementInputAt: number;
+  lastMovementZoneKey: string;
 }
 
 const clients = new Set<SocketClient>();
+
+function computeViewerMovementZoneKey(
+  room: ReturnType<typeof manager.getRoomById>,
+  playerId: string | null,
+  isDisplayMode: boolean
+): string {
+  if (!room) return '';
+  const player = playerId ? room.players.get(playerId) ?? null : null;
+  const lifeTag = player ? (player.isAlive ? 'A' : 'D') : isDisplayMode ? 'DISP' : 'NONE';
+  const exileTag =
+    room.phase === 'EXECUTION' && playerId && room.judgment?.exilePlayerId === playerId
+      ? 'EXILE'
+      : 'STD';
+  return `${room.matchId ?? 'm1'}:${room.phase}:${lifeTag}:${exileTag}`;
+}
 
 function pushStateToSocket(client: SocketClient): void {
   if (client.ws.readyState !== WebSocket.OPEN) return;
@@ -460,6 +476,19 @@ function pushStateToSocket(client: SocketClient): void {
   const player = client.playerId ? room.players.get(client.playerId) ?? null : null;
   const state = manager.buildClientState(room, player, client.isDisplayMode);
   client.ws.send(JSON.stringify({ type: 'state', payload: state }));
+  if (room.settings.gameMode === '3d') {
+    const nextZoneKey = computeViewerMovementZoneKey(room, client.playerId, client.isDisplayMode);
+    if (nextZoneKey !== client.lastMovementZoneKey) {
+      client.lastMovementZoneKey = nextZoneKey;
+      const snapshot = manager.getMovementSnapshot(room, Date.now(), {
+        playerId: client.playerId,
+        isDisplayMode: client.isDisplayMode,
+      });
+      if (snapshot && client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(JSON.stringify(snapshot));
+      }
+    }
+  }
 }
 
 manager.onRoomUpdate((room) => {
@@ -1276,6 +1305,11 @@ wss.on('connection', (ws, req) => {
       activeClient.isDisplayMode === session.isDisplayMode
     ) {
       activeClient.lastPongAt = Date.now();
+      activeClient.lastMovementZoneKey = computeViewerMovementZoneKey(
+        session.room,
+        nextPlayerId,
+        session.isDisplayMode
+      );
       pushStateToSocket(activeClient);
       if (session.room.settings.gameMode === '3d') {
         const snapshot = manager.getMovementSnapshot(session.room, Date.now(), {
@@ -1298,6 +1332,11 @@ wss.on('connection', (ws, req) => {
       isDisplayMode: session.isDisplayMode,
       lastPongAt: Date.now(),
       lastMovementInputAt: 0,
+      lastMovementZoneKey: computeViewerMovementZoneKey(
+        session.room,
+        nextPlayerId,
+        session.isDisplayMode
+      ),
     };
     clients.add(activeClient);
     manager.markConnection(session, true);

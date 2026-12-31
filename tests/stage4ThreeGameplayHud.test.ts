@@ -483,7 +483,8 @@ export function registerStage4ThreeGameplayHudTests(test: TestFn): void {
     assert.equal(execHtml.includes('Guest 6 Voted Out'), true);
     assert.equal(execHtml.includes('Anonymous Ballot Tallies (Voter Identities Hidden)'), true);
     assert.equal(execHtml.includes('Revealed identity: Bodyguard'), true);
-    assert.equal(execHtml.includes('You have been eliminated and are now observing. Ghost chat is open in Chat.'), true);
+    // Stage 7E-1: already-eliminated 3D participants reside in the Ghost Realm rather than observing living zones
+    assert.equal(execHtml.includes('Inside the Ghost Realm sanctuary — roam freely and speak in Ghost chat.'), true);
     assert.equal(execHtml.includes('backdrop-blur'), false);
   });
 

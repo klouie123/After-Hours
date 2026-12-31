@@ -21,18 +21,19 @@ export type WaypointKind =
   | 'foyer_entry'
   | 'foyer_passage'
   | 'bedroom_floor'
-  | 'bedroom_bed';
+  | 'bedroom_bed'
+  | 'ghost_center'
+  | 'ghost_cloister'
+  | 'ghost_alcove';
 
 /**
  * Authoritative zone membership for every 3D actor.
- * Active in Stage 7C: `'foyer'`, `'council'`, and `'bedroom:<roomId>:<matchId>:<playerId>'`
- * (legacy `'bedroom:<playerId>'` is also recognized by authorization helpers).
- * `'ghost_realm'` remains reserved and strictly filtered for future stages.
+ * Active in Stage 7E-1: `'foyer'`, `'council'`, `'bedroom:<roomId>:<matchId>:<playerId>'`, and `'ghost_realm'`.
  */
 export type ManorZone = 'foyer' | 'council' | `bedroom:${string}` | 'ghost_realm';
 
 export type ActiveStage7BZone = 'foyer' | 'council';
-export type ActiveSceneZone = 'foyer' | 'council' | 'bedroom';
+export type ActiveSceneZone = 'foyer' | 'council' | 'bedroom' | 'ghost_realm';
 
 /**
  * Server-authoritative final submission cutoff for 3D Night Actions (ms before dawn deadline).
@@ -69,7 +70,7 @@ export interface ManorWaypointNode {
 }
 
 export interface ManorWaypointGraph {
-  zone: ActiveStage7BZone;
+  zone: ManorZone;
   playerCount: number;
   seatRadius: number;
   tableRadius: number;
@@ -153,12 +154,24 @@ export function getZoneForPhase(phase: GamePhase): ActiveStage7BZone {
 
 /**
  * Maps every game phase to the viewer's rendered 3D scene zone.
- * Display Mode and eliminated viewers never enter private bedrooms during night phases.
+ * - Eliminated participants (except the actively-exiling Stage 7D victim during EXECUTION, LOBBY, and GAME_OVER)
+ *   enter `'ghost_realm'`.
+ * - Display Mode and unauthenticated viewers NEVER enter `'ghost_realm'` or `'bedroom'`.
  */
 export function getSceneZoneForPhase(
   phase: GamePhase,
-  options?: { isAlive?: boolean; isDisplayMode?: boolean }
+  options?: { isAlive?: boolean; isDisplayMode?: boolean; isActiveExileParticipant?: boolean }
 ): ActiveSceneZone {
+  if (
+    options &&
+    options.isAlive === false &&
+    !options.isDisplayMode &&
+    !options.isActiveExileParticipant &&
+    phase !== 'LOBBY' &&
+    phase !== 'GAME_OVER'
+  ) {
+    return 'ghost_realm';
+  }
   if (phase === 'LOBBY' || phase === 'MORNING_ANNOUNCEMENT') {
     return 'foyer';
   }
@@ -231,26 +244,48 @@ export function parseBedroomZone(zone: string): ParsedBedroomZone | null {
  * Server-side authorization gate determining whether a given viewer socket may
  * receive movement coordinates for an actor currently residing in `actorZone`.
  *
- * - Public zones (`'foyer'`, `'council'`) are visible to authenticated room clients.
- * - `'bedroom:...'` is strictly private to its exact owner within matching room/match (never shared displays or others).
- * - `'ghost_realm'` is strictly private to eliminated players (never living players or shared displays).
+ * Strict bidirectional isolation:
+ * - Unauthenticated viewers (`!isDisplayMode && !viewerPlayerId`): observe NOTHING.
+ * - Living player (`isViewerAlive === true`): may observe `'foyer'`, `'council'`, and their own
+ *   `'bedroom:<roomId>:<matchId>:<self>'`; NEVER observes `'ghost_realm'` or other bedrooms.
+ * - Display Mode (`isDisplayMode === true`): may observe `'foyer'` and `'council'`; NEVER observes
+ *   `'ghost_realm'` or any `'bedroom:...'`.
+ * - Ghost player (`!isDisplayMode && viewerPlayerId && !isViewerAlive`):
+ *   - Outside `LOBBY` / `GAME_OVER` and when NOT actively walking Stage 7D's Exile (`!isViewerCurrentlyExiling`):
+ *     observes `'ghost_realm'` ONLY and NEVER observes `'foyer'`, `'council'`, or `'bedroom:...'`.
+ *   - During their own active Stage 7D Exile walk (`isViewerCurrentlyExiling === true`), sees `'foyer'`/`'council'`
+ *     until Dawn / post-Execution transfer into `'ghost_realm'`.
  */
 export function canViewerObserveActor(
   viewerPlayerId: string | null,
   isViewerAlive: boolean,
   isDisplayMode: boolean,
   actorZone: ManorZone,
-  scope?: { roomId?: string; matchId?: string }
+  scope?: {
+    roomId?: string;
+    matchId?: string;
+    isViewerCurrentlyExiling?: boolean;
+    phase?: GamePhase;
+  }
 ): boolean {
+  if (!isDisplayMode && !viewerPlayerId) {
+    return false;
+  }
   if (actorZone === 'foyer' || actorZone === 'council') {
-    return true;
+    if (isDisplayMode) return true;
+    if (scope?.phase === 'LOBBY' || scope?.phase === 'GAME_OVER' || scope?.isViewerCurrentlyExiling) {
+      return true;
+    }
+    return isViewerAlive;
   }
   if (actorZone === 'ghost_realm') {
     if (isDisplayMode || !viewerPlayerId) return false;
+    if (scope?.phase === 'GAME_OVER') return false;
+    if (scope?.isViewerCurrentlyExiling) return false;
     return !isViewerAlive;
   }
   if (actorZone.startsWith('bedroom:')) {
-    if (isDisplayMode || !viewerPlayerId) return false;
+    if (isDisplayMode || !viewerPlayerId || !isViewerAlive) return false;
     const parsed = parseBedroomZone(actorZone);
     if (!parsed) return false;
     if (scope?.roomId && parsed.roomId && parsed.roomId !== scope.roomId.replace(/:/g, '_')) {
@@ -743,6 +778,9 @@ export function isValidManorPosition(
   if (graph.zone === 'foyer') {
     return isValidFoyerPosition(x, z);
   }
+  if (graph.zone === 'ghost_realm') {
+    return isValidGhostRealmPosition(x, z);
+  }
   if (isBedroomZone(graph.zone)) {
     return isValidBedroomPosition(x, z);
   }
@@ -1158,4 +1196,158 @@ export function evaluateExileTimeline(
     inCutTransition: false,
   };
 }
+
+// --- Shared Ghost Realm Sanctuary Constants (1:1 single source of truth with src/3d/proceduralGhostRealm.ts) ---
+export const GHOST_REALM_HALF_WIDTH = 9.2;
+export const GHOST_REALM_HALF_DEPTH = 8.4;
+export const GHOST_REALM_ACTOR_RADIUS = 0.4;
+
+export const GHOST_REALM_WALKABLE_BOUNDS = {
+  minX: -GHOST_REALM_HALF_WIDTH + 0.9,
+  maxX: GHOST_REALM_HALF_WIDTH - 0.9,
+  minZ: -GHOST_REALM_HALF_DEPTH + 0.9,
+  maxZ: GHOST_REALM_HALF_DEPTH - 0.9,
+} as const;
+
+export const GHOST_REALM_OBSTACLES: readonly FoyerRectObstacle[] = [
+  // Central sunken moonlit cenotaph & reflecting basin
+  { id: 'central_basin', minX: -1.35, maxX: 1.35, minZ: -1.35, maxZ: 1.35, height: 0.72 },
+  // Four gothic cloister pillars framing the courtyard
+  { id: 'pillar_nw', minX: -5.15, maxX: -4.25, minZ: -4.55, maxZ: -3.65, height: 5.4 },
+  { id: 'pillar_ne', minX: 4.25, maxX: 5.15, minZ: -4.55, maxZ: -3.65, height: 5.4 },
+  { id: 'pillar_sw', minX: -5.15, maxX: -4.25, minZ: 3.65, maxZ: 4.55, height: 5.4 },
+  { id: 'pillar_se', minX: 4.25, maxX: 5.15, minZ: 3.65, maxZ: 4.55, height: 5.4 },
+  // Side architectural stone plinths & north memorial wall buttress (decorative only)
+  { id: 'west_plinth', minX: -7.9, maxX: -6.95, minZ: -1.1, maxZ: 1.1, height: 1.6 },
+  { id: 'east_plinth', minX: 6.95, maxX: 7.9, minZ: -1.1, maxZ: 1.1, height: 1.6 },
+  { id: 'north_memorial', minX: -1.8, maxX: 1.8, minZ: -7.25, maxZ: -6.25, height: 2.6 },
+];
+
+export const GHOST_REALM_WAYPOINTS: ReadonlyArray<ManorWaypointNode> = [
+  { id: 'ghost_south', kind: 'ghost_center', x: 0, z: 3.15, yaw: Math.PI, neighbors: ['ghost_sw', 'ghost_se', 'ghost_south_deep'] },
+  { id: 'ghost_north', kind: 'ghost_center', x: 0, z: -3.15, yaw: 0, neighbors: ['ghost_nw', 'ghost_ne', 'ghost_north_arc'] },
+  { id: 'ghost_west', kind: 'ghost_center', x: -3.15, z: 0, yaw: Math.PI * 0.5, neighbors: ['ghost_nw', 'ghost_sw', 'ghost_outer_w'] },
+  { id: 'ghost_east', kind: 'ghost_center', x: 3.15, z: 0, yaw: -Math.PI * 0.5, neighbors: ['ghost_ne', 'ghost_se', 'ghost_outer_e'] },
+  { id: 'ghost_nw', kind: 'ghost_cloister', x: -2.65, z: -2.65, yaw: Math.PI * 0.25, neighbors: ['ghost_north', 'ghost_west'] },
+  { id: 'ghost_ne', kind: 'ghost_cloister', x: 2.65, z: -2.65, yaw: -Math.PI * 0.25, neighbors: ['ghost_north', 'ghost_east'] },
+  { id: 'ghost_sw', kind: 'ghost_cloister', x: -2.65, z: 2.65, yaw: Math.PI * 0.75, neighbors: ['ghost_south', 'ghost_west'] },
+  { id: 'ghost_se', kind: 'ghost_cloister', x: 2.65, z: 2.65, yaw: -Math.PI * 0.75, neighbors: ['ghost_south', 'ghost_east'] },
+  { id: 'ghost_outer_w', kind: 'ghost_cloister', x: -5.65, z: 0, yaw: Math.PI * 0.5, neighbors: ['ghost_west', 'ghost_alcove_nw', 'ghost_alcove_sw'] },
+  { id: 'ghost_outer_e', kind: 'ghost_cloister', x: 5.65, z: 0, yaw: -Math.PI * 0.5, neighbors: ['ghost_east', 'ghost_alcove_ne', 'ghost_alcove_se'] },
+  { id: 'ghost_south_deep', kind: 'ghost_alcove', x: 0, z: 5.65, yaw: Math.PI, neighbors: ['ghost_south', 'ghost_alcove_sw', 'ghost_alcove_se'] },
+  { id: 'ghost_north_arc', kind: 'ghost_alcove', x: 0, z: -5.15, yaw: 0, neighbors: ['ghost_north', 'ghost_alcove_nw', 'ghost_alcove_ne'] },
+  { id: 'ghost_alcove_nw', kind: 'ghost_alcove', x: -6.25, z: -5.45, yaw: Math.PI * 0.25, neighbors: ['ghost_outer_w', 'ghost_north_arc'] },
+  { id: 'ghost_alcove_ne', kind: 'ghost_alcove', x: 6.25, z: -5.45, yaw: -Math.PI * 0.25, neighbors: ['ghost_outer_e', 'ghost_north_arc'] },
+  { id: 'ghost_alcove_sw', kind: 'ghost_alcove', x: -6.25, z: 5.45, yaw: Math.PI * 0.75, neighbors: ['ghost_outer_w', 'ghost_south_deep'] },
+  { id: 'ghost_alcove_se', kind: 'ghost_alcove', x: 6.25, z: 5.45, yaw: -Math.PI * 0.75, neighbors: ['ghost_outer_e', 'ghost_south_deep'] },
+];
+
+export const GHOST_REALM_ROAM_NODE_IDS: readonly string[] = GHOST_REALM_WAYPOINTS.map((n) => n.id);
+
+export function buildGhostRealmWaypointGraph(): ManorWaypointGraph {
+  const nodes: Record<string, ManorWaypointNode> = {};
+  for (const raw of GHOST_REALM_WAYPOINTS) {
+    nodes[raw.id] = {
+      ...raw,
+      neighbors: raw.neighbors.slice(),
+    };
+  }
+  return {
+    zone: 'ghost_realm',
+    playerCount: 1,
+    seatRadius: 0,
+    tableRadius: 0,
+    daisRadius: 0,
+    pillarRingRadius: 0,
+    outerWallRadius: GHOST_REALM_HALF_WIDTH,
+    nodes,
+    seatNodeIds: [],
+    standNodeIds: GHOST_REALM_ROAM_NODE_IDS.slice(),
+    ringNodeIds: GHOST_REALM_ROAM_NODE_IDS.slice(),
+    alcoveNodeIds: GHOST_REALM_WAYPOINTS.filter((n) => n.kind === 'ghost_alcove').map((n) => n.id),
+  };
+}
+
+export function isValidGhostRealmPosition(
+  x: number,
+  z: number,
+  radius = GHOST_REALM_ACTOR_RADIUS
+): boolean {
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+  if (
+    x < GHOST_REALM_WALKABLE_BOUNDS.minX ||
+    x > GHOST_REALM_WALKABLE_BOUNDS.maxX ||
+    z < GHOST_REALM_WALKABLE_BOUNDS.minZ ||
+    z > GHOST_REALM_WALKABLE_BOUNDS.maxZ
+  ) {
+    return false;
+  }
+  for (const obs of GHOST_REALM_OBSTACLES) {
+    if (
+      x > obs.minX - radius &&
+      x < obs.maxX + radius &&
+      z > obs.minZ - radius &&
+      z < obs.maxZ + radius
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function clampAndSlideGhostRealmStep(
+  curX: number,
+  curZ: number,
+  targetX: number,
+  targetZ: number,
+  radius = GHOST_REALM_ACTOR_RADIUS
+): { x: number; z: number } {
+  const cx = clamp(targetX, GHOST_REALM_WALKABLE_BOUNDS.minX, GHOST_REALM_WALKABLE_BOUNDS.maxX);
+  const cz = clamp(targetZ, GHOST_REALM_WALKABLE_BOUNDS.minZ, GHOST_REALM_WALKABLE_BOUNDS.maxZ);
+  if (isValidGhostRealmPosition(cx, cz, radius)) {
+    return { x: cx, z: cz };
+  }
+  if (isValidGhostRealmPosition(cx, curZ, radius)) {
+    return { x: cx, z: curZ };
+  }
+  if (isValidGhostRealmPosition(curX, cz, radius)) {
+    return { x: curX, z: cz };
+  }
+  return { x: curX, z: curZ };
+}
+
+const GHOST_SPAWN_RING: ReadonlyArray<{ x: number; z: number; yaw: number; nodeId: string }> = [
+  { x: 0.0, z: 3.15, yaw: Math.PI, nodeId: 'ghost_south' },
+  { x: -2.65, z: 2.65, yaw: Math.PI * 0.75, nodeId: 'ghost_sw' },
+  { x: 2.65, z: 2.65, yaw: -Math.PI * 0.75, nodeId: 'ghost_se' },
+  { x: -3.15, z: 0.0, yaw: Math.PI * 0.5, nodeId: 'ghost_west' },
+  { x: 3.15, z: 0.0, yaw: -Math.PI * 0.5, nodeId: 'ghost_east' },
+  { x: -2.65, z: -2.65, yaw: Math.PI * 0.25, nodeId: 'ghost_nw' },
+  { x: 2.65, z: -2.65, yaw: -Math.PI * 0.25, nodeId: 'ghost_ne' },
+  { x: 0.0, z: -3.15, yaw: 0.0, nodeId: 'ghost_north' },
+  { x: -5.65, z: 0.0, yaw: Math.PI * 0.5, nodeId: 'ghost_outer_w' },
+  { x: 5.65, z: 0.0, yaw: -Math.PI * 0.5, nodeId: 'ghost_outer_e' },
+  { x: 0.0, z: 5.65, yaw: Math.PI, nodeId: 'ghost_south_deep' },
+  { x: 0.0, z: -5.15, yaw: 0.0, nodeId: 'ghost_north_arc' },
+];
+
+export function computeGhostSpawnPosition(
+  slotIndex: number,
+  playerCount = 20
+): { x: number; z: number; yaw: number; nodeId: string } {
+  const safeCount = Math.max(1, playerCount);
+  const slot = ((slotIndex % safeCount) + safeCount) % safeCount;
+  const candidate = GHOST_SPAWN_RING[slot % GHOST_SPAWN_RING.length];
+  if (candidate && isValidGhostRealmPosition(candidate.x, candidate.z)) {
+    return candidate;
+  }
+  const angle = (slot / Math.max(6, safeCount)) * Math.PI * 2;
+  const rx = roundCoord(Math.sin(angle) * 3.15);
+  const rz = roundCoord(Math.cos(angle) * 3.15);
+  if (isValidGhostRealmPosition(rx, rz)) {
+    return { x: rx, z: rz, yaw: roundCoord(computeSeatYaw(rx, rz)), nodeId: 'ghost_south' };
+  }
+  return { x: 0, z: 3.15, yaw: Math.PI, nodeId: 'ghost_south' };
+}
+
 

@@ -176,6 +176,26 @@ function AfterHoursApp() {
       cancelWakeRetry();
       activeRoomCodeRef.current = next.roomCode;
       gameStateRef.current = next;
+      const inGhostRealm = Boolean(
+        !next.isDisplayMode &&
+          next.self &&
+          !next.self.isAlive &&
+          next.phase !== 'LOBBY' &&
+          next.phase !== 'GAME_OVER' &&
+          !(next.phase === 'EXECUTION' && next.judgment?.exilePlayerId === next.self.id)
+      );
+      if (
+        latestMovementSnapshotRef.current &&
+        latestMovementSnapshotRef.current.roomCode === next.roomCode
+      ) {
+        const cachedZone = latestMovementSnapshotRef.current.snapshot.zone;
+        if (
+          (inGhostRealm && cachedZone !== 'ghost_realm') ||
+          (!inGhostRealm && cachedZone === 'ghost_realm')
+        ) {
+          latestMovementSnapshotRef.current = null;
+        }
+      }
       setLastRoomHint(next.roomCode);
       setRecoveryNotice(null);
       setGameState((prev) => {
