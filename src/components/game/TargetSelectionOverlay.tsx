@@ -137,6 +137,7 @@ export function TargetSelectionOverlay({
   onConfirmVote,
   onInvalidTargetTap,
   onClose,
+  landscapeMode = false,
 }: {
   open: boolean;
   state: ClientGameState;
@@ -160,6 +161,7 @@ export function TargetSelectionOverlay({
   onConfirmVote: (targetId: string | null) => Promise<boolean>;
   onInvalidTargetTap: (player: PublicPlayer, reason?: string) => void;
   onClose: () => void;
+  landscapeMode?: boolean;
 }) {
   const viewport = useViewportDimensions();
   const [confirmSkipInline, setConfirmSkipInline] = useState(false);
@@ -239,7 +241,7 @@ export function TargetSelectionOverlay({
       data-grid-cols={grid.columns}
       data-grid-rows={grid.rows}
       data-grid-density={grid.density}
-      className="md:hidden fixed inset-0 z-40 bg-[#101217] text-[#E8D9B7] flex flex-col pt-safe pb-safe px-2.5 py-2 gap-1.5 overflow-hidden"
+      className={`${landscapeMode ? '' : 'md:hidden '}fixed inset-0 z-40 bg-[#101217] text-[#E8D9B7] flex flex-col pt-safe pb-safe px-2.5 py-2 gap-1.5 overflow-hidden`}
     >
       {/* Top Overlay Header */}
       <header className="shrink-0 flex items-center justify-between gap-2 px-2 py-1.5 rounded-[2px] border-2 border-[#464652] bg-[#1C1E25]">

@@ -3071,6 +3071,10 @@ import { registerStage7e2e3fCompletionTests } from './stage7e2e3fCompletion.test
 registerStage7e2e3fCompletionTests(test);
 import { registerStage7f1GhostEvidenceReliabilityTests } from './stage7f1GhostEvidenceReliability.test.ts';
 registerStage7f1GhostEvidenceReliabilityTests(test);
+import { registerStage8aLandscapeHudTests } from './stage8aLandscapeHud.test.ts';
+registerStage8aLandscapeHudTests(test);
+import { registerStage8bSmoothMovementTests } from './stage8bSmoothMovement.test.ts';
+registerStage8bSmoothMovementTests(test);
 
 (async () => {
   for (const item of queue) {

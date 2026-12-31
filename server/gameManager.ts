@@ -41,6 +41,8 @@ import {
 } from '../shared/botConfig.ts';
 import {
   EXILE_CINEMATIC_MS,
+  MOVEMENT_BROADCAST_INTERVAL_MS,
+  MOVEMENT_SIM_INTERVAL_MS,
   NIGHT_ACTION_CUTOFF_MS,
   VOTING_RESULTS_REVEAL_MS,
   type MovementInputMessage,
@@ -312,7 +314,9 @@ export class AfterHoursGameManager {
   private movementListeners = new Set<MovementListener>();
   private readonly movementManager = new MovementManager();
   private lastMovementPhaseByRoom = new Map<string, GamePhase>();
+  private nextMovementBroadcastAtByRoom = new Map<string, number>();
   private schedulerHandle: NodeJS.Timeout | null = null;
+  private movementSchedulerHandle: NodeJS.Timeout | null = null;
   private eventCounter = 0;
   private persistence: PersistenceRepository | null;
   private writeChains = new Map<string, Promise<void>>();
@@ -542,8 +546,43 @@ export class AfterHoursGameManager {
       return;
     }
     this.lastMovementPhaseByRoom.set(room.id, room.phase);
-    const delta = this.movementManager.tickRoom(room, now);
-    this.emitMovement(room.id, delta);
+    const delta = this.movementManager.tickRoom(room, now, { collectDelta: true });
+    if (delta && delta.updates.length > 0) {
+      this.emitMovement(room.id, delta);
+      this.nextMovementBroadcastAtByRoom.set(room.id, now + MOVEMENT_BROADCAST_INTERVAL_MS);
+    }
+    this.processGhostBots(room, now);
+  }
+
+  private processScheduledMovementRoom(room: ServerRoom, now: number): void {
+    if (room.settings.gameMode !== '3d' || !this.roomsById.has(room.id)) return;
+    if (room.pause.isPaused) {
+      this.movementManager.onPauseChanged(room, now);
+      return;
+    }
+    const prevPhase = this.lastMovementPhaseByRoom.get(room.id);
+    const phaseChanged = prevPhase !== room.phase;
+    const nextDue = this.nextMovementBroadcastAtByRoom.get(room.id) ?? 0;
+    const collectDelta = phaseChanged || now >= nextDue;
+
+    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    const delta = this.movementManager.tickRoom(room, now, { collectDelta });
+    if (collectDelta) {
+      if (delta && delta.updates.length > 0) {
+        this.emitMovement(room.id, delta);
+        // Step accumulator to stay close to 80ms (12.5Hz) average cadence under 50ms physics ticks,
+        // without accumulating debt across long idle windows.
+        const advancedNext =
+          nextDue > 0 && now - nextDue < MOVEMENT_BROADCAST_INTERVAL_MS
+            ? nextDue + MOVEMENT_BROADCAST_INTERVAL_MS
+            : now + MOVEMENT_BROADCAST_INTERVAL_MS;
+        this.nextMovementBroadcastAtByRoom.set(room.id, advancedNext);
+      } else {
+        // Room is currently idle: allow immediate first-frame broadcast as soon as someone starts moving
+        this.nextMovementBroadcastAtByRoom.delete(room.id);
+      }
+    }
+
     this.processGhostBots(room, now);
   }
 
@@ -556,6 +595,7 @@ export class AfterHoursGameManager {
     this.clearBotSchedulesForRoom(roomId);
     this.movementManager.cleanupRoom(roomId);
     this.lastMovementPhaseByRoom.delete(roomId);
+    this.nextMovementBroadcastAtByRoom.delete(roomId);
     this.writeChains.delete(roomId);
   }
 
@@ -992,7 +1032,7 @@ export class AfterHoursGameManager {
       const beforeNightIdx = room.nightQueueIndex;
       if (room.phase === 'NIGHT_ACTIONS' && room.nightStepDeadlineAt && room.nightStepDeadlineAt < now) {
         if (room.pendingAdvanceAfterSubmitTimer && room.pendingAdvanceAfterSubmitTimer <= now) {
-          this.tickRoom(room, now);
+          this.tickRoom(room, now, true);
         } else {
           // Legacy snapshot fallback: convert to shared grace window
           room.nightStepDeadlineAt = null;
@@ -1003,7 +1043,7 @@ export class AfterHoursGameManager {
         room.nightStepDeadlineAt = null;
         room.phaseDeadlineAt = now + 10_000;
       } else if (room.phaseDeadlineAt && room.phaseDeadlineAt <= now) {
-        this.tickRoom(room, now);
+        this.tickRoom(room, now, true);
       } else if (
         room.phase === 'EXECUTION' &&
         room.settings.gameMode === '3d' &&
@@ -1036,17 +1076,39 @@ export class AfterHoursGameManager {
     this.syncMovementPhase(room);
   }
 
+  public getSchedulerState(): {
+    gameplayActive: boolean;
+    movementActive: boolean;
+    trackedBroadcastRooms: number;
+  } {
+    return {
+      gameplayActive: this.schedulerHandle !== null,
+      movementActive: this.movementSchedulerHandle !== null,
+      trackedBroadcastRooms: this.nextMovementBroadcastAtByRoom.size,
+    };
+  }
+
   public startScheduler(): void {
-    if (this.schedulerHandle) return;
-    this.schedulerHandle = setInterval(() => {
-      this.tick(Date.now());
-    }, 500);
+    if (!this.schedulerHandle) {
+      this.schedulerHandle = setInterval(() => {
+        this.tickGameplay(Date.now());
+      }, 500);
+    }
+    if (!this.movementSchedulerHandle) {
+      this.movementSchedulerHandle = setInterval(() => {
+        this.tickMovement(Date.now());
+      }, MOVEMENT_SIM_INTERVAL_MS);
+    }
   }
 
   public stopScheduler(): void {
     if (this.schedulerHandle) {
       clearInterval(this.schedulerHandle);
       this.schedulerHandle = null;
+    }
+    if (this.movementSchedulerHandle) {
+      clearInterval(this.movementSchedulerHandle);
+      this.movementSchedulerHandle = null;
     }
   }
 
@@ -2840,15 +2902,36 @@ export class AfterHoursGameManager {
   }
 
   /**
-   * Authoritative server tick. Strictly respects pause state.
+   * Authoritative combined tick used by deterministic tests (runs both gameplay rules and movement step).
+   * Production live scheduler decouples 500ms `tickGameplay` from 20Hz (`50ms`) `tickMovement`.
    */
   public tick(now = Date.now()): void {
     for (const room of this.roomsById.values()) {
-      this.tickRoom(room, now);
+      this.tickRoom(room, now, true);
     }
   }
 
-  private tickRoom(room: ServerRoom, now: number): void {
+  /**
+   * Decoupled 500ms gameplay scheduler tick (timers, bot decisions, chat, phase transitions).
+   * Continuous character physics runs separately in `tickMovement()` at 20Hz.
+   */
+  public tickGameplay(now = Date.now()): void {
+    for (const room of this.roomsById.values()) {
+      this.tickRoom(room, now, false);
+    }
+  }
+
+  /**
+   * Decoupled 20Hz (`50ms`) 3D movement simulation tick with throttled `80ms` (`12.5Hz`)
+   * non-empty delta broadcasts. Skips 2D rooms and paused rooms with zero broadcasts.
+   */
+  public tickMovement(now = Date.now()): void {
+    for (const room of this.roomsById.values()) {
+      this.processScheduledMovementRoom(room, now);
+    }
+  }
+
+  private tickRoom(room: ServerRoom, now: number, includeMovement: boolean): void {
     // Check host disconnect grace expiry even in LOBBY or while PAUSED so a genuinely
     // departed host never permanently locks lobby start or pause resume.
     // This NEVER advances phase timers, night queues, or game progression.
@@ -2857,7 +2940,7 @@ export class AfterHoursGameManager {
     if (!isMatchActive(room.phase)) {
       if (!room.pause.isPaused && (room.phase === 'LOBBY' || room.phase === 'GAME_OVER')) {
         this.processBotSocial(room, now);
-        this.processMovement(room, now);
+        if (includeMovement) this.processMovement(room, now);
       }
       return;
     }
@@ -2868,7 +2951,7 @@ export class AfterHoursGameManager {
       if (this.areAllBriefingPlayersReady(room)) {
         this.enterNightIntro(room, now);
       }
-      this.processMovement(room, now);
+      if (includeMovement) this.processMovement(room, now);
       return;
     }
 
@@ -2880,7 +2963,7 @@ export class AfterHoursGameManager {
       }
       this.processBots(room, now);
       this.processBotSocial(room, now);
-      this.processMovement(room, now);
+      if (includeMovement) this.processMovement(room, now);
       return;
     }
 
@@ -2893,7 +2976,7 @@ export class AfterHoursGameManager {
       if (room.phase === 'VOTING') {
         this.processBots(room, now);
         this.processBotSocial(room, now);
-        this.processMovement(room, now);
+        if (includeMovement) this.processMovement(room, now);
       }
       return;
     }
@@ -2940,7 +3023,7 @@ export class AfterHoursGameManager {
     // Run bots strictly AFTER expiration/transition/victory checks complete.
     this.processBots(room, now);
     this.processBotSocial(room, now);
-    this.processMovement(room, now);
+    if (includeMovement) this.processMovement(room, now);
   }
 
   /**

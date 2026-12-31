@@ -125,6 +125,7 @@ export class ManorEngine {
   private readonly container: HTMLElement;
   private readonly onStatusChange?: (info: ManorEngineStatusInfo) => void;
   private readonly onNearbyGhostStationChange?: (stationId: GhostStationId | null) => void;
+  private readonly getMovementIntent?: () => { dx: number; dz: number };
   private readonly deps: ManorEngineDependencies;
 
   public readonly scene: THREE.Scene;
@@ -175,12 +176,14 @@ export class ManorEngine {
     initialInput: ManorSceneInput;
     onStatusChange?: (info: ManorEngineStatusInfo) => void;
     onNearbyGhostStationChange?: (stationId: GhostStationId | null) => void;
+    getMovementIntent?: () => { dx: number; dz: number };
     deps?: ManorEngineDependencies;
   }) {
     this.container = options.container;
     this.sceneInput = options.initialInput;
     this.onStatusChange = options.onStatusChange;
     this.onNearbyGhostStationChange = options.onNearbyGhostStationChange;
+    this.getMovementIntent = options.getMovementIntent;
     this.deps = options.deps ?? {};
 
     this.prefersReducedMotion = this.readReducedMotion();
@@ -969,6 +972,12 @@ export class ManorEngine {
 
     const exileZoneChanged = this.updateExileChoreography(Date.now());
     const motionActive = !this.prefersReducedMotion && !this.sceneInput.isPaused;
+    if (this.getMovementIntent && !this.sceneInput.isDisplayMode && !this.sceneInput.isPaused) {
+      const intent = this.getMovementIntent();
+      this.characters.setLocalMovementIntent(intent.dx, intent.dz, motionActive);
+    } else {
+      this.characters.setLocalMovementIntent(0, 0, false);
+    }
     if (motionActive) {
       this.elapsedSec += dtSec;
       const amp = this.targetLighting.flameBreathAmplitude;

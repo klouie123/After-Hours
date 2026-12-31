@@ -13,9 +13,13 @@ const DEADZONE_RATIO = 0.14;
 export function VirtualJoystick({
   active,
   onMove,
+  bottomOffsetPx,
+  allowWide = false,
 }: {
   active: boolean;
   onMove: (dx: number, dz: number) => void;
+  bottomOffsetPx?: number;
+  allowWide?: boolean;
 }) {
   const baseRef = useRef<HTMLDivElement | null>(null);
   const pointerIdRef = useRef<number | null>(null);
@@ -75,14 +79,20 @@ export function VirtualJoystick({
 
   if (!active) return null;
 
+  const bottomValue =
+    typeof bottomOffsetPx === 'number' && bottomOffsetPx > 0
+      ? `calc(${Math.round(bottomOffsetPx)}px + env(safe-area-inset-bottom, 0px))`
+      : 'max(16px, env(safe-area-inset-bottom, 16px))';
+
   return (
     <div
-      className="fixed z-20 select-none pointer-events-auto lg:hidden"
+      className={`fixed z-20 select-none pointer-events-auto ${allowWide ? '' : 'lg:hidden'}`}
       style={{
         left: 'max(16px, env(safe-area-inset-left, 16px))',
-        bottom: 'max(16px, env(safe-area-inset-bottom, 16px))',
+        bottom: bottomValue,
       }}
       data-virtual-joystick="true"
+      data-joystick-bottom={typeof bottomOffsetPx === 'number' ? String(Math.round(bottomOffsetPx)) : 'default'}
     >
       <div
         ref={baseRef}

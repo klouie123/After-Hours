@@ -3,7 +3,7 @@ import type { MovementInputMessage } from '../../shared/manorMovement.ts';
 
 export type SendMovementInputFn = (input: MovementInputMessage) => void;
 
-const SEND_INTERVAL_MS = 70;
+const SEND_INTERVAL_MS = 50;
 const KEEPALIVE_INTERVAL_MS = 500;
 
 export function isEditableTarget(target: EventTarget | null): boolean {
@@ -70,6 +70,7 @@ export function useHumanMovement({
 }): {
   setJoystickVector: (dx: number, dz: number) => void;
   stopAllMovement: () => void;
+  getIntentVector: () => { dx: number; dz: number };
 } {
   const sendRef = useRef(onSendInput);
   sendRef.current = onSendInput;
@@ -78,6 +79,7 @@ export function useHumanMovement({
 
   const pressedKeysRef = useRef<Set<string>>(new Set());
   const joystickRef = useRef<{ dx: number; dz: number }>({ dx: 0, dz: 0 });
+  const combinedIntentRef = useRef<{ dx: number; dz: number }>({ dx: 0, dz: 0 });
   const seqRef = useRef(1);
   const lastSentVecRef = useRef<{ dx: number; dz: number }>({ dx: 0, dz: 0 });
   const lastSentAtRef = useRef(0);
@@ -115,10 +117,15 @@ export function useHumanMovement({
     const combined = normalizeCombined(kb, joystickRef.current);
 
     if (!enabledRef.current) {
+      combinedIntentRef.current.dx = 0;
+      combinedIntentRef.current.dz = 0;
       emitNow(0, 0, lastSentVecRef.current.dx !== 0 || lastSentVecRef.current.dz !== 0);
       stopTimer();
       return;
     }
+
+    combinedIntentRef.current.dx = combined.dx;
+    combinedIntentRef.current.dz = combined.dz;
 
     if (combined.dx === 0 && combined.dz === 0) {
       emitNow(0, 0, lastSentVecRef.current.dx !== 0 || lastSentVecRef.current.dz !== 0);
@@ -130,12 +137,16 @@ export function useHumanMovement({
     if (timerRef.current === null && typeof window !== 'undefined') {
       timerRef.current = window.setInterval(() => {
         if (!enabledRef.current) {
+          combinedIntentRef.current.dx = 0;
+          combinedIntentRef.current.dz = 0;
           emitNow(0, 0, true);
           stopTimer();
           return;
         }
         const curKb = computeKeyboardVector(pressedKeysRef.current);
         const cur = normalizeCombined(curKb, joystickRef.current);
+        combinedIntentRef.current.dx = cur.dx;
+        combinedIntentRef.current.dz = cur.dz;
         if (cur.dx === 0 && cur.dz === 0) {
           emitNow(0, 0, true);
           stopTimer();
@@ -149,9 +160,13 @@ export function useHumanMovement({
   const stopAllMovement = useCallback(() => {
     pressedKeysRef.current.clear();
     joystickRef.current = { dx: 0, dz: 0 };
+    combinedIntentRef.current.dx = 0;
+    combinedIntentRef.current.dz = 0;
     stopTimer();
     emitNow(0, 0, lastSentVecRef.current.dx !== 0 || lastSentVecRef.current.dz !== 0);
   }, [emitNow, stopTimer]);
+
+  const getIntentVector = useCallback(() => combinedIntentRef.current, []);
 
   const setJoystickVector = useCallback(
     (dx: number, dz: number) => {
@@ -228,5 +243,5 @@ export function useHumanMovement({
     };
   }, [stopAllMovement, syncLoop]);
 
-  return { setJoystickVector, stopAllMovement };
+  return { setJoystickVector, stopAllMovement, getIntentVector };
 }

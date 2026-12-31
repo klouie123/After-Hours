@@ -21,6 +21,7 @@ interface GhostEvidencePanelProps {
     taskId: string,
     answer: number[]
   ) => Promise<{ ok: boolean; error?: string }>;
+  landscapeMode?: boolean;
 }
 
 const DIAL_LABELS = ['I', 'II', 'III', 'IV'] as const;
@@ -317,6 +318,7 @@ export function GhostEvidencePanel({
   nearbyStationId,
   serverTime,
   onSubmitTask,
+  landscapeMode = false,
 }: GhostEvidencePanelProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [cluesOpen, setCluesOpen] = useState(false);
@@ -415,7 +417,7 @@ export function GhostEvidencePanel({
           type="button"
           data-evidence-public-toggle="true"
           onClick={() => setCluesOpen((v) => !v)}
-          className="fixed top-[4.25rem] left-3 z-20 min-h-[44px] px-3 py-2 rounded-[2px] border-2 border-[#7A94B8] bg-[#101622]/92 text-[#DDE9FA] font-pixel text-[10px] uppercase tracking-wider flex items-center gap-2 hover:bg-[#192336]"
+          className={`fixed ${landscapeMode ? 'top-14' : 'top-[4.25rem]'} left-3 z-20 min-h-[44px] px-3 py-2 rounded-[2px] border-2 border-[#7A94B8] bg-[#101622]/92 text-[#DDE9FA] font-pixel text-[10px] uppercase tracking-wider flex items-center gap-2 hover:bg-[#192336]`}
         >
           <Sparkles className="w-3.5 h-3.5 text-[#9BD0FF] shrink-0" aria-hidden="true" />
           <span>Evidence ({unlockedClues.length}/3)</span>
@@ -575,7 +577,7 @@ export function GhostEvidencePanel({
       {/* Compact corner progress bar (never covers center 3D sanctuary or joystick) */}
       <div
         data-ghost-evidence-hud="true"
-        className="fixed top-[4.25rem] left-3 z-20 flex flex-col gap-2 max-w-[16rem]"
+        className={`fixed ${landscapeMode ? 'top-14' : 'top-[4.25rem]'} left-3 z-20 flex flex-col gap-2 max-w-[16rem]`}
       >
         <button
           type="button"

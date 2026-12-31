@@ -3,9 +3,10 @@ import { useFullscreen, type UseFullscreenState } from '../../hooks/useFullscree
 
 export interface FullscreenToggleButtonProps {
   stateOverride?: Partial<UseFullscreenState>;
+  minTouchTarget?: boolean;
 }
 
-export function FullscreenToggleButton({ stateOverride }: FullscreenToggleButtonProps) {
+export function FullscreenToggleButton({ stateOverride, minTouchTarget = false }: FullscreenToggleButtonProps) {
   const hookState = useFullscreen();
   const isSupported = stateOverride?.isSupported ?? hookState.isSupported;
   const isFullscreen = stateOverride?.isFullscreen ?? hookState.isFullscreen;
@@ -40,7 +41,9 @@ export function FullscreenToggleButton({ stateOverride }: FullscreenToggleButton
       onClick={() => {
         void toggleFullscreen();
       }}
-      className={`min-h-[40px] min-w-[40px] sm:min-h-[36px] sm:min-w-[36px] p-1.5 rounded-[2px] border-2 flex items-center justify-center shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+      className={`${
+        minTouchTarget ? 'min-h-[44px] min-w-[44px]' : 'min-h-[40px] min-w-[40px] sm:min-h-[36px] sm:min-w-[36px]'
+      } p-1.5 rounded-[2px] border-2 flex items-center justify-center shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
         isFullscreen
           ? 'border-[#B58A4A] bg-[#292A31] text-[#F4ECDA] hover:bg-[#3A3022]'
           : 'border-[#464652] bg-[#17191F] text-[#D7B273] hover:border-[#B58A4A] hover:bg-[#292A31] hover:text-[#F4ECDA]'

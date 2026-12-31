@@ -151,7 +151,7 @@ export function ChatPanel({
               role="tab"
               aria-selected={active}
               onClick={() => setActiveChannel(channel)}
-              className={`flex items-center gap-1.5 px-3 py-2 min-h-[44px] sm:min-h-[38px] rounded-[2px] border-2 font-pixel text-[10px] uppercase transition-colors whitespace-nowrap shrink-0 ${
+              className={`flex items-center gap-1.5 px-3 py-2 ${sheet ? 'min-h-[44px]' : 'min-h-[44px] sm:min-h-[38px]'} rounded-[2px] border-2 font-pixel text-[10px] uppercase transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? channel === 'imposter'
                     ? 'bg-[#3B2226] border-[#8F353B] text-[#F4ECDA]'

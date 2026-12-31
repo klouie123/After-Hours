@@ -28,6 +28,16 @@ import {
 import { VirtualJoystick } from '../components/three/VirtualJoystick.tsx';
 import { LandscapeOrientationGate } from '../components/three/LandscapeOrientationGate.tsx';
 import {
+  useLandscapeHudMode,
+  type LandscapeHudLayoutOverride,
+} from '../components/three/landscapeHudLayout.ts';
+import { LandscapeTopBar } from '../components/three/LandscapeTopBar.tsx';
+import { LandscapeNarratorBanner } from '../components/three/LandscapeNarratorBanner.tsx';
+import { LandscapeCardDeck } from '../components/three/LandscapeCardDeck.tsx';
+import { LandscapeChatDrawer } from '../components/three/LandscapeChatDrawer.tsx';
+import { LandscapePlayersDrawer } from '../components/three/LandscapePlayersDrawer.tsx';
+import { LandscapeSettingsDrawer } from '../components/three/LandscapeSettingsDrawer.tsx';
+import {
   NightCutoffClosedBanner,
   NightSkillCardFlight,
   type SkillCardFlightState,
@@ -114,6 +124,7 @@ export function Game3DPage({
   registerMovementHandler,
   onSendMovementInput,
   onSubmitGhostTask,
+  layoutOverride,
 }: {
   state: ClientGameState;
   connectionStatus: ConnectionStatus;
@@ -143,7 +154,12 @@ export function Game3DPage({
     taskId: string,
     answer: number[]
   ) => Promise<{ ok: boolean; error?: string }>;
+  layoutOverride?: LandscapeHudLayoutOverride;
 }) {
+  const isLandscapeHud = useLandscapeHudMode(layoutOverride);
+  const [landscapePlayersOpen, setLandscapePlayersOpen] = useState(false);
+  const [landscapeSettingsOpen, setLandscapeSettingsOpen] = useState(false);
+  const [landscapeDeckExpanded, setLandscapeDeckExpanded] = useState(false);
   const [mobileFocus, setMobileFocus] = useState<MobileDockFocus>('story');
   const [roleOverlayOpen, setRoleOverlayOpen] = useState(false);
   const [chatOverlayOpen, setChatOverlayOpen] = useState(false);
@@ -427,7 +443,7 @@ export function Game3DPage({
       !state.pause.isPaused &&
       ((state.self.isAlive && isMovementAllowedInPhase(state.phase)) || isGhostInGhostRealm)
   );
-  const { setJoystickVector } = useHumanMovement({
+  const { setJoystickVector, getIntentVector } = useHumanMovement({
     enabled: movementActive,
     onSendInput: onSendMovementInput,
   });
@@ -487,6 +503,9 @@ export function Game3DPage({
         setIsRoleRevealed(false);
         setRoleOverlayOpen(false);
         setChatOverlayOpen(false);
+        setLandscapePlayersOpen(false);
+        setLandscapeSettingsOpen(false);
+        setLandscapeDeckExpanded(false);
         setSelectedPlayerId(null);
         setMobileFocus('story');
       }
@@ -576,6 +595,8 @@ export function Game3DPage({
 
   const toggleRoleOverlay = () => {
     setChatOverlayOpen(false);
+    setLandscapePlayersOpen(false);
+    setLandscapeSettingsOpen(false);
     setSelectedPlayerId(null);
     setRoleOverlayOpen((prev) => {
       if (prev) setIsRoleRevealed(false);
@@ -585,8 +606,24 @@ export function Game3DPage({
 
   const toggleChatOverlay = () => {
     closeRoleOverlay();
+    setLandscapePlayersOpen(false);
+    setLandscapeSettingsOpen(false);
     setSelectedPlayerId(null);
     setChatOverlayOpen((prev) => !prev);
+  };
+
+  const toggleLandscapePlayers = () => {
+    closeRoleOverlay();
+    setChatOverlayOpen(false);
+    setLandscapeSettingsOpen(false);
+    setLandscapePlayersOpen((prev) => !prev);
+  };
+
+  const toggleLandscapeSettings = () => {
+    closeRoleOverlay();
+    setChatOverlayOpen(false);
+    setLandscapePlayersOpen(false);
+    setLandscapeSettingsOpen((prev) => !prev);
   };
 
   const switchSideTab = (next: SidePanelTab) => {
@@ -596,6 +633,8 @@ export function Game3DPage({
 
   const openRoleView = () => {
     setChatOverlayOpen(false);
+    setLandscapePlayersOpen(false);
+    setLandscapeSettingsOpen(false);
     setSelectedPlayerId(null);
     setRoleOverlayOpen(true);
     setSideTab('role');
@@ -677,6 +716,114 @@ export function Game3DPage({
 
   // --- Shared Display Mode (TV / Laptop / Tablet — strictly public, live 3D chamber!) ---
   if (state.isDisplayMode) {
+    if (isLandscapeHud) {
+      return (
+        <div
+          data-game-mode="3d"
+          data-3d-stage="4"
+          data-landscape-hud="true"
+          className="fixed inset-0 h-[100dvh] w-full overflow-hidden bg-transparent text-[#E8D9B7]"
+        >
+          <GothicManorCanvas
+            sceneInput={sceneInput}
+            onStatusChange={setRendererStatus}
+            registerMovementHandler={registerMovementHandler}
+          />
+          <LandscapeOrientationGate />
+          <GhostEvidencePanel
+            evidence={state.forgottenEvidence}
+            isGhost={false}
+            isDisplayMode={true}
+            isPaused={state.pause.isPaused}
+            nearbyStationId={null}
+            serverTime={state.serverTime}
+            landscapeMode={true}
+            onSubmitTask={async () => ({ ok: false, error: 'Display mode is read-only.' })}
+          />
+
+          <LandscapeTopBar
+            roomCode={state.roomCode}
+            phaseLabel={PHASE_LABELS[state.phase]}
+            dayNumber={state.dayNumber}
+            remainingMs={remainingMs}
+            isPaused={state.pause.isPaused}
+            isDisplayMode={true}
+            connectionStatus={connectionStatus}
+            onRetryConnection={onRetryConnection}
+            aliveCount={aliveCount}
+            totalCount={state.players.length}
+            settingsOpen={landscapeSettingsOpen}
+            onToggleSettings={toggleLandscapeSettings}
+            onExitDisplay={() => void onLeave()}
+          />
+
+          {showWebglFallback && (
+            <div className="fixed top-[3.65rem] right-3 z-20 max-w-xs">
+              <PixelNotice
+                tone="brass"
+                icon={<AlertTriangle className="w-4 h-4 shrink-0 text-[#D7B273]" aria-hidden="true" />}
+              >
+                3D scene unavailable ({rendererStatus.reason ?? 'WebGL unavailable'}).
+              </PixelNotice>
+            </div>
+          )}
+
+          {state.pause.isPaused ? (
+            <main className="fixed inset-x-0 top-14 bottom-0 z-30 overflow-y-auto overscroll-contain px-safe pb-safe flex items-start justify-center p-3">
+              <div className="w-full max-w-3xl my-auto">
+                <PauseOverlay
+                  state={state}
+                  onResume={async () => {}}
+                  onSendChat={async () => {}}
+                  resuming={false}
+                  transparentScene={true}
+                />
+              </div>
+            </main>
+          ) : !isExileCinemaActive ? (
+            <LandscapeNarratorBanner
+              event={state.narrator}
+              captionsEnabled={captionsEnabled}
+              isPaused={state.pause.isPaused}
+            />
+          ) : null}
+
+          <LandscapeSettingsDrawer
+            open={landscapeSettingsOpen}
+            onClose={() => setLandscapeSettingsOpen(false)}
+            isDisplayMode={true}
+            isHost={false}
+            canEndMatch={false}
+            endingMatch={false}
+            muted={muted}
+            onToggleMute={() => setMuted((m) => !m)}
+            captionsEnabled={captionsEnabled}
+            onToggleCaptions={() => setCaptionsEnabled((c) => !c)}
+            textSpeed={textSpeed}
+            onChangeTextSpeed={setTextSpeed}
+            onLeave={() => void onLeave()}
+          />
+
+          <VotingResultsModal
+            open={isResultsRevealOpen}
+            voteStatus={state.voteStatus}
+            disableBackdropBlur={true}
+            hideCloseButton={Boolean(judgmentState)}
+            revealRemainingMs={resultsRevealRemainingMs}
+            willExile={willExileJudgment}
+          />
+          {exileVerdictBanner}
+          {showExileCutTransition && (
+            <div
+              aria-hidden="true"
+              data-exile-cut-dissolve="true"
+              className="fixed inset-0 z-20 pointer-events-none bg-[#0d0f15]"
+            />
+          )}
+        </div>
+      );
+    }
+
     return (
       <div
         data-game-mode="3d"
@@ -1610,6 +1757,387 @@ export function Game3DPage({
         !(state.self.briefingReady || state.self.isReady))
   );
 
+  if (isLandscapeHud) {
+    return (
+      <div
+        data-game-mode="3d"
+        data-3d-stage="4"
+        data-landscape-hud="true"
+        className="fixed inset-0 h-[100dvh] w-full overflow-hidden bg-transparent text-[#E8D9B7]"
+      >
+        <GothicManorCanvas
+          sceneInput={sceneInput}
+          onStatusChange={setRendererStatus}
+          registerMovementHandler={registerMovementHandler}
+          skillPulseTrigger={skillPulseTrigger}
+          activeGhostStationIds={state.forgottenEvidence?.ghostProgress?.activeStationIds}
+          onNearbyGhostStationChange={setNearbyGhostStationId}
+          getMovementIntent={getIntentVector}
+        />
+        <NightSkillCardFlight flight={skillFlight} onClear={clearSkillFlight} />
+        <LandscapeOrientationGate />
+
+        <LandscapeTopBar
+          roomCode={state.roomCode}
+          phaseLabel={PHASE_LABELS[state.phase]}
+          dayNumber={state.dayNumber}
+          remainingMs={remainingMs}
+          isPaused={state.pause.isPaused}
+          isDisplayMode={false}
+          connectionStatus={connectionStatus}
+          onRetryConnection={onRetryConnection}
+          aliveCount={aliveCount}
+          totalCount={state.players.length}
+          unreadChatCount={unreadChatCount}
+          canPause={canPause}
+          pausing={isBusy('pause')}
+          onPause={() => void runAction('pause', onPause)}
+          canAdvance={canAdvance}
+          advancing={isBusy('advance')}
+          onAdvance={() => void runAction('advance', onAdvance)}
+          playersOpen={landscapePlayersOpen}
+          chatOpen={chatOverlayOpen}
+          settingsOpen={landscapeSettingsOpen}
+          onTogglePlayers={toggleLandscapePlayers}
+          onToggleChat={toggleChatOverlay}
+          onToggleSettings={toggleLandscapeSettings}
+        />
+
+        <GhostEvidencePanel
+          evidence={state.forgottenEvidence}
+          isGhost={isGhostInGhostRealm}
+          isDisplayMode={false}
+          isPaused={state.pause.isPaused}
+          nearbyStationId={nearbyGhostStationId}
+          serverTime={state.serverTime}
+          landscapeMode={true}
+          onSubmitTask={
+            onSubmitGhostTask ??
+            (async () => ({ ok: false, error: 'Ghost shrine tasks unavailable.' }))
+          }
+        />
+
+        <VirtualJoystick
+          active={movementActive}
+          onMove={setJoystickVector}
+          bottomOffsetPx={showMobileInteractiveDeck ? 104 : 18}
+          allowWide={true}
+        />
+
+        {(fullScreenMobileNode || error || showWebglFallback) && (
+          <div className="fixed inset-x-0 top-14 bottom-0 z-30 overflow-y-auto overscroll-contain px-safe pb-safe flex flex-col items-center pointer-events-none">
+            <div className="w-full max-w-4xl py-2 space-y-2.5 pointer-events-auto">
+              {error && (
+                <PixelNotice tone="error" icon={<AlertCircle className="w-4 h-4 text-[#EE8C93]" aria-hidden="true" />}>
+                  {error}
+                </PixelNotice>
+              )}
+              {showWebglFallback && (
+                <PixelNotice
+                  tone="brass"
+                  icon={<AlertTriangle className="w-4 h-4 shrink-0 text-[#D7B273]" aria-hidden="true" />}
+                >
+                  3D scene unavailable ({rendererStatus.reason ?? 'WebGL unavailable'}). Match controls continue normally.
+                </PixelNotice>
+              )}
+              {fullScreenMobileNode}
+            </div>
+          </div>
+        )}
+
+        {!fullScreenMobileNode && !isExileCinemaActive && (
+          <LandscapeNarratorBanner
+            event={state.narrator}
+            captionsEnabled={captionsEnabled}
+            isPaused={state.pause.isPaused}
+          />
+        )}
+
+        {!fullScreenMobileNode && !isExileCinemaActive && visibleOverlayNotices.length > 0 && (
+          <div className="fixed bottom-3 right-3 z-20 max-w-xs pb-safe px-safe pointer-events-auto">
+            <NoticeOverlayLayer
+              notices={visibleOverlayNotices.slice(0, 1)}
+              onDismiss={(id) => {
+                setDismissedNoticeIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(id);
+                  return next;
+                });
+              }}
+            />
+          </div>
+        )}
+
+        {showMobileInteractiveDeck && (
+          <LandscapeCardDeck
+            state={state}
+            cards={mobileDeckCards}
+            expanded={landscapeDeckExpanded}
+            onToggleExpanded={() => setLandscapeDeckExpanded((v) => !v)}
+            armedCardKey={armedCardKey}
+            draggingCardKey={dragState?.isDragging ? dragState.cardKey : null}
+            pendingSkipConfirm={pendingSkipConfirm}
+            pendingAbstainConfirm={pendingAbstainConfirm}
+            submissionClosed={nightCutoffClosed}
+            submitting={isBusy('nightAction') || isBusy('vote') || isBusy('briefingReady')}
+            remainingMs={remainingMs}
+            onPressCard={(card) => {
+              handlePressSkillCard(card);
+              if (card.kind === 'role' || card.kind === 'notes' || card.kind === 'ready') {
+                setLandscapeDeckExpanded(false);
+              }
+            }}
+            onCardPointerDown={(card, e) => startCardPointerDown(card.key, card.title, e)}
+            onConfirmSkipTonight={async () => {
+              const prompt = state.activePrompt;
+              if (!prompt) return false;
+              const ok = await submitNightActionWithFlight(
+                prompt.promptId,
+                'Skip Tonight',
+                null,
+                undefined,
+                true
+              );
+              if (ok) {
+                setPendingSkipConfirm(false);
+                setArmedCardKey(null);
+                setLandscapeDeckExpanded(false);
+              }
+              return ok;
+            }}
+            onCancelSkipConfirm={() => setPendingSkipConfirm(false)}
+            onConfirmAbstain={async () => {
+              const ok = await runAction('vote', () => onVote(null));
+              if (ok) {
+                setPendingAbstainConfirm(false);
+                setArmedCardKey(null);
+                setStagedVoteTargetId(null);
+                setLandscapeDeckExpanded(false);
+              }
+              return ok;
+            }}
+            onCancelAbstainConfirm={() => setPendingAbstainConfirm(false)}
+            onConfirmSelfAction={async () => {
+              const prompt = state.activePrompt;
+              if (!prompt) return false;
+              const ok = await submitNightActionWithFlight(
+                prompt.promptId,
+                prompt.title,
+                null,
+                undefined,
+                false
+              );
+              if (ok) {
+                setArmedCardKey(null);
+                setLandscapeDeckExpanded(false);
+              }
+              return ok;
+            }}
+          />
+        )}
+
+        <LandscapeChatDrawer
+          open={chatOverlayOpen}
+          onClose={closeChatOverlay}
+          allowedChannels={state.allowedChatChannels}
+          chat={state.chat}
+          phase={state.phase}
+          self={state.self}
+          isPaused={state.pause.isPaused}
+          isDisplayMode={state.isDisplayMode}
+          onSend={onSendChat}
+          activeChannel={mobileChatChannel}
+          onActiveChannelChange={setMobileChatChannel}
+          draft={mobileChatDraft}
+          onDraftChange={setMobileChatDraft}
+        />
+
+        <LandscapePlayersDrawer
+          open={landscapePlayersOpen}
+          onClose={() => setLandscapePlayersOpen(false)}
+          players={state.players}
+          self={state.self}
+          aliveCount={aliveCount}
+          isHost={isHost}
+          isDisplayMode={state.isDisplayMode}
+          onTransferHost={async (id) => {
+            await runAction('transferHost', () => onTransferHost(id));
+          }}
+          selfRoleName={selfImposterRoleName}
+          selfFaction={selfImposterFaction}
+          fellowImposters={fellowImposters}
+        />
+
+        <LandscapeSettingsDrawer
+          open={landscapeSettingsOpen}
+          onClose={() => setLandscapeSettingsOpen(false)}
+          isDisplayMode={false}
+          isHost={isHost}
+          canEndMatch={state.phase !== 'GAME_OVER'}
+          endingMatch={isBusy('endMatch')}
+          muted={muted}
+          onToggleMute={() => setMuted((m) => !m)}
+          captionsEnabled={captionsEnabled}
+          onToggleCaptions={() => setCaptionsEnabled((c) => !c)}
+          textSpeed={textSpeed}
+          onChangeTextSpeed={setTextSpeed}
+          onEndMatch={() => {
+            setLandscapeSettingsOpen(false);
+            void runAction('endMatch', onEndMatch);
+          }}
+          onLeave={() => void onLeave()}
+        />
+
+        <PrivateRoleOverlay
+          open={roleOverlayOpen}
+          role={state.privateRole}
+          revealed={isRoleRevealed}
+          onToggleReveal={setIsRoleRevealed}
+          onClose={closeRoleOverlay}
+          landscapeMode={true}
+        />
+
+        {privateNotesOpen && (
+          <div
+            className="fixed inset-0 z-50 bg-[#0A0B0F]/86 flex items-center justify-center p-3 pb-safe"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Private notes"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setPrivateNotesOpen(false);
+            }}
+          >
+            <PixelPanel tone="brass" className="w-full max-w-md max-h-[82dvh] flex flex-col p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b-2 border-[#464652]">
+                <div className="flex items-center gap-2 font-pixel text-[10px] uppercase tracking-wider text-[#D7B273]">
+                  <Bell className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Private Notes · Visible only to you</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPrivateNotesOpen(false)}
+                  aria-label="Close private notes"
+                  className="min-w-[44px] min-h-[44px] rounded-[2px] border-2 border-[#464652] bg-[#17191F] text-[#E8D9B7] flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="overflow-y-auto overscroll-contain space-y-2 pr-0.5">
+                {[...state.privateEvents].reverse().map((ev) => (
+                  <PixelPanel key={ev.id} tone="deep" className="p-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-[#F4ECDA]">{ev.title}</span>
+                      <span className="font-mono text-[#D7B273] shrink-0">Night {ev.nightNumber}</span>
+                    </div>
+                    <p className="text-xs text-[#E8D9B7] leading-relaxed">{ev.message}</p>
+                  </PixelPanel>
+                ))}
+              </div>
+            </PixelPanel>
+          </div>
+        )}
+
+        <TargetSelectionOverlay
+          open={targetOverlayOpen}
+          state={state}
+          activeCard={overlayActiveCard}
+          prompt={state.phase === 'NIGHT_ACTIONS' ? state.activePrompt : null}
+          voteStatus={state.phase === 'VOTING' ? state.voteStatus : null}
+          eligibleTargetIds={mobileEligibleTargetIds ?? new Set<string>()}
+          stagedTargetId={mobileSelectedTargetId}
+          confirmedTargetId={mobileConfirmedTargetId}
+          tipMessage={mobileTipMessage}
+          onChangeTipMessage={setMobileTipMessage}
+          dragState={dragState}
+          remainingMs={remainingMs}
+          isPaused={state.pause.isPaused}
+          submitting={isBusy('nightAction') || isBusy('vote')}
+          feedbackMessage={mobileFeedbackMessage}
+          landscapeMode={true}
+          onSelectTarget={(targetId) => {
+            setMobileFeedbackMessage(null);
+            setPendingSkipConfirm(false);
+            setPendingAbstainConfirm(false);
+            if (isActiveMobileVote) {
+              setStagedVoteTargetId(targetId);
+            } else {
+              setStagedNightTargetId(targetId);
+            }
+          }}
+          onCardPointerDown={(card, e) => startCardPointerDown(card.key, card.title, e)}
+          onConfirmNightAction={async (targetId, message) => {
+            const prompt = state.activePrompt;
+            if (!prompt) return false;
+            const ok = await submitNightActionWithFlight(
+              prompt.promptId,
+              prompt.title,
+              targetId,
+              message,
+              false
+            );
+            if (ok) {
+              setArmedCardKey(null);
+              setMobileFeedbackMessage(null);
+              setLandscapeDeckExpanded(false);
+            }
+            return ok;
+          }}
+          onConfirmSkipTonight={async () => {
+            const prompt = state.activePrompt;
+            if (!prompt) return false;
+            const ok = await submitNightActionWithFlight(
+              prompt.promptId,
+              'Skip Tonight',
+              null,
+              undefined,
+              true
+            );
+            if (ok) {
+              setPendingSkipConfirm(false);
+              setArmedCardKey(null);
+              setMobileFeedbackMessage(null);
+              setLandscapeDeckExpanded(false);
+            }
+            return ok;
+          }}
+          onConfirmVote={async (targetId) => {
+            const ok = await runAction('vote', () => onVote(targetId));
+            if (ok) {
+              setPendingAbstainConfirm(false);
+              setArmedCardKey(null);
+              setMobileFeedbackMessage(null);
+              setLandscapeDeckExpanded(false);
+              if (targetId === null) setStagedVoteTargetId(null);
+            }
+            return ok;
+          }}
+          onInvalidTargetTap={(_player, reason) => {
+            setMobileFeedbackMessage(reason ?? 'That guest cannot be selected.');
+          }}
+          onClose={handleCloseTargetOverlay}
+        />
+
+        <VotingResultsModal
+          open={isResultsRevealOpen}
+          voteStatus={state.voteStatus}
+          disableBackdropBlur={true}
+          hideCloseButton={Boolean(judgmentState)}
+          revealRemainingMs={resultsRevealRemainingMs}
+          willExile={willExileJudgment}
+        />
+        {exileVerdictBanner}
+        {showExileCutTransition && (
+          <div
+            aria-hidden="true"
+            data-exile-cut-dissolve="true"
+            className="fixed inset-0 z-20 pointer-events-none bg-[#0d0f15]"
+          />
+        )}
+        <DragOverlayGhost dragState={dragState} hoveredPlayerName={hoveredDragPlayerName} />
+      </div>
+    );
+  }
+
   return (
     <div data-game-mode="3d" data-3d-stage="4" className="relative min-h-[100dvh] bg-transparent">
       <GothicManorCanvas
@@ -1619,6 +2147,7 @@ export function Game3DPage({
         skillPulseTrigger={skillPulseTrigger}
         activeGhostStationIds={state.forgottenEvidence?.ghostProgress?.activeStationIds}
         onNearbyGhostStationChange={setNearbyGhostStationId}
+        getMovementIntent={getIntentVector}
       />
       <NightSkillCardFlight flight={skillFlight} onClear={clearSkillFlight} />
       <LandscapeOrientationGate />

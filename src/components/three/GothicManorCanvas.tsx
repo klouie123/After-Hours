@@ -15,6 +15,7 @@ export function GothicManorCanvas({
   skillPulseTrigger,
   activeGhostStationIds,
   onNearbyGhostStationChange,
+  getMovementIntent,
 }: {
   sceneInput: ManorSceneInput;
   onStatusChange?: (info: ManorEngineStatusInfo) => void;
@@ -22,6 +23,7 @@ export function GothicManorCanvas({
   skillPulseTrigger?: { seq: number; kind: 'primary' | 'skip' } | null;
   activeGhostStationIds?: readonly GhostStationId[];
   onNearbyGhostStationChange?: (stationId: GhostStationId | null) => void;
+  getMovementIntent?: () => { dx: number; dz: number };
 }) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ManorEngine | null>(null);
@@ -32,6 +34,8 @@ export function GothicManorCanvas({
   onNearbyGhostStationChangeRef.current = onNearbyGhostStationChange;
   const registerMovementHandlerRef = useRef(registerMovementHandler);
   registerMovementHandlerRef.current = registerMovementHandler;
+  const getMovementIntentRef = useRef(getMovementIntent);
+  getMovementIntentRef.current = getMovementIntent;
 
   const [statusInfo, setStatusInfo] = useState<ManorEngineStatusInfo>({ status: 'idle' });
 
@@ -49,6 +53,7 @@ export function GothicManorCanvas({
       onNearbyGhostStationChange: (stationId) => {
         onNearbyGhostStationChangeRef.current?.(stationId);
       },
+      getMovementIntent: () => getMovementIntentRef.current?.() ?? { dx: 0, dz: 0 },
     });
 
     engineRef.current = engine;

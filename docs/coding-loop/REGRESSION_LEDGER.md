@@ -428,3 +428,52 @@
 | Client Secret Scan | `grep -rnIE "SUPABASE_SECRET_KEY\|SUPABASE_SERVICE_ROLE_KEY" src/` | **`SECRET_CHECK_CLEAN`** | `VERIFIED` | Zero privileged keys in client code |
 | Blur Filter Scan | `grep -rnE "backdrop-blur\|backdrop-filter" src/components/three/GhostEvidencePanel.tsx` | **`ZERO_BLUR_CLEAN`** | `VERIFIED` | Zero blur filter tokens in `GhostEvidencePanel.tsx` |
 | Live Browser / Mobile / Live WS / Hosted Supabase QA | Android Chrome, iOS Safari, multi-device WS, hosted PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT push, deploy, or alter production data without explicit approval** |
+
+---
+
+## Stage 7 Final Acceptance Audit Ledger (Read-Only)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Source & Test Integrity | Read-only audit | **0 source/test files modified** | `VERIFIED` | Only `STAGE7_FINAL_ACCEPTANCE_AUDIT.md`, `STATE.md`, `DECISION_LOG.md`, and `REGRESSION_LEDGER.md` written |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 278 test suites passed** | `VERIFIED` | Matches Stage 7F.1 baseline (0 failures) |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Clean strict check across repository |
+| Build Artifacts (`npm run build` / `compile_applet`) | Intentionally not re-run | **Last built in Stage 7F.1** | `UNKNOWN` | Avoided overwriting existing `dist/` and `server.js` during read-only audit |
+| 2D Entry Bundle & Page Isolation | Scans on `dist/assets/index-*.js`, `GamePage.tsx`, `LobbyPage.tsx` | **`CLEAN_2D_BUNDLE` / `CLEAN_2D_PAGES`** | `VERIFIED` | Zero 3D runtime symbols or imports in 2D entry bundle/pages |
+| Client Secret Scan | `grep -rnIE "SUPABASE_SECRET_KEY\|SUPABASE_SERVICE_ROLE_KEY" src/` | **`SECRET_CHECK_CLEAN`** | `VERIFIED` | Zero privileged keys in client code |
+| Blur Filter Scan | `grep -rnE "backdrop-blur\|backdrop-filter" src/3d/ src/components/three/` | **`ZERO_BLUR_CLEAN`** | `VERIFIED` | Zero blur filter tokens across all 3D engine & UI files |
+| Git Commit Verification | `test -d .git` | **`.git/` absent (`NO_GIT_DIR`)** | `UNKNOWN` | Commit `6f3e283ff49d62a6b595ca90c55ef005b28ed6a3` not reproduced locally |
+| Defect Summary | Full Stages 7A–7F.1 audit | **0 Critical, 0 High, 1 Medium, 4 Low, 5 Info** | `VERIFIED` | Conditional Go for real-device & live multiplayer QA; hold production sign-off until live QA passes |
+| Live Device / Multi-Device WS / Hosted Supabase QA | Physical handhelds, deployed Render WS, hosted PostgreSQL | **NOT TESTED** | `UNKNOWN` | **HARD STOP** — no commits, deploys, migrations, or production changes |
+
+---
+
+## Stage 7G Real-Device & Live Multiplayer Acceptance Testing Ledger (Controlled QA)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Source, Test & Schema Integrity | Read-only QA boundary | **0 source/test/schema files modified** | `VERIFIED` | Only `STAGE7G_REAL_WORLD_ACCEPTANCE_TEST_REPORT.md`, `STATE.md`, `DECISION_LOG.md`, and `REGRESSION_LEDGER.md` written |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 278 test suites passed** | `VERIFIED` | Fresh Stage 7G-E local regression confirmation (0 failures) |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Clean strict check across repository |
+| 2D Entry Bundle & Page Isolation | Scans on `dist/assets/index-LoyoBT_5.js`, `GamePage.tsx`, `LobbyPage.tsx` | **`CLEAN_2D_BUNDLE` / `CLEAN_2D_PAGES`** | `VERIFIED` | Zero 3D runtime symbols or imports in 2D entry bundle/pages |
+| Client Secret & Blur-Filter Scans | Scans on `src/`, `src/3d/`, `src/components/three/` | **`SECRET_CHECK_CLEAN` / `ZERO_BLUR_CLEAN`** | `VERIFIED` | Zero privileged keys or glass blur tokens |
+| Live Local `:3000` Multi-Client HTTP+WS QA | Ephemeral clients against `http://127.0.0.1:3000` & `ws://127.0.0.1:3000/ws` (`InMemoryPersistenceStore`) | **PASS (with `LOW-02` reproduced live)** | `VERIFIED` | Verified foyer sync, spoof ignore, reconnect restore, Display privacy, cross-bedroom denial, active pause/resume, 2D coexistence, and shared HTTP+WS+reconnect `429` throttling + per-player/room isolation; all ephemeral `/tmp` scripts removed & QA rooms ended |
+| Physical Devices (`7G-B`: Android / iOS / Tablet / Desktop) | Physical browser/GPU/touch QA | **`[BLOCKED]`** | `UNKNOWN` | Headless container with zero physical devices or browser/GPU runtimes |
+| Hosted Vercel/Render & Hosted Supabase (`7G-A/D`) | Production URLs & PostgreSQL `001`–`005` | **`[BLOCKED]`** | `UNKNOWN` | Paused deployments (`VITE_API_ORIGIN`, `ALLOWED_ORIGINS` unset) and `SUPABASE_URL`/service key unset |
+| Release Decision | Stage 7G-P | **HOLD PRODUCTION RELEASE** | `VERIFIED` | Hold production sign-off until physical-device, Render WS, and hosted Supabase QA pass |
+
+---
+
+## Stage 8A + 8B Landscape Game HUD & Smooth Character Movement Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 295 test suites passed** | `VERIFIED` | `278` baseline + `8` Stage 8A (`tests/stage8aLandscapeHud.test.ts`: detection, fixed `100dvh` overflow-hidden shell & joystick clearance, top bar & narrator `>=44px`, collapsed/spread deck & skip/abstain confirms, drawer privacy/scroll/`>=44px`, Display isolation, JSDOM interactive mount, zero blur/pulse & 2D untouched) + `9` Stage 8B (`tests/stage8bSmoothMovement.test.ts`: 20Hz sim vs 80ms broadcast & zero empty deltas, scheduler start/stop cleanup, pause freeze & resume/hitch dt clamps, multi-tick `blendActorYaw`, `ActorInterpolationTrack` delay/stale/cross-zone reset, `LocalPlayerPredictor` bounds/reconcile/warp/inactive, `stepWalkBlendState` zero foot slide, `CouncilCharacterManager` Display isolation & pause, 6/10/20p + 5-room 50-avatar benchmarks) |
+| TypeScript Check | `npm run lint` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production Build | `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `1.41s`, `server.js` `482.1kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-BbEsV8xX.js` (`22.33 kB`), `Game3DPage-CF9Qi5Zt.js` (`120.04 kB`), `useHumanMovement-BBmIp4uS.js` (`671.39 kB`); `index-Cb9EzX_2.js` (`1,102.30 kB`) |
+| 2D Entry Bundle & Page Isolation | Scans on `dist/assets/index-*.js`, `GamePage.tsx`, `LobbyPage.tsx` | **`CLEAN_2D_BUNDLE` / `CLEAN_2D_PAGES`** | `VERIFIED` | Zero `manorEngine`/`LandscapeTopBar`/`LandscapeCardDeck`/`GothicManorCanvas`/`three.module`/`WebGLRenderer`/`ActorInterpolationTrack` in `index-Cb9EzX_2.js`; 2D pages untouched |
+| Client Secret & Blur-Filter Scans | Scans on `src/`, `shared/`, `src/components/three/`, 3D pages | **`SECRET_CHECK_CLEAN` / `ZERO_BLUR_CLEAN`** | `VERIFIED` | Zero privileged Supabase keys, zero `backdrop-blur`/`backdrop-filter`/`animate-pulse` |
+| Real Defects Caught & Fixed | `LandscapeNarratorBanner.tsx`, `FullscreenToggleButton.tsx`, `LandscapeSettingsDrawer.tsx`, `ChatPanel.tsx` | **Fixed** | `VERIFIED` | Raised narration expand button (`28px` -> `44px`), added optional `minTouchTarget` for landscape Settings fullscreen button (`44px`), and kept `ChatPanel` `sheet` tabs at `min-h-[44px]` on wide landscape viewports |
+| Real Physical Devices & Live WAN QA | Physical handheld touch/orientation, live multi-device WAN WS jitter & GPU frame timing | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP before Stage 8C** — no git commits, deploys, migrations, or production changes |
+
+

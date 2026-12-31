@@ -249,7 +249,7 @@ export function Lobby3DPage({
       !state.pause.isPaused &&
       isMovementAllowedInPhase(state.phase)
   );
-  const { setJoystickVector } = useHumanMovement({
+  const { setJoystickVector, getIntentVector } = useHumanMovement({
     enabled: movementActive,
     onSendInput: onSendMovementInput,
   });
@@ -320,6 +320,7 @@ export function Lobby3DPage({
         sceneInput={sceneInput}
         onStatusChange={setRendererStatus}
         registerMovementHandler={registerMovementHandler}
+        getMovementIntent={getIntentVector}
       />
       <LandscapeOrientationGate />
       <VirtualJoystick active={movementActive} onMove={setJoystickVector} />

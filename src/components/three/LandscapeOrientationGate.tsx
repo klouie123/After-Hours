@@ -91,14 +91,14 @@ export function LandscapeOrientationGate() {
         <button
           type="button"
           onClick={() => void attemptLandscapeLock()}
-          className="min-h-[42px] px-4 py-2 rounded-[2px] border-2 border-[#D7B273] bg-[#B58A4A] text-[#17191F] font-pixel text-[11px] uppercase tracking-wider"
+          className="min-h-[44px] px-4 py-2 rounded-[2px] border-2 border-[#D7B273] bg-[#B58A4A] text-[#17191F] font-pixel text-[11px] uppercase tracking-wider"
         >
           Lock Landscape
         </button>
         <button
           type="button"
           onClick={() => setDismissed(true)}
-          className="min-h-[42px] px-4 py-2 rounded-[2px] border-2 border-[#555666] bg-[#2A2C36] text-[#E8D9B7] font-pixel text-[11px] uppercase tracking-wider"
+          className="min-h-[44px] px-4 py-2 rounded-[2px] border-2 border-[#555666] bg-[#2A2C36] text-[#E8D9B7] font-pixel text-[11px] uppercase tracking-wider"
         >
           Continue Anyway
         </button>

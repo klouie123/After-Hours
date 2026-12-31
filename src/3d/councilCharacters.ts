@@ -6,10 +6,21 @@ import {
   isBedroomZone,
   normalizeAngleDelta,
   type ActiveSceneZone,
+  type ManorZone,
   type MovementActorState,
   type MovementPose,
   type MovementServerMessage,
 } from '../../shared/manorMovement.ts';
+import {
+  ActorInterpolationTrack,
+  INTERPOLATION_DELAY_MS,
+  LocalPlayerPredictor,
+  createDefaultWalkBlendState,
+  stepWalkBlendState,
+  type InterpolatedActorSample,
+  type LocalPredictionOutput,
+  type WalkBlendState,
+} from './movementInterpolation.ts';
 import type { ManorScenePlayer, SeatTransform } from './types.ts';
 
 /**
@@ -147,6 +158,7 @@ export interface AvatarRig {
   pose: MovementPose;
   speed: number;
   walkPhase: number;
+  walkBlendState: WalkBlendState;
 }
 
 /**
@@ -163,6 +175,28 @@ export class CouncilCharacterManager {
   private avatarRigs: AvatarRig[] = [];
   private avatarRigById = new Map<string, AvatarRig>();
   private lastMovementByPlayerId = new Map<string, MovementActorState>();
+  private interpolationTracks = new Map<string, ActorInterpolationTrack>();
+  private readonly localPredictor = new LocalPlayerPredictor();
+  private readonly tmpSample: InterpolatedActorSample = {
+    zone: 'council',
+    x: 0,
+    z: 0,
+    yaw: 0,
+    pose: 'seated',
+    speed: 0,
+  };
+  private readonly tmpPrediction: LocalPredictionOutput = {
+    x: 0,
+    z: 0,
+    yaw: 0,
+    speed: 0,
+    pose: 'standing',
+  };
+  private latestServerMovementTs = 0;
+  private renderClockServerMs = 0;
+  private localIntentDx = 0;
+  private localIntentDz = 0;
+  private localPredictionAllowed = false;
   private lastSignature = '';
 
   // Shared materials/geometries across seats for lean mobile GPU draw calls
@@ -298,11 +332,23 @@ export class CouncilCharacterManager {
   }
 
   public setLocalPlayerId(playerId: string | null): void {
+    if (this.localPlayerId !== playerId) {
+      this.localPredictor.reset();
+    }
     this.localPlayerId = playerId;
     this.refreshZoneVisibility();
   }
 
+  public setLocalMovementIntent(dx: number, dz: number, allowed = true): void {
+    this.localIntentDx = Number.isFinite(dx) ? dx : 0;
+    this.localIntentDz = Number.isFinite(dz) ? dz : 0;
+    this.localPredictionAllowed = Boolean(allowed && this.localPlayerId);
+  }
+
   public setActiveZone(zone: ActiveSceneZone): void {
+    if (this.activeZone !== zone) {
+      this.localPredictor.reset();
+    }
     this.activeZone = zone;
     this.refreshZoneVisibility();
     if (zone !== 'bedroom') {
@@ -494,24 +540,52 @@ export class CouncilCharacterManager {
 
   /**
    * Applies an ephemeral server-authoritative `movement:snapshot` or `movement:delta`
-   * frame without rebuilding any geometry or triggering React re-renders.
+   * frame into per-actor timestamped interpolation buffers without triggering React re-renders.
    */
   public applyMovementMessage(message: MovementServerMessage, reducedMotion = false): void {
+    const msgTs = Number.isFinite(message.ts) ? message.ts : Date.now();
+    if (msgTs > this.latestServerMovementTs) {
+      this.latestServerMovementTs = msgTs;
+      const desiredRenderMs = msgTs - INTERPOLATION_DELAY_MS;
+      if (this.renderClockServerMs === 0 || Math.abs(desiredRenderMs - this.renderClockServerMs) > 450) {
+        this.renderClockServerMs = desiredRenderMs;
+      }
+    }
+
+    const pushActorSample = (actor: MovementActorState) => {
+      const sampleTs =
+        Number.isFinite(actor.updatedAt) && actor.updatedAt > 0 ? actor.updatedAt : msgTs;
+      const prevKnown = this.lastMovementByPlayerId.get(actor.id);
+      if (prevKnown && sampleTs < prevKnown.updatedAt && actor.zone === prevKnown.zone) {
+        return; // Ignore stale/out-of-order actor update
+      }
+      this.lastMovementByPlayerId.set(actor.id, actor);
+
+      let track = this.interpolationTracks.get(actor.id);
+      if (!track) {
+        track = new ActorInterpolationTrack();
+        this.interpolationTracks.set(actor.id, track);
+      }
+      track.push(actor, msgTs);
+
+      const rig = this.avatarRigById.get(actor.id);
+      if (rig) {
+        this.applyActorTarget(rig, actor, reducedMotion);
+      }
+    };
+
     if (message.type === 'movement:snapshot') {
       const seen = new Set<string>();
       for (const actor of Object.values(message.actors)) {
         seen.add(actor.id);
-        this.lastMovementByPlayerId.set(actor.id, actor);
-        const rig = this.avatarRigById.get(actor.id);
-        if (rig) {
-          this.applyActorTarget(rig, actor, reducedMotion);
-        }
+        pushActorSample(actor);
       }
       // Return any player absent from the snapshot smoothly back to their own seat (outside bedroom and ghost_realm)
       if (this.activeZone !== 'bedroom' && this.activeZone !== 'ghost_realm') {
         for (const rig of this.avatarRigs) {
           if (!seen.has(rig.playerId)) {
             this.lastMovementByPlayerId.delete(rig.playerId);
+            this.interpolationTracks.get(rig.playerId)?.reset();
             rig.targetX = rig.seatX;
             rig.targetZ = rig.seatZ;
             rig.targetYaw = rig.seatYaw;
@@ -525,29 +599,50 @@ export class CouncilCharacterManager {
     }
 
     for (const actor of message.updates) {
-      this.lastMovementByPlayerId.set(actor.id, actor);
-      const rig = this.avatarRigById.get(actor.id);
-      if (rig) {
-        this.applyActorTarget(rig, actor, reducedMotion);
-      }
+      pushActorSample(actor);
     }
   }
 
   public clearMovementTargets(reducedMotion = false): void {
     this.lastMovementByPlayerId.clear();
+    for (const track of this.interpolationTracks.values()) {
+      track.reset();
+    }
+    this.localPredictor.reset();
+    this.latestServerMovementTs = 0;
+    this.renderClockServerMs = 0;
     for (const rig of this.avatarRigs) {
       rig.targetX = rig.seatX;
       rig.targetZ = rig.seatZ;
       rig.targetYaw = rig.seatYaw;
       rig.pose = 'seated';
       rig.speed = 0;
+      rig.walkBlendState.walkBlend = 0;
+      rig.walkBlendState.smoothedSpeed = 0;
+      rig.walkBlendState.walkPhase = 0;
+      rig.walkBlendState.swing = 0;
+      rig.walkBlendState.bobOffsetY = 0;
+      rig.walkBlendState.isStepping = false;
       if (reducedMotion) this.snapRigToTarget(rig);
     }
   }
 
+  private resolveCurrentLocalZone(rig: AvatarRig): ManorZone {
+    const known = this.lastMovementByPlayerId.get(rig.playerId);
+    if (known) return known.zone;
+    if (this.activeZone === 'bedroom' && this.localPlayerId) {
+      return `bedroom:${this.localPlayerId}`;
+    }
+    return this.activeZone === 'foyer'
+      ? 'foyer'
+      : this.activeZone === 'ghost_realm'
+        ? 'ghost_realm'
+        : 'council';
+  }
+
   /**
-   * Updates smooth position/yaw interpolation, pose visibility (seated vs standing/walking),
-   * and restrained idle head/candle animations inside the existing Three.js render loop.
+   * Updates smooth timestamped snapshot interpolation, local responsive prediction,
+   * walkBlend damping, and restrained idle head/candle animations inside the Three.js render loop.
    * Zero allocations per frame.
    */
   public animateMovement(
@@ -566,8 +661,20 @@ export class CouncilCharacterManager {
       return;
     }
 
-    const posLambda = 6.5;
-    const yawLambda = 8.0;
+    // Advance interpolation timeline forward cleanly and softly converge toward (latest - 120ms)
+    if (this.latestServerMovementTs > 0 && dtSec > 0) {
+      this.renderClockServerMs += dtSec * 1000;
+      const desiredRenderMs = this.latestServerMovementTs - INTERPOLATION_DELAY_MS;
+      const driftMs = desiredRenderMs - this.renderClockServerMs;
+      if (Math.abs(driftMs) > 450) {
+        this.renderClockServerMs = desiredRenderMs;
+      } else {
+        this.renderClockServerMs += driftMs * Math.min(0.25, dtSec * 3.0);
+      }
+    }
+
+    const posLambda = 12.5;
+    const yawLambda = 12.0;
 
     for (const rig of this.avatarRigs) {
       const exile =
@@ -586,15 +693,20 @@ export class CouncilCharacterManager {
         rig.group.position.x = exile.x;
         rig.group.position.z = exile.z;
         rig.group.rotation.y = exile.yaw;
-        if (exile.pose === 'walking' && !reducedMotion) {
-          const strideSpeed = Math.max(0.8, Math.min(2.8, exile.speed || 2.2));
-          rig.walkPhase += dtSec * (4.6 * strideSpeed);
-          const swing = Math.sin(rig.walkPhase) * 0.28 * Math.min(1, strideSpeed / 1.4);
-          this.applyPoseGeometry(rig, 'walking', swing);
-          rig.group.position.y = groundY + Math.abs(Math.sin(rig.walkPhase)) * 0.025;
+        stepWalkBlendState(
+          rig.walkBlendState,
+          exile.speed || 2.2,
+          exile.pose === 'walking' ? 0.5 : 0,
+          exile.pose,
+          false,
+          dtSec
+        );
+        rig.walkPhase = rig.walkBlendState.walkPhase;
+        if (rig.walkBlendState.isStepping && !reducedMotion) {
+          this.applyPoseGeometry(rig, 'walking', rig.walkBlendState.swing);
+          rig.group.position.y = groundY + rig.walkBlendState.bobOffsetY;
         } else {
-          rig.walkPhase = 0;
-          this.applyPoseGeometry(rig, exile.pose, 0);
+          this.applyPoseGeometry(rig, exile.pose === 'walking' ? 'standing' : exile.pose, 0);
           rig.group.position.y = groundY;
         }
         rig.headGroup.rotation.y = 0;
@@ -605,12 +717,70 @@ export class CouncilCharacterManager {
         // Eliminated players outside Ghost Realm (or in Game Over wrap-up) stay seated and still at their chair
         rig.group.position.set(rig.seatX, rig.seatY, rig.seatZ);
         rig.group.rotation.set(0, rig.seatYaw, 0);
+        stepWalkBlendState(rig.walkBlendState, 0, 0, 'seated', false, 0);
         this.applyPoseGeometry(rig, 'seated', 0);
         continue;
       }
 
-      if (this.activeZone === 'bedroom' && rig.pose === 'sleeping') {
+      // Sample timestamped interpolation track for buffered remote/server motion
+      let desiredX = rig.targetX;
+      let desiredZ = rig.targetZ;
+      let desiredYaw = rig.targetYaw;
+      let desiredPose: MovementPose = rig.pose;
+      let desiredSpeed = rig.speed;
+
+      const track = this.interpolationTracks.get(rig.playerId);
+      const isLocalHuman = Boolean(this.localPlayerId && rig.playerId === this.localPlayerId);
+      if (track && track.sample(this.renderClockServerMs, this.tmpSample)) {
+        const matchesActiveZone =
+          this.activeZone === 'bedroom'
+            ? isBedroomZone(this.tmpSample.zone) && isLocalHuman
+            : this.tmpSample.zone === this.activeZone;
+        if (matchesActiveZone) {
+          desiredX = this.tmpSample.x;
+          desiredZ = this.tmpSample.z;
+          desiredYaw = this.tmpSample.yaw;
+          desiredPose = this.tmpSample.pose;
+          desiredSpeed = this.tmpSample.speed;
+          rig.targetX = desiredX;
+          rig.targetZ = desiredZ;
+          rig.targetYaw = desiredYaw;
+          rig.pose = desiredPose;
+          rig.speed = desiredSpeed;
+        }
+      }
+
+      // Visual-only responsive prediction + authoritative reconciliation for local player
+      if (isLocalHuman) {
+        const known = this.lastMovementByPlayerId.get(rig.playerId);
+        const authX = known ? known.x : desiredX;
+        const authZ = known ? known.z : desiredZ;
+        const authYaw = known ? known.yaw : desiredYaw;
+        const authSpeed = known ? known.speed : desiredSpeed;
+        const authPose = known ? known.pose : desiredPose;
+        this.localPredictor.step({
+          active: this.localPredictionAllowed,
+          zone: this.resolveCurrentLocalZone(rig),
+          intentDx: this.localIntentDx,
+          intentDz: this.localIntentDz,
+          authX,
+          authZ,
+          authYaw,
+          authSpeed,
+          authPose,
+          dtSec,
+          out: this.tmpPrediction,
+        });
+        desiredX = this.tmpPrediction.x;
+        desiredZ = this.tmpPrediction.z;
+        desiredYaw = this.tmpPrediction.yaw;
+        desiredSpeed = this.tmpPrediction.speed;
+        desiredPose = this.tmpPrediction.pose;
+      }
+
+      if (this.activeZone === 'bedroom' && desiredPose === 'sleeping') {
         rig.walkPhase = 0;
+        stepWalkBlendState(rig.walkBlendState, 0, 0, 'sleeping', false, 0);
         const breath = Math.sin(elapsedSec * 1.45 + rig.phaseOffset) * 0.012;
         rig.group.position.set(
           BEDROOM_BED_ANCHOR.x,
@@ -639,53 +809,62 @@ export class CouncilCharacterManager {
           : rig.seatY;
 
       if (dtSec > 0) {
-        rig.group.position.x = THREE.MathUtils.damp(
-          rig.group.position.x,
-          rig.targetX,
-          posLambda,
-          dtSec
-        );
-        rig.group.position.z = THREE.MathUtils.damp(
-          rig.group.position.z,
-          rig.targetZ,
-          posLambda,
-          dtSec
-        );
-        const yawDelta = normalizeAngleDelta(rig.targetYaw - rig.group.rotation.y);
-        rig.group.rotation.y += yawDelta * (1 - Math.exp(-yawLambda * dtSec));
+        if (isLocalHuman && this.localPredictionAllowed && (this.activeZone === 'foyer' || this.activeZone === 'bedroom' || inGhostRealm)) {
+          // Local predictor already integrates smooth damped physics + server reconciliation
+          rig.group.position.x = desiredX;
+          rig.group.position.z = desiredZ;
+          rig.group.rotation.y = desiredYaw;
+        } else {
+          rig.group.position.x = THREE.MathUtils.damp(
+            rig.group.position.x,
+            desiredX,
+            posLambda,
+            dtSec
+          );
+          rig.group.position.z = THREE.MathUtils.damp(
+            rig.group.position.z,
+            desiredZ,
+            posLambda,
+            dtSec
+          );
+          const yawDelta = normalizeAngleDelta(desiredYaw - rig.group.rotation.y);
+          rig.group.rotation.y += yawDelta * (1 - Math.exp(-yawLambda * dtSec));
+        }
       }
 
       const distToTarget = Math.hypot(
-        rig.targetX - rig.group.position.x,
-        rig.targetZ - rig.group.position.z
+        desiredX - rig.group.position.x,
+        desiredZ - rig.group.position.z
       );
-      const isMoving =
-        (rig.pose === 'walking' && rig.speed > 0.08) || distToTarget > 0.08;
-      const effectivePose: MovementPose = isMoving
-        ? 'walking'
-        : this.activeZone === 'foyer' || this.activeZone === 'bedroom' || inGhostRealm
-          ? 'standing'
-          : rig.pose;
 
-      if (effectivePose === 'walking') {
-        const strideSpeed = Math.max(0.5, Math.min(2.8, rig.speed || 1.4));
-        rig.walkPhase += dtSec * (4.6 * strideSpeed);
-        const swing = Math.sin(rig.walkPhase) * (inGhostRealm ? 0.18 : 0.28) * Math.min(1, strideSpeed / 1.4);
-        this.applyPoseGeometry(rig, 'walking', swing);
-        rig.group.position.y = groundY + (inGhostRealm ? 0 : Math.abs(Math.sin(rig.walkPhase)) * 0.025);
-      } else if (effectivePose === 'standing') {
-        rig.walkPhase = 0;
-        this.applyPoseGeometry(rig, 'standing', 0);
-        rig.group.position.y = groundY;
+      stepWalkBlendState(
+        rig.walkBlendState,
+        desiredSpeed,
+        distToTarget,
+        desiredPose,
+        inGhostRealm,
+        dtSec
+      );
+      rig.walkPhase = rig.walkBlendState.walkPhase;
+
+      const stationaryPose: MovementPose =
+        this.activeZone === 'foyer' || this.activeZone === 'bedroom' || inGhostRealm
+          ? 'standing'
+          : desiredPose === 'walking'
+            ? 'standing'
+            : desiredPose;
+
+      if (rig.walkBlendState.isStepping) {
+        this.applyPoseGeometry(rig, 'walking', rig.walkBlendState.swing);
+        rig.group.position.y = groundY + rig.walkBlendState.bobOffsetY;
       } else {
-        rig.walkPhase = 0;
-        this.applyPoseGeometry(rig, 'seated', 0);
+        this.applyPoseGeometry(rig, stationaryPose, 0);
         rig.group.position.y = groundY;
       }
 
       // Subtle public-only idle head breathing (never leaks roles or actions)
       rig.headGroup.rotation.y =
-        Math.sin(elapsedSec * 0.75 + rig.phaseOffset) * (effectivePose === 'walking' ? 0.03 : 0.065);
+        Math.sin(elapsedSec * 0.75 + rig.phaseOffset) * (rig.walkBlendState.isStepping ? 0.03 : 0.065);
       if (rig.readyFlame) {
         rig.readyFlame.scale.y = 1 + Math.sin(elapsedSec * 5.2 + rig.phaseOffset) * 0.08;
       }
@@ -748,13 +927,15 @@ export class CouncilCharacterManager {
       return;
     }
 
+    const prevDist = Math.hypot(actor.x - rig.targetX, actor.z - rig.targetZ);
     rig.targetX = actor.x;
     rig.targetZ = actor.z;
     rig.targetYaw = actor.yaw;
     rig.pose = actor.pose;
     rig.speed = actor.speed;
 
-    if (reducedMotion) {
+    // Snap immediately only if reduced motion is active or if crossing a large teleport gap (> 2.5m on first/zone snap)
+    if (reducedMotion || (prevDist > 4.0 && rig.group.position.distanceToSquared(rig.group.position) >= 0 && this.interpolationTracks.get(rig.playerId)?.length === 1)) {
       this.snapRigToTarget(rig);
     }
   }
@@ -768,6 +949,7 @@ export class CouncilCharacterManager {
       );
       rig.group.rotation.set(Math.PI / 2, 0, 0);
       rig.walkPhase = 0;
+      stepWalkBlendState(rig.walkBlendState, 0, 0, 'sleeping', false, 0);
       this.applyPoseGeometry(rig, 'sleeping', 0);
       return;
     }
@@ -788,6 +970,7 @@ export class CouncilCharacterManager {
             rig.pose === 'seated'
           ? 'standing'
           : rig.pose;
+    stepWalkBlendState(rig.walkBlendState, 0, 0, pose, inGhostRealm, 0);
     this.applyPoseGeometry(rig, pose, 0);
   }
 
@@ -1091,6 +1274,7 @@ export class CouncilCharacterManager {
         pose: 'seated',
         speed: 0,
         walkPhase: 0,
+        walkBlendState: createDefaultWalkBlendState(),
       };
 
       // Re-apply last known movement state so roster updates never cause a visual jump
@@ -1111,6 +1295,8 @@ export class CouncilCharacterManager {
     this.avatarRigs = [];
     this.avatarRigById.clear();
     this.lastMovementByPlayerId.clear();
+    this.interpolationTracks.clear();
+    this.localPredictor.reset();
     this.exileOverride = null;
     this.fadedExileRigId = null;
 

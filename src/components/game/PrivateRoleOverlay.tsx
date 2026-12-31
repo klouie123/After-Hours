@@ -10,12 +10,14 @@ export function PrivateRoleOverlay({
   revealed,
   onToggleReveal,
   onClose,
+  landscapeMode = false,
 }: {
   open: boolean;
   role: PrivateRolePayload | null;
   revealed: boolean;
   onToggleReveal: (next: boolean) => void;
   onClose: () => void;
+  landscapeMode?: boolean;
 }) {
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -50,7 +52,7 @@ export function PrivateRoleOverlay({
       role="dialog"
       aria-modal="true"
       aria-label="Private identity card"
-      className="md:hidden fixed inset-0 z-50 bg-[#101217]/88 flex flex-col justify-center items-center p-3 pt-safe pb-safe"
+      className={`${landscapeMode ? '' : 'md:hidden '}fixed inset-0 z-50 bg-[#101217]/88 flex flex-col justify-center items-center p-3 pt-safe pb-safe`}
       onClick={(e) => {
         if (e.target === e.currentTarget) handleDismiss();
       }}

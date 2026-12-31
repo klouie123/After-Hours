@@ -49,6 +49,14 @@ export const VOTING_RESULTS_REVEAL_MS = 5_000;
 export const EXILE_CINEMATIC_MS = 10_000;
 export const EXILE_DOOR_EXIT_Z = 10.4;
 
+/**
+ * Stage 8B: Decoupled movement simulation and network broadcast cadences.
+ * - Server steps continuous 3D actor physics at 20Hz (`50ms`).
+ * - Server throttles non-empty `movement:delta` broadcasts to ~12.5Hz (`80ms`).
+ */
+export const MOVEMENT_SIM_INTERVAL_MS = 50;
+export const MOVEMENT_BROADCAST_INTERVAL_MS = 80;
+
 export interface FoyerRectObstacle {
   id: string;
   minX: number;

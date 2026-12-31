@@ -117,6 +117,8 @@ var NIGHT_ACTION_CUTOFF_MS = 1e4;
 var VOTING_RESULTS_REVEAL_MS = 5e3;
 var EXILE_CINEMATIC_MS = 1e4;
 var EXILE_DOOR_EXIT_Z = 10.4;
+var MOVEMENT_SIM_INTERVAL_MS = 50;
+var MOVEMENT_BROADCAST_INTERVAL_MS = 80;
 var MOVEMENT_ALLOWED_PHASES = /* @__PURE__ */ new Set([
   "LOBBY",
   "MORNING_ANNOUNCEMENT",
@@ -912,12 +914,24 @@ function computeGhostSpawnPosition(slotIndex, playerCount = 20) {
 // server/movementManager.ts
 var BOT_WALK_SPEED_MPS = 1.45;
 var BOT_RETURN_SPEED_MPS = 2.05;
-var MIN_STEP_DT_SEC = 0.05;
-var MAX_STEP_DT_SEC = 0.6;
+var BOT_TURN_SPEED_RAD_SEC = 10.5;
+var HUMAN_TURN_SPEED_RAD_SEC = 13.5;
+var MIN_STEP_DT_SEC = 5e-3;
+var MAX_STEP_DT_SEC = 0.5;
+var RESUME_STEP_DT_SEC = 0.05;
+var HITCH_CLAMP_DT_SEC = 0.15;
 var EMIT_POS_EPSILON = 0.015;
 var EMIT_YAW_EPSILON = 0.03;
 var ARRIVAL_EPSILON = 0.04;
 var HUMAN_INPUT_STALE_MS = 1200;
+function blendActorYaw(currentYaw, targetYaw, turnSpeedRadSec, dtSec) {
+  const diff = normalizeAngleDelta(targetYaw - currentYaw);
+  const maxStep = turnSpeedRadSec * dtSec;
+  if (Math.abs(diff) <= maxStep || Math.abs(diff) < 1e-3) {
+    return targetYaw;
+  }
+  return currentYaw + Math.sign(diff) * maxStep;
+}
 function hashString(input) {
   let h = 2166136261;
   for (let i = 0; i < input.length; i++) {
@@ -1545,10 +1559,14 @@ var MovementManager = class {
     };
   }
   /**
-   * Advances all eligible human & bot actors by one bounded step inside the server 500ms loop.
+   * Advances all eligible human & bot actors by one bounded step.
+   * Supports decoupled high-frequency physics simulation (e.g. 20Hz) with optional
+   * throttled delta collection (`collectDelta: false` skips emission while preserving
+   * `lastEmitted*` state for the next broadcast tick).
    */
-  tickRoom(room, now = Date.now()) {
+  tickRoom(room, now = Date.now(), options) {
     if (room.settings.gameMode !== "3d") return null;
+    const collectDelta = options?.collectDelta !== false;
     const state = this.ensureRoomState(room, now);
     if (room.pause.isPaused) {
       state.wasPaused = true;
@@ -1556,10 +1574,15 @@ var MovementManager = class {
       state.lastTickAtMs = now;
       return null;
     }
-    let dtSec = (now - state.lastTickAtMs) / 1e3;
-    if (state.wasPaused || dtSec > MAX_STEP_DT_SEC) {
-      dtSec = 0.5;
-    } else if (dtSec < MIN_STEP_DT_SEC) {
+    const rawDtSec = (now - state.lastTickAtMs) / 1e3;
+    let dtSec = rawDtSec;
+    if (state.wasPaused) {
+      dtSec = RESUME_STEP_DT_SEC;
+    } else if (rawDtSec > 0.6) {
+      dtSec = HITCH_CLAMP_DT_SEC;
+    } else if (rawDtSec > MAX_STEP_DT_SEC) {
+      dtSec = MAX_STEP_DT_SEC;
+    } else if (rawDtSec < MIN_STEP_DT_SEC) {
       dtSec = MIN_STEP_DT_SEC;
     }
     state.wasPaused = false;
@@ -1573,6 +1596,13 @@ var MovementManager = class {
     this.syncExileFromRoom(state, room, now);
     const movementAllowed = isMovementAllowedInPhase(room.phase);
     const updates = [];
+    const emitActor = (actor) => {
+      if (!collectDelta) return;
+      if (hasMaterialChange(actor)) {
+        markEmitted(actor);
+        updates.push(toPublicActor(actor));
+      }
+    };
     const orderedActors = Array.from(state.actors.values()).sort(
       (a, b) => a.seatSlotIndex - b.seatSlotIndex || a.id.localeCompare(b.id)
     );
@@ -1597,10 +1627,7 @@ var MovementManager = class {
         } else {
           this.stepHumanGhostActor(state, actor, dtSec, now);
         }
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
       if (actor.zone === "ghost_realm") {
@@ -1612,27 +1639,18 @@ var MovementManager = class {
         } else {
           this.placeActorAtCouncilSeat(state, actor, now);
         }
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
       if (isBedroomZone(actor.zone)) {
         if (!player.isAlive) {
           this.placeActorAtCouncilSeat(state, actor, now);
-          if (hasMaterialChange(actor)) {
-            markEmitted(actor);
-            updates.push(toPublicActor(actor));
-          }
+          emitActor(actor);
           continue;
         }
         if (room.phase === "NIGHT_ACTIONS" || room.phase === "NIGHT_RESOLUTION") {
           this.placeActorInBedroomBed(actor, actor.zone, now);
-          if (hasMaterialChange(actor)) {
-            markEmitted(actor);
-            updates.push(toPublicActor(actor));
-          }
+          emitActor(actor);
           continue;
         }
         if (room.phase === "NIGHT_INTRO") {
@@ -1645,10 +1663,7 @@ var MovementManager = class {
           } else {
             this.stepHumanBedroomActor(state, actor, dtSec, now);
           }
-          if (hasMaterialChange(actor)) {
-            markEmitted(actor);
-            updates.push(toPublicActor(actor));
-          }
+          emitActor(actor);
           continue;
         }
         if (state.activeZone === "foyer") {
@@ -1656,18 +1671,12 @@ var MovementManager = class {
         } else {
           this.placeActorAtCouncilSeat(state, actor, now);
         }
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
       if (state.activeExile && state.activeExile.playerId === actor.id) {
         this.applyExileStep(state, room, actor, now);
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
       if (!movementAllowed || !player.isAlive || actor.zone === "council") {
@@ -1685,8 +1694,7 @@ var MovementManager = class {
             actor.speed = 0;
             if (hasMaterialChange(actor)) {
               actor.updatedAt = now;
-              markEmitted(actor);
-              updates.push(toPublicActor(actor));
+              emitActor(actor);
             }
             continue;
           }
@@ -1699,10 +1707,7 @@ var MovementManager = class {
           }
           this.stepActorAlongPath(state, state.councilGraph, actor, BOT_RETURN_SPEED_MPS, dtSec, now, true);
         }
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
       if (actor.isBot) {
@@ -1714,12 +1719,9 @@ var MovementManager = class {
       } else {
         this.stepHumanFoyerActor(state, actor, dtSec, now);
       }
-      if (hasMaterialChange(actor)) {
-        markEmitted(actor);
-        updates.push(toPublicActor(actor));
-      }
+      emitActor(actor);
     }
-    if (updates.length === 0) return null;
+    if (!collectDelta || updates.length === 0) return null;
     return {
       type: "movement:delta",
       roomId: room.id,
@@ -1879,10 +1881,12 @@ var MovementManager = class {
     }
     const curSpeed = Math.hypot(actor.vx, actor.vz);
     if (curSpeed < 0.03) {
+      const wasMoving = actor.speed > 0 || actor.pose !== "standing";
       actor.vx = 0;
       actor.vz = 0;
       actor.speed = 0;
       actor.pose = "standing";
+      if (wasMoving) actor.updatedAt = now;
       return;
     }
     const rawNextX = actor.x + actor.vx * dtSec;
@@ -1899,7 +1903,8 @@ var MovementManager = class {
       actor.pose = "standing";
     } else {
       actor.speed = Math.min(HUMAN_MAX_SPEED_MPS, actualSpeed);
-      actor.yaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      const targetYaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      actor.yaw = blendActorYaw(actor.yaw, targetYaw, HUMAN_TURN_SPEED_RAD_SEC, dtSec);
       actor.pose = "walking";
     }
     const nearest = findNearestWaypointId(
@@ -1935,10 +1940,12 @@ var MovementManager = class {
     }
     const curSpeed = Math.hypot(actor.vx, actor.vz);
     if (curSpeed < 0.03) {
+      const wasMoving = actor.speed > 0 || actor.pose !== "standing";
       actor.vx = 0;
       actor.vz = 0;
       actor.speed = 0;
       actor.pose = "standing";
+      if (wasMoving) actor.updatedAt = now;
       return;
     }
     const rawNextX = actor.x + actor.vx * dtSec;
@@ -1955,7 +1962,8 @@ var MovementManager = class {
       actor.pose = "standing";
     } else {
       actor.speed = Math.min(HUMAN_MAX_SPEED_MPS, actualSpeed);
-      actor.yaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      const targetYaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      actor.yaw = blendActorYaw(actor.yaw, targetYaw, HUMAN_TURN_SPEED_RAD_SEC, dtSec);
       actor.pose = "walking";
     }
     const nearest = findNearestWaypointId(
@@ -1999,10 +2007,12 @@ var MovementManager = class {
     }
     const curSpeed = Math.hypot(actor.vx, actor.vz);
     if (curSpeed < 0.03) {
+      const wasMoving = actor.speed > 0 || actor.pose !== "standing";
       actor.vx = 0;
       actor.vz = 0;
       actor.speed = 0;
       actor.pose = "standing";
+      if (wasMoving) actor.updatedAt = now;
       return;
     }
     const rawNextX = actor.x + actor.vx * dtSec;
@@ -2019,7 +2029,8 @@ var MovementManager = class {
       actor.pose = "standing";
     } else {
       actor.speed = Math.min(HUMAN_MAX_SPEED_MPS, actualSpeed);
-      actor.yaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      const targetYaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      actor.yaw = blendActorYaw(actor.yaw, targetYaw, HUMAN_TURN_SPEED_RAD_SEC, dtSec);
       actor.pose = "walking";
     }
     const nearest = findNearestWaypointId(
@@ -2293,7 +2304,8 @@ var MovementManager = class {
         const upcoming = graph.nodes[actor.pathQueue[0]];
         actor.targetNodeId = actor.pathQueue[0];
         if (upcoming) {
-          actor.yaw = computeDirectionYaw(upcoming.x - actor.x, upcoming.z - actor.z);
+          const targetYaw2 = computeDirectionYaw(upcoming.x - actor.x, upcoming.z - actor.z);
+          actor.yaw = blendActorYaw(actor.yaw, targetYaw2, BOT_TURN_SPEED_RAD_SEC, dtSec);
         }
         actor.pose = "walking";
         actor.speed = speedMps;
@@ -2346,7 +2358,8 @@ var MovementManager = class {
       actor.updatedAt = now;
       return;
     }
-    actor.yaw = computeDirectionYaw(dx, dz);
+    const targetYaw = computeDirectionYaw(dx, dz);
+    actor.yaw = blendActorYaw(actor.yaw, targetYaw, BOT_TURN_SPEED_RAD_SEC, dtSec);
     actor.pose = "walking";
     actor.speed = speedMps;
     actor.updatedAt = now;
@@ -7243,7 +7256,9 @@ var AfterHoursGameManager = class {
     this.movementListeners = /* @__PURE__ */ new Set();
     this.movementManager = new MovementManager();
     this.lastMovementPhaseByRoom = /* @__PURE__ */ new Map();
+    this.nextMovementBroadcastAtByRoom = /* @__PURE__ */ new Map();
     this.schedulerHandle = null;
+    this.movementSchedulerHandle = null;
     this.eventCounter = 0;
     this.writeChains = /* @__PURE__ */ new Map();
     this.botSchedules = /* @__PURE__ */ new Map();
@@ -7413,8 +7428,34 @@ var AfterHoursGameManager = class {
       return;
     }
     this.lastMovementPhaseByRoom.set(room.id, room.phase);
-    const delta = this.movementManager.tickRoom(room, now);
-    this.emitMovement(room.id, delta);
+    const delta = this.movementManager.tickRoom(room, now, { collectDelta: true });
+    if (delta && delta.updates.length > 0) {
+      this.emitMovement(room.id, delta);
+      this.nextMovementBroadcastAtByRoom.set(room.id, now + MOVEMENT_BROADCAST_INTERVAL_MS);
+    }
+    this.processGhostBots(room, now);
+  }
+  processScheduledMovementRoom(room, now) {
+    if (room.settings.gameMode !== "3d" || !this.roomsById.has(room.id)) return;
+    if (room.pause.isPaused) {
+      this.movementManager.onPauseChanged(room, now);
+      return;
+    }
+    const prevPhase = this.lastMovementPhaseByRoom.get(room.id);
+    const phaseChanged = prevPhase !== room.phase;
+    const nextDue = this.nextMovementBroadcastAtByRoom.get(room.id) ?? 0;
+    const collectDelta = phaseChanged || now >= nextDue;
+    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    const delta = this.movementManager.tickRoom(room, now, { collectDelta });
+    if (collectDelta) {
+      if (delta && delta.updates.length > 0) {
+        this.emitMovement(room.id, delta);
+        const advancedNext = nextDue > 0 && now - nextDue < MOVEMENT_BROADCAST_INTERVAL_MS ? nextDue + MOVEMENT_BROADCAST_INTERVAL_MS : now + MOVEMENT_BROADCAST_INTERVAL_MS;
+        this.nextMovementBroadcastAtByRoom.set(room.id, advancedNext);
+      } else {
+        this.nextMovementBroadcastAtByRoom.delete(room.id);
+      }
+    }
     this.processGhostBots(room, now);
   }
   cleanupRoom(roomId) {
@@ -7426,6 +7467,7 @@ var AfterHoursGameManager = class {
     this.clearBotSchedulesForRoom(roomId);
     this.movementManager.cleanupRoom(roomId);
     this.lastMovementPhaseByRoom.delete(roomId);
+    this.nextMovementBroadcastAtByRoom.delete(roomId);
     this.writeChains.delete(roomId);
   }
   serializeRoom(room) {
@@ -7786,7 +7828,7 @@ var AfterHoursGameManager = class {
       const beforeNightIdx = room.nightQueueIndex;
       if (room.phase === "NIGHT_ACTIONS" && room.nightStepDeadlineAt && room.nightStepDeadlineAt < now) {
         if (room.pendingAdvanceAfterSubmitTimer && room.pendingAdvanceAfterSubmitTimer <= now) {
-          this.tickRoom(room, now);
+          this.tickRoom(room, now, true);
         } else {
           room.nightStepDeadlineAt = null;
           room.phaseDeadlineAt = now + 1e4;
@@ -7795,7 +7837,7 @@ var AfterHoursGameManager = class {
         room.nightStepDeadlineAt = null;
         room.phaseDeadlineAt = now + 1e4;
       } else if (room.phaseDeadlineAt && room.phaseDeadlineAt <= now) {
-        this.tickRoom(room, now);
+        this.tickRoom(room, now, true);
       } else if (room.phase === "EXECUTION" && room.settings.gameMode === "3d" && room.judgment && room.judgment.stage === "results" && room.judgment.exilePlayerId && room.judgment.exileStartsAt !== null && now >= room.judgment.exileStartsAt) {
         room.judgment.stage = "exile";
         advancedRooms += 1;
@@ -7815,16 +7857,33 @@ var AfterHoursGameManager = class {
     }
     this.syncMovementPhase(room);
   }
+  getSchedulerState() {
+    return {
+      gameplayActive: this.schedulerHandle !== null,
+      movementActive: this.movementSchedulerHandle !== null,
+      trackedBroadcastRooms: this.nextMovementBroadcastAtByRoom.size
+    };
+  }
   startScheduler() {
-    if (this.schedulerHandle) return;
-    this.schedulerHandle = setInterval(() => {
-      this.tick(Date.now());
-    }, 500);
+    if (!this.schedulerHandle) {
+      this.schedulerHandle = setInterval(() => {
+        this.tickGameplay(Date.now());
+      }, 500);
+    }
+    if (!this.movementSchedulerHandle) {
+      this.movementSchedulerHandle = setInterval(() => {
+        this.tickMovement(Date.now());
+      }, MOVEMENT_SIM_INTERVAL_MS);
+    }
   }
   stopScheduler() {
     if (this.schedulerHandle) {
       clearInterval(this.schedulerHandle);
       this.schedulerHandle = null;
+    }
+    if (this.movementSchedulerHandle) {
+      clearInterval(this.movementSchedulerHandle);
+      this.movementSchedulerHandle = null;
     }
   }
   pushNarrator(room, event) {
@@ -9234,19 +9293,38 @@ var AfterHoursGameManager = class {
     room.privateEvents.set(playerId, list);
   }
   /**
-   * Authoritative server tick. Strictly respects pause state.
+   * Authoritative combined tick used by deterministic tests (runs both gameplay rules and movement step).
+   * Production live scheduler decouples 500ms `tickGameplay` from 20Hz (`50ms`) `tickMovement`.
    */
   tick(now = Date.now()) {
     for (const room of this.roomsById.values()) {
-      this.tickRoom(room, now);
+      this.tickRoom(room, now, true);
     }
   }
-  tickRoom(room, now) {
+  /**
+   * Decoupled 500ms gameplay scheduler tick (timers, bot decisions, chat, phase transitions).
+   * Continuous character physics runs separately in `tickMovement()` at 20Hz.
+   */
+  tickGameplay(now = Date.now()) {
+    for (const room of this.roomsById.values()) {
+      this.tickRoom(room, now, false);
+    }
+  }
+  /**
+   * Decoupled 20Hz (`50ms`) 3D movement simulation tick with throttled `80ms` (`12.5Hz`)
+   * non-empty delta broadcasts. Skips 2D rooms and paused rooms with zero broadcasts.
+   */
+  tickMovement(now = Date.now()) {
+    for (const room of this.roomsById.values()) {
+      this.processScheduledMovementRoom(room, now);
+    }
+  }
+  tickRoom(room, now, includeMovement) {
     this.checkHostGraceExpiry(room, now);
     if (!isMatchActive(room.phase)) {
       if (!room.pause.isPaused && (room.phase === "LOBBY" || room.phase === "GAME_OVER")) {
         this.processBotSocial(room, now);
-        this.processMovement(room, now);
+        if (includeMovement) this.processMovement(room, now);
       }
       return;
     }
@@ -9255,7 +9333,7 @@ var AfterHoursGameManager = class {
       if (this.areAllBriefingPlayersReady(room)) {
         this.enterNightIntro(room, now);
       }
-      this.processMovement(room, now);
+      if (includeMovement) this.processMovement(room, now);
       return;
     }
     if (room.phase === "NIGHT_ACTIONS") {
@@ -9265,7 +9343,7 @@ var AfterHoursGameManager = class {
       }
       this.processBots(room, now);
       this.processBotSocial(room, now);
-      this.processMovement(room, now);
+      if (includeMovement) this.processMovement(room, now);
       return;
     }
     if (room.phase === "VOTING") {
@@ -9276,7 +9354,7 @@ var AfterHoursGameManager = class {
       if (room.phase === "VOTING") {
         this.processBots(room, now);
         this.processBotSocial(room, now);
-        this.processMovement(room, now);
+        if (includeMovement) this.processMovement(room, now);
       }
       return;
     }
@@ -9310,7 +9388,7 @@ var AfterHoursGameManager = class {
     }
     this.processBots(room, now);
     this.processBotSocial(room, now);
-    this.processMovement(room, now);
+    if (includeMovement) this.processMovement(room, now);
   }
   /**
    * Executes host-controlled QA bot decisions strictly within the existing 500ms tick.

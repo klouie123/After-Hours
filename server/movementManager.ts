@@ -142,12 +142,30 @@ interface RoomMovementState {
 
 const BOT_WALK_SPEED_MPS = 1.45;
 const BOT_RETURN_SPEED_MPS = 2.05;
-const MIN_STEP_DT_SEC = 0.05;
-const MAX_STEP_DT_SEC = 0.6;
+const BOT_TURN_SPEED_RAD_SEC = 10.5;
+const HUMAN_TURN_SPEED_RAD_SEC = 13.5;
+const MIN_STEP_DT_SEC = 0.005;
+const MAX_STEP_DT_SEC = 0.5;
+const RESUME_STEP_DT_SEC = 0.05;
+const HITCH_CLAMP_DT_SEC = 0.15;
 const EMIT_POS_EPSILON = 0.015;
 const EMIT_YAW_EPSILON = 0.03;
 const ARRIVAL_EPSILON = 0.04;
 const HUMAN_INPUT_STALE_MS = 1200;
+
+function blendActorYaw(
+  currentYaw: number,
+  targetYaw: number,
+  turnSpeedRadSec: number,
+  dtSec: number
+): number {
+  const diff = normalizeAngleDelta(targetYaw - currentYaw);
+  const maxStep = turnSpeedRadSec * dtSec;
+  if (Math.abs(diff) <= maxStep || Math.abs(diff) < 0.001) {
+    return targetYaw;
+  }
+  return currentYaw + Math.sign(diff) * maxStep;
+}
 
 function hashString(input: string): number {
   let h = 2166136261;
@@ -950,11 +968,19 @@ export class MovementManager {
   }
 
   /**
-   * Advances all eligible human & bot actors by one bounded step inside the server 500ms loop.
+   * Advances all eligible human & bot actors by one bounded step.
+   * Supports decoupled high-frequency physics simulation (e.g. 20Hz) with optional
+   * throttled delta collection (`collectDelta: false` skips emission while preserving
+   * `lastEmitted*` state for the next broadcast tick).
    */
-  public tickRoom(room: MovementRoomLike, now = Date.now()): MovementDeltaMessage | null {
+  public tickRoom(
+    room: MovementRoomLike,
+    now = Date.now(),
+    options?: { collectDelta?: boolean }
+  ): MovementDeltaMessage | null {
     if (room.settings.gameMode !== '3d') return null;
 
+    const collectDelta = options?.collectDelta !== false;
     const state = this.ensureRoomState(room, now);
 
     // Freeze immediately while paused — preserve exact coordinates & exile progress for smooth resume
@@ -965,11 +991,16 @@ export class MovementManager {
       return null;
     }
 
-    // Clamp dt after resume/hitch so resuming never teleports any character
-    let dtSec = (now - state.lastTickAtMs) / 1000;
-    if (state.wasPaused || dtSec > MAX_STEP_DT_SEC) {
-      dtSec = 0.5;
-    } else if (dtSec < MIN_STEP_DT_SEC) {
+    // Clamp dt on resume/hitch so resuming after pause never teleports any character
+    const rawDtSec = (now - state.lastTickAtMs) / 1000;
+    let dtSec = rawDtSec;
+    if (state.wasPaused) {
+      dtSec = RESUME_STEP_DT_SEC;
+    } else if (rawDtSec > 0.6) {
+      dtSec = HITCH_CLAMP_DT_SEC;
+    } else if (rawDtSec > MAX_STEP_DT_SEC) {
+      dtSec = MAX_STEP_DT_SEC;
+    } else if (rawDtSec < MIN_STEP_DT_SEC) {
       dtSec = MIN_STEP_DT_SEC;
     }
     state.wasPaused = false;
@@ -986,6 +1017,13 @@ export class MovementManager {
 
     const movementAllowed = isMovementAllowedInPhase(room.phase);
     const updates: MovementActorState[] = [];
+    const emitActor = (actor: ActorMovementInternal): void => {
+      if (!collectDelta) return;
+      if (hasMaterialChange(actor)) {
+        markEmitted(actor);
+        updates.push(toPublicActor(actor));
+      }
+    };
 
     const orderedActors = Array.from(state.actors.values()).sort(
       (a, b) => a.seatSlotIndex - b.seatSlotIndex || a.id.localeCompare(b.id)
@@ -1014,10 +1052,7 @@ export class MovementManager {
         } else {
           this.stepHumanGhostActor(state, actor, dtSec, now);
         }
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
 
@@ -1032,10 +1067,7 @@ export class MovementManager {
         } else {
           this.placeActorAtCouncilSeat(state, actor, now);
         }
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
 
@@ -1043,18 +1075,12 @@ export class MovementManager {
       if (isBedroomZone(actor.zone)) {
         if (!player.isAlive) {
           this.placeActorAtCouncilSeat(state, actor, now);
-          if (hasMaterialChange(actor)) {
-            markEmitted(actor);
-            updates.push(toPublicActor(actor));
-          }
+          emitActor(actor);
           continue;
         }
         if (room.phase === 'NIGHT_ACTIONS' || room.phase === 'NIGHT_RESOLUTION') {
           this.placeActorInBedroomBed(actor, actor.zone, now);
-          if (hasMaterialChange(actor)) {
-            markEmitted(actor);
-            updates.push(toPublicActor(actor));
-          }
+          emitActor(actor);
           continue;
         }
         if (room.phase === 'NIGHT_INTRO') {
@@ -1067,10 +1093,7 @@ export class MovementManager {
           } else {
             this.stepHumanBedroomActor(state, actor, dtSec, now);
           }
-          if (hasMaterialChange(actor)) {
-            markEmitted(actor);
-            updates.push(toPublicActor(actor));
-          }
+          emitActor(actor);
           continue;
         }
         // Any non-night phase: return cleanly to active public zone
@@ -1079,20 +1102,14 @@ export class MovementManager {
         } else {
           this.placeActorAtCouncilSeat(state, actor, now);
         }
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
 
       // Stage 7D: Exiled participant walks along deterministic Manor's Judgment exit path
       if (state.activeExile && state.activeExile.playerId === actor.id) {
         this.applyExileStep(state, room, actor, now);
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
 
@@ -1113,8 +1130,7 @@ export class MovementManager {
             actor.speed = 0;
             if (hasMaterialChange(actor)) {
               actor.updatedAt = now;
-              markEmitted(actor);
-              updates.push(toPublicActor(actor));
+              emitActor(actor);
             }
             continue;
           }
@@ -1129,10 +1145,7 @@ export class MovementManager {
           this.stepActorAlongPath(state, state.councilGraph, actor, BOT_RETURN_SPEED_MPS, dtSec, now, true);
         }
 
-        if (hasMaterialChange(actor)) {
-          markEmitted(actor);
-          updates.push(toPublicActor(actor));
-        }
+        emitActor(actor);
         continue;
       }
 
@@ -1147,13 +1160,10 @@ export class MovementManager {
         this.stepHumanFoyerActor(state, actor, dtSec, now);
       }
 
-      if (hasMaterialChange(actor)) {
-        markEmitted(actor);
-        updates.push(toPublicActor(actor));
-      }
+      emitActor(actor);
     }
 
-    if (updates.length === 0) return null;
+    if (!collectDelta || updates.length === 0) return null;
     return {
       type: 'movement:delta',
       roomId: room.id,
@@ -1356,10 +1366,12 @@ export class MovementManager {
 
     const curSpeed = Math.hypot(actor.vx, actor.vz);
     if (curSpeed < 0.03) {
+      const wasMoving = actor.speed > 0 || actor.pose !== 'standing';
       actor.vx = 0;
       actor.vz = 0;
       actor.speed = 0;
       actor.pose = 'standing';
+      if (wasMoving) actor.updatedAt = now;
       return;
     }
 
@@ -1380,7 +1392,8 @@ export class MovementManager {
       actor.pose = 'standing';
     } else {
       actor.speed = Math.min(HUMAN_MAX_SPEED_MPS, actualSpeed);
-      actor.yaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      const targetYaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      actor.yaw = blendActorYaw(actor.yaw, targetYaw, HUMAN_TURN_SPEED_RAD_SEC, dtSec);
       actor.pose = 'walking';
     }
 
@@ -1426,10 +1439,12 @@ export class MovementManager {
 
     const curSpeed = Math.hypot(actor.vx, actor.vz);
     if (curSpeed < 0.03) {
+      const wasMoving = actor.speed > 0 || actor.pose !== 'standing';
       actor.vx = 0;
       actor.vz = 0;
       actor.speed = 0;
       actor.pose = 'standing';
+      if (wasMoving) actor.updatedAt = now;
       return;
     }
 
@@ -1450,7 +1465,8 @@ export class MovementManager {
       actor.pose = 'standing';
     } else {
       actor.speed = Math.min(HUMAN_MAX_SPEED_MPS, actualSpeed);
-      actor.yaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      const targetYaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      actor.yaw = blendActorYaw(actor.yaw, targetYaw, HUMAN_TURN_SPEED_RAD_SEC, dtSec);
       actor.pose = 'walking';
     }
 
@@ -1506,10 +1522,12 @@ export class MovementManager {
 
     const curSpeed = Math.hypot(actor.vx, actor.vz);
     if (curSpeed < 0.03) {
+      const wasMoving = actor.speed > 0 || actor.pose !== 'standing';
       actor.vx = 0;
       actor.vz = 0;
       actor.speed = 0;
       actor.pose = 'standing';
+      if (wasMoving) actor.updatedAt = now;
       return;
     }
 
@@ -1531,7 +1549,8 @@ export class MovementManager {
       actor.pose = 'standing';
     } else {
       actor.speed = Math.min(HUMAN_MAX_SPEED_MPS, actualSpeed);
-      actor.yaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      const targetYaw = computeDirectionYaw(actor.vx || intentDx, actor.vz || intentDz);
+      actor.yaw = blendActorYaw(actor.yaw, targetYaw, HUMAN_TURN_SPEED_RAD_SEC, dtSec);
       actor.pose = 'walking';
     }
 
@@ -1902,7 +1921,8 @@ export class MovementManager {
         const upcoming = graph.nodes[actor.pathQueue[0]];
         actor.targetNodeId = actor.pathQueue[0];
         if (upcoming) {
-          actor.yaw = computeDirectionYaw(upcoming.x - actor.x, upcoming.z - actor.z);
+          const targetYaw = computeDirectionYaw(upcoming.x - actor.x, upcoming.z - actor.z);
+          actor.yaw = blendActorYaw(actor.yaw, targetYaw, BOT_TURN_SPEED_RAD_SEC, dtSec);
         }
         actor.pose = 'walking';
         actor.speed = speedMps;
@@ -1959,7 +1979,8 @@ export class MovementManager {
       return;
     }
 
-    actor.yaw = computeDirectionYaw(dx, dz);
+    const targetYaw = computeDirectionYaw(dx, dz);
+    actor.yaw = blendActorYaw(actor.yaw, targetYaw, BOT_TURN_SPEED_RAD_SEC, dtSec);
     actor.pose = 'walking';
     actor.speed = speedMps;
     actor.updatedAt = now;
