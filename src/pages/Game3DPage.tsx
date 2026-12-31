@@ -33,6 +33,8 @@ import {
   type SkillCardFlightState,
 } from '../components/three/NightSkillCardFlight.tsx';
 import { useHumanMovement, type SendMovementInputFn } from '../hooks/useHumanMovement.ts';
+import { GhostEvidencePanel } from '../components/three/GhostEvidencePanel.tsx';
+import type { GhostStationId } from '../../shared/ghostEvidence.ts';
 import {
   NIGHT_ACTION_CUTOFF_MS,
   evaluateExileTimeline,
@@ -111,6 +113,7 @@ export function Game3DPage({
   isSignedIn = false,
   registerMovementHandler,
   onSendMovementInput,
+  onSubmitGhostTask,
 }: {
   state: ClientGameState;
   connectionStatus: ConnectionStatus;
@@ -136,6 +139,10 @@ export function Game3DPage({
   isSignedIn?: boolean;
   registerMovementHandler?: MovementHandlerRegistrar;
   onSendMovementInput?: SendMovementInputFn;
+  onSubmitGhostTask?: (
+    taskId: string,
+    answer: number[]
+  ) => Promise<{ ok: boolean; error?: string }>;
 }) {
   const [mobileFocus, setMobileFocus] = useState<MobileDockFocus>('story');
   const [roleOverlayOpen, setRoleOverlayOpen] = useState(false);
@@ -154,6 +161,7 @@ export function Game3DPage({
   const [error, setError] = useState<string | null>(null);
   const [archivedSaved, setArchivedSaved] = useState(false);
   const [rendererStatus, setRendererStatus] = useState<ManorEngineStatusInfo>({ status: 'idle' });
+  const [nearbyGhostStationId, setNearbyGhostStationId] = useState<GhostStationId | null>(null);
 
   const [armedCardKey, setArmedCardKey] = useState<string | null>(null);
   const [stagedNightTargetId, setStagedNightTargetId] = useState<string | null>(
@@ -681,6 +689,15 @@ export function Game3DPage({
           registerMovementHandler={registerMovementHandler}
         />
         <LandscapeOrientationGate />
+        <GhostEvidencePanel
+          evidence={state.forgottenEvidence}
+          isGhost={false}
+          isDisplayMode={true}
+          isPaused={state.pause.isPaused}
+          nearbyStationId={null}
+          serverTime={state.serverTime}
+          onSubmitTask={async () => ({ ok: false, error: 'Display mode is read-only.' })}
+        />
 
         <div className="relative z-10 flex-1 flex flex-col pt-safe pb-safe px-safe py-4 md:p-8 lg:p-10 gap-5">
           <header className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b-2 border-[#3C3D48] bg-[#101217]/75 px-3 py-2.5 rounded-[2px]">
@@ -1600,10 +1617,24 @@ export function Game3DPage({
         onStatusChange={setRendererStatus}
         registerMovementHandler={registerMovementHandler}
         skillPulseTrigger={skillPulseTrigger}
+        activeGhostStationIds={state.forgottenEvidence?.ghostProgress?.activeStationIds}
+        onNearbyGhostStationChange={setNearbyGhostStationId}
       />
       <NightSkillCardFlight flight={skillFlight} onClear={clearSkillFlight} />
       <LandscapeOrientationGate />
       <VirtualJoystick active={movementActive} onMove={setJoystickVector} />
+      <GhostEvidencePanel
+        evidence={state.forgottenEvidence}
+        isGhost={isGhostInGhostRealm}
+        isDisplayMode={false}
+        isPaused={state.pause.isPaused}
+        nearbyStationId={nearbyGhostStationId}
+        serverTime={state.serverTime}
+        onSubmitTask={
+          onSubmitGhostTask ??
+          (async () => ({ ok: false, error: 'Ghost shrine tasks unavailable.' }))
+        }
+      />
 
       <GameViewportShell
         transparentCanvas={true}

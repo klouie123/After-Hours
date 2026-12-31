@@ -3067,6 +3067,8 @@ import { registerStage7dTheManorsJudgmentTests } from './stage7dTheManorsJudgmen
 registerStage7dTheManorsJudgmentTests(test);
 import { registerStage7e1GhostRealmFoundationTests } from './stage7e1GhostRealmFoundation.test.ts';
 registerStage7e1GhostRealmFoundationTests(test);
+import { registerStage7e2e3fCompletionTests } from './stage7e2e3fCompletion.test.ts';
+registerStage7e2e3fCompletionTests(test);
 
 (async () => {
   for (const item of queue) {

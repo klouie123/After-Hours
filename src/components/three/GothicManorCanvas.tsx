@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ManorEngine } from '../../3d/manorEngine.ts';
 import type { ManorEngineStatusInfo, ManorSceneInput } from '../../3d/types.ts';
 import type { MovementServerMessage } from '../../../shared/manorMovement.ts';
+import type { GhostStationId } from '../../../shared/ghostEvidence.ts';
 
 export type MovementHandlerRegistrar = (
   handler: ((message: MovementServerMessage) => void) | null
@@ -12,17 +13,23 @@ export function GothicManorCanvas({
   onStatusChange,
   registerMovementHandler,
   skillPulseTrigger,
+  activeGhostStationIds,
+  onNearbyGhostStationChange,
 }: {
   sceneInput: ManorSceneInput;
   onStatusChange?: (info: ManorEngineStatusInfo) => void;
   registerMovementHandler?: MovementHandlerRegistrar;
   skillPulseTrigger?: { seq: number; kind: 'primary' | 'skip' } | null;
+  activeGhostStationIds?: readonly GhostStationId[];
+  onNearbyGhostStationChange?: (stationId: GhostStationId | null) => void;
 }) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ManorEngine | null>(null);
   const initialInputRef = useRef<ManorSceneInput>(sceneInput);
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+  const onNearbyGhostStationChangeRef = useRef(onNearbyGhostStationChange);
+  onNearbyGhostStationChangeRef.current = onNearbyGhostStationChange;
   const registerMovementHandlerRef = useRef(registerMovementHandler);
   registerMovementHandlerRef.current = registerMovementHandler;
 
@@ -38,6 +45,9 @@ export function GothicManorCanvas({
       onStatusChange: (info) => {
         setStatusInfo(info);
         onStatusChangeRef.current?.(info);
+      },
+      onNearbyGhostStationChange: (stationId) => {
+        onNearbyGhostStationChangeRef.current?.(stationId);
       },
     });
 
@@ -59,6 +69,10 @@ export function GothicManorCanvas({
   useEffect(() => {
     engineRef.current?.updateScene(sceneInput);
   }, [sceneInput]);
+
+  useEffect(() => {
+    engineRef.current?.setActiveGhostStationIds(activeGhostStationIds);
+  }, [activeGhostStationIds]);
 
   useEffect(() => {
     if (!skillPulseTrigger) return;

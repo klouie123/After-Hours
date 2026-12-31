@@ -48,6 +48,17 @@ import {
   type MovementSnapshotMessage,
 } from '../shared/manorMovement.ts';
 import { MovementManager } from './movementManager.ts';
+import {
+  buildForgottenEvidenceClientDTO,
+  ensureGhostTasksAssigned,
+  getNextBotGhostTask,
+  hydrateGhostEvidenceState,
+  recordNightLedgerFacts,
+  serializeGhostEvidenceState,
+  shiftGhostEvidenceTimersOnResume,
+  submitGhostTaskAction,
+  type GhostEvidenceState,
+} from './ghostEvidenceManager.ts';
 import { buildBotObservation } from './bots/botObservation.ts';
 import {
   decideBotAction,
@@ -222,6 +233,7 @@ export interface ServerRoom {
   judgment?: JudgmentStateDTO | null;
   ghostEnteredMatchId?: string;
   ghostEnteredPlayerIds?: Set<string>;
+  ghostEvidence?: GhostEvidenceState | null;
 }
 
 type BotStepStatus = 'pending' | 'completed' | 'permanent_failed' | 'retry_exhausted';
@@ -444,6 +456,85 @@ export class AfterHoursGameManager {
     this.emitMovement(room.id, delta);
   }
 
+  public submitGhostTask(
+    session: AuthSession,
+    payload: { taskId: string; answer: unknown; idempotencyKey?: string },
+    now = Date.now()
+  ):
+    | { ok: true; alreadyProcessed: boolean; completedUnits: number; maxUnits: number; clueUnlocked: boolean }
+    | { ok: false; status: number; error: string } {
+    const room = session.room;
+    if (session.isDisplayMode || !session.player) {
+      return { ok: false, status: 403, error: 'Only eliminated participants can complete ghost tasks.' };
+    }
+    const actor = this.movementManager.getActorState(room.id, session.player.id);
+    const res = submitGhostTaskAction(room, session.player, {
+      taskId: payload.taskId,
+      answer: payload.answer,
+      idempotencyKey: payload.idempotencyKey,
+      actorPosition: actor ? { x: actor.x, z: actor.z, zone: actor.zone } : null,
+      isDisplayMode: session.isDisplayMode,
+      now,
+    });
+    if (!res.ok) return res;
+
+    if (res.newlyUnlockedClue) {
+      this.pushNarrator(room, {
+        id: this.nextId('nar'),
+        type: 'system',
+        title: `The Forgotten Evidence · ${res.newlyUnlockedClue.title}`,
+        lines: [res.newlyUnlockedClue.text],
+        scene: room.phase === 'MORNING_ANNOUNCEMENT' ? 'morning_fog' : 'voting_hall',
+        timestamp: now,
+        dayNumber: room.dayNumber,
+        phase: room.phase,
+      });
+    }
+    if (!res.alreadyProcessed) {
+      this.emit(room);
+    }
+    return {
+      ok: true,
+      alreadyProcessed: res.alreadyProcessed,
+      completedUnits: res.completedUnits,
+      maxUnits: res.maxUnits,
+      clueUnlocked: Boolean(res.newlyUnlockedClue),
+    };
+  }
+
+  public processGhostBots(room: ServerRoom, now = Date.now()): void {
+    if (room.settings.gameMode !== '3d' || room.pause.isPaused) return;
+    if (room.phase === 'LOBBY' || room.phase === 'GAME_OVER') return;
+    for (const p of room.players.values()) {
+      if (!p.isBot || p.isAlive) continue;
+      if (room.phase === 'EXECUTION' && room.judgment?.exilePlayerId === p.id) continue;
+      const actor = this.movementManager.getActorState(room.id, p.id);
+      if (!actor || actor.zone !== 'ghost_realm') continue;
+
+      const next = getNextBotGhostTask(room, p.id, now);
+      if (!next) continue;
+
+      // Steer smoothly along Ghost Realm BFS waypoints to the assigned shrine
+      this.movementManager.setGhostBotTargetWaypoint(room, p.id, next.waypointId, now);
+
+      // Submit through the EXACT same server validator once arrived & dwell/cooldown elapsed
+      if (now < next.task.minReadyAt || (next.cooldownReadyAt > 0 && now < next.cooldownReadyAt)) {
+        continue;
+      }
+      if (actor.nodeId === next.waypointId || actor.speed === 0) {
+        this.submitGhostTask(
+          { room, player: p, isDisplayMode: false },
+          {
+            taskId: next.task.taskId,
+            answer: next.task.solution,
+            idempotencyKey: `bot-gt-${next.task.taskId}`,
+          },
+          now
+        );
+      }
+    }
+  }
+
   public processMovement(room: ServerRoom, now = Date.now()): void {
     if (room.settings.gameMode !== '3d' || !this.roomsById.has(room.id)) return;
     if (room.pause.isPaused) {
@@ -453,6 +544,7 @@ export class AfterHoursGameManager {
     this.lastMovementPhaseByRoom.set(room.id, room.phase);
     const delta = this.movementManager.tickRoom(room, now);
     this.emitMovement(room.id, delta);
+    this.processGhostBots(room, now);
   }
 
   public cleanupRoom(roomId: string): void {
@@ -541,6 +633,9 @@ export class AfterHoursGameManager {
             },
           }
         : {}),
+      ...(serializeGhostEvidenceState(room)
+        ? { ghostEvidenceState: serializeGhostEvidenceState(room) }
+        : {}),
       isQaBotMatch: Boolean(room.hasBotParticipants),
       botLanguage: normalizeBotLanguage(room.botLanguage),
     };
@@ -624,6 +719,7 @@ export class AfterHoursGameManager {
     const defaultSettings = createDefaultSettings();
     const rawSettings = { ...((snapshot.settings ?? {}) as unknown as Record<string, unknown>) };
     delete rawSettings._ghost_realm_state;
+    delete rawSettings._ghost_evidence_state;
     delete rawSettings.qa_bots;
     delete rawSettings.qa_bot_match;
     delete rawSettings.qa_bot_language;
@@ -728,6 +824,10 @@ export class AfterHoursGameManager {
       hasBotParticipants: Boolean(snapshot.isQaBotMatch),
       botLanguage: normalizeBotLanguage(snapshot.botLanguage),
       nightSkippedPromptIds,
+      ghostEvidence:
+        snapshot.phase === 'LOBBY'
+          ? null
+          : hydrateGhostEvidenceState(snapshot.ghostEvidenceState),
     };
   }
 
@@ -1976,6 +2076,7 @@ export class AfterHoursGameManager {
     room.matchId = this.nextId('match');
     room.ghostEnteredMatchId = room.matchId;
     room.ghostEnteredPlayerIds = new Set();
+    room.ghostEvidence = null;
     this.movementManager.resetMatchBedrooms(room.id, room.matchId);
 
     assertTransition(room.phase, 'ROLE_ASSIGNMENT');
@@ -2020,6 +2121,7 @@ export class AfterHoursGameManager {
     room.matchId = this.nextId('match');
     room.ghostEnteredMatchId = room.matchId;
     room.ghostEnteredPlayerIds = new Set();
+    room.ghostEvidence = null;
     this.movementManager.resetMatchBedrooms(room.id, room.matchId);
     this.clearBotSchedulesForRoom(room.id);
 
@@ -2148,17 +2250,20 @@ export class AfterHoursGameManager {
     room.pause = res.next;
     room.phaseDeadlineAt = res.restoredPhaseDeadlineAt;
     room.nightStepDeadlineAt = res.restoredNightStepDeadlineAt;
-    if (room.phase === 'EXECUTION' && room.judgment && pausedAt !== null) {
+    if (pausedAt !== null) {
       const shiftMs = Math.max(0, now - pausedAt);
-      room.judgment = {
-        ...room.judgment,
-        resultsStartedAt: room.judgment.resultsStartedAt + shiftMs,
-        resultsEndsAt: room.judgment.resultsEndsAt + shiftMs,
-        exileStartsAt:
-          room.judgment.exileStartsAt !== null ? room.judgment.exileStartsAt + shiftMs : null,
-        exileEndsAt:
-          room.judgment.exileEndsAt !== null ? room.judgment.exileEndsAt + shiftMs : null,
-      };
+      if (room.phase === 'EXECUTION' && room.judgment) {
+        room.judgment = {
+          ...room.judgment,
+          resultsStartedAt: room.judgment.resultsStartedAt + shiftMs,
+          resultsEndsAt: room.judgment.resultsEndsAt + shiftMs,
+          exileStartsAt:
+            room.judgment.exileStartsAt !== null ? room.judgment.exileStartsAt + shiftMs : null,
+          exileEndsAt:
+            room.judgment.exileEndsAt !== null ? room.judgment.exileEndsAt + shiftMs : null,
+        };
+      }
+      shiftGhostEvidenceTimersOnResume(room, shiftMs);
     }
     this.movementManager.onPauseChanged(room, now);
 
@@ -3486,6 +3591,30 @@ export class AfterHoursGameManager {
     room.lastNightSummaryClue = resolution.lastNightSummaryClue;
     room.nightSilenceIds = resolution.silencedPlayerIds;
 
+    // Record strictly neutral aggregate night mechanics for Forgotten Evidence clue synthesis
+    const assassinKillTargets = currentNightActions.filter(
+      (a) =>
+        !a.skipped &&
+        !resolution.silencedPlayerIds.has(a.actorId) &&
+        a.actionType === 'role_ability' &&
+        a.roleId === 'assassin' &&
+        a.targetId !== null
+    );
+    const hadDoctorOrGuardSave =
+      resolution.bodyguardInterceptedActorIds.size > 0 ||
+      (room.dayNumber >= 2 &&
+        assassinKillTargets.some(
+          (a) => a.targetId !== null && !resolution.deaths.some((d) => d.playerId === a.targetId)
+        ));
+    recordNightLedgerFacts(room, {
+      nightNumber: room.dayNumber,
+      hadSave: hadDoctorOrGuardSave,
+      hadSilence: resolution.silencedPlayerIds.size > 0,
+      hadDeception: resolution.manipulatedPlayerIds.size > 0,
+      hadMultiStrike: assassinKillTargets.length >= 2,
+      deathCount: resolution.deaths.length,
+    });
+
     // Apply deaths and transfer fallen guests into Ghost Realm upon Dawn
     const nightDeadIds = new Set<string>();
     if (!room.ghostEnteredPlayerIds) room.ghostEnteredPlayerIds = new Set();
@@ -3502,6 +3631,10 @@ export class AfterHoursGameManager {
         target.revealedRole = rec.roleId;
         target.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
       }
+    }
+    // Guarantee every newly fallen night victim (attack or bodyguard sacrifice) receives Ghost tasks at Dawn
+    for (const deadId of nightDeadIds) {
+      ensureGhostTasksAssigned(room, deadId, now);
     }
 
     // Replace any Executioner mark killed by night attack or bodyguard sacrifice immediately
@@ -3803,6 +3936,7 @@ export class AfterHoursGameManager {
     for (const p of room.players.values()) {
       if (!p.isAlive) {
         room.ghostEnteredPlayerIds.add(p.id);
+        ensureGhostTasksAssigned(room, p.id, now);
       }
     }
 
@@ -4163,6 +4297,7 @@ export class AfterHoursGameManager {
       settings: (() => {
         const clean = { ...(room.settings as unknown as Record<string, unknown>) };
         delete clean._ghost_realm_state;
+        delete clean._ghost_evidence_state;
         delete clean.qa_bots;
         delete clean.qa_bot_match;
         delete clean.qa_bot_language;
@@ -4184,6 +4319,7 @@ export class AfterHoursGameManager {
         room.phase === 'EXECUTION' && room.settings.gameMode === '3d' && room.judgment
           ? { ...room.judgment }
           : null,
+      forgottenEvidence: buildForgottenEvidenceClientDTO(room, player, isDisplayMode),
       allowedChatChannels,
       chat,
       victory: room.phase === 'GAME_OVER' ? room.victory : null,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RotateCw } from 'lucide-react';
 
 function isPortraitHandheldViewport(): boolean {
@@ -23,8 +23,9 @@ export function LandscapeOrientationGate() {
   const [needsRotate, setNeedsRotate] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const [lockMessage, setLockMessage] = useState<string | null>(null);
+  const autoAttemptedRef = useRef(false);
 
-  const attemptLandscapeLock = useCallback(async () => {
+  const attemptLandscapeLock = useCallback(async (isAuto = false) => {
     if (typeof window === 'undefined') return;
     try {
       const orientation = screen.orientation as ScreenOrientation & {
@@ -33,11 +34,13 @@ export function LandscapeOrientationGate() {
       if (orientation && typeof orientation.lock === 'function') {
         await orientation.lock('landscape');
         setLockMessage(null);
-      } else {
+      } else if (!isAuto) {
         setLockMessage('Rotate your device sideways for the best manor view.');
       }
     } catch {
-      setLockMessage('Rotate your device sideways for the best manor view.');
+      if (!isAuto) {
+        setLockMessage('Rotate your device sideways for the best manor view.');
+      }
     }
   }, []);
 
@@ -45,7 +48,13 @@ export function LandscapeOrientationGate() {
     const sync = () => {
       const portrait = isPortraitHandheldViewport();
       setNeedsRotate(portrait);
-      if (!portrait) setDismissed(false);
+      if (!portrait) {
+        setDismissed(false);
+        autoAttemptedRef.current = false;
+      } else if (!autoAttemptedRef.current) {
+        autoAttemptedRef.current = true;
+        void attemptLandscapeLock(true);
+      }
     };
     sync();
     window.addEventListener('resize', sync);
@@ -54,7 +63,7 @@ export function LandscapeOrientationGate() {
       window.removeEventListener('resize', sync);
       window.removeEventListener('orientationchange', sync);
     };
-  }, []);
+  }, [attemptLandscapeLock]);
 
   if (!needsRotate || dismissed) return null;
 

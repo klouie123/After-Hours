@@ -21,6 +21,7 @@ import type {
 import type { SubmittedNightAction, VoteRecord } from '../../game/engine/actionResolver.ts';
 import type { PauseRecord } from '../../game/engine/pauseManager.ts';
 import type { AssignedRoleRecord } from '../../game/engine/roleDistributor.ts';
+import type { PersistedGhostEvidenceState } from '../../shared/ghostEvidence.ts';
 
 export interface PersistedPlayer {
   id: string;
@@ -91,6 +92,7 @@ export interface PersistedRoomSnapshot {
   pendingAdvanceAfterSubmitTimer: number | null;
   judgment?: JudgmentStateDTO | null;
   ghostRealmState?: { matchId: string; ghostPlayerIds: string[] };
+  ghostEvidenceState?: PersistedGhostEvidenceState;
   isQaBotMatch?: boolean;
   botLanguage?: BotLanguage;
 }

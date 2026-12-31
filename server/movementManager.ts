@@ -284,6 +284,39 @@ export class MovementManager {
     return actor ? toPublicActor(actor) : null;
   }
 
+  public setGhostBotTargetWaypoint(
+    room: MovementRoomLike,
+    botId: string,
+    destinationNodeId: string,
+    now = Date.now()
+  ): boolean {
+    if (room.settings.gameMode !== '3d' || room.pause.isPaused) return false;
+    const player = room.players.get(botId);
+    if (!player || !player.isBot || player.isAlive) return false;
+    const state = this.ensureRoomState(room, now);
+    const actor = state.actors.get(botId);
+    if (!actor || actor.zone !== 'ghost_realm') return false;
+    if (!isValidWaypointId(state.ghostRealmGraph, destinationNodeId)) return false;
+    if (actor.nodeId === destinationNodeId && !actor.targetNodeId && actor.pathQueue.length === 0) {
+      return true;
+    }
+    const currentDest =
+      actor.pathQueue.length > 0 ? actor.pathQueue[actor.pathQueue.length - 1] : actor.targetNodeId;
+    if (currentDest === destinationNodeId) {
+      return true;
+    }
+    const path = findShortestWaypointPath(state.ghostRealmGraph, actor.nodeId, destinationNodeId);
+    if (path.length <= 1) {
+      return actor.nodeId === destinationNodeId;
+    }
+    actor.pathQueue = path.slice(1);
+    actor.targetNodeId = actor.pathQueue[0];
+    actor.pose = 'walking';
+    actor.speed = BOT_WALK_SPEED_MPS;
+    actor.updatedAt = now;
+    return true;
+  }
+
   public getGraph(roomId: string, zone?: ManorZone): ManorWaypointGraph | null {
     const state = this.rooms.get(roomId);
     if (!state) return null;

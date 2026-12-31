@@ -4,7 +4,20 @@ import {
   GHOST_REALM_HALF_WIDTH,
   GHOST_REALM_OBSTACLES,
 } from '../../shared/manorMovement.ts';
+import {
+  GHOST_EVIDENCE_STATIONS,
+  type GhostStationId,
+} from '../../shared/ghostEvidence.ts';
 import type { CandleFlameHandle } from './proceduralManor.ts';
+
+export interface GhostShrineHandle {
+  stationId: GhostStationId;
+  root: THREE.Group;
+  beaconMat: THREE.MeshStandardMaterial;
+  beaconRing: THREE.Mesh;
+  focusMeshes: THREE.Object3D[];
+  baseY: number[];
+}
 
 export interface ProceduralGhostRealmHandle {
   root: THREE.Group;
@@ -13,6 +26,12 @@ export interface ProceduralGhostRealmHandle {
   basinGlowLight: THREE.PointLight;
   wispMat: THREE.MeshBasicMaterial;
   flames: CandleFlameHandle[];
+  shrines: GhostShrineHandle[];
+  updateShrines: (
+    activeStationIds: ReadonlySet<GhostStationId>,
+    elapsedSec: number,
+    reducedMotion: boolean
+  ) => void;
   setShadowsEnabled: (enabled: boolean) => void;
 }
 
@@ -276,7 +295,242 @@ export function buildProceduralGhostRealm(options: {
     }
   }
 
-  // 4. Strictly 3 real-time lights (<= 4 limit)
+  // 4. Five grounded evidence shrines aligned 1:1 with `GHOST_EVIDENCE_STATIONS` (0 extra lights)
+  const shrineStoneMat = new THREE.MeshStandardMaterial({
+    color: 0x263349,
+    roughness: 0.78,
+    metalness: 0.22,
+  });
+  const parchmentMat = new THREE.MeshStandardMaterial({
+    color: 0xd0d8e6,
+    roughness: 0.85,
+    metalness: 0.04,
+  });
+  const ironMat = new THREE.MeshStandardMaterial({
+    color: 0x1d2430,
+    roughness: 0.52,
+    metalness: 0.7,
+  });
+  const mirrorGlassMat = new THREE.MeshStandardMaterial({
+    color: 0x5c84ad,
+    emissive: 0x2b4b70,
+    emissiveIntensity: 0.55,
+    roughness: 0.14,
+    metalness: 0.78,
+  });
+
+  const shrines: GhostShrineHandle[] = [];
+  for (const spec of GHOST_EVIDENCE_STATIONS) {
+    const group = new THREE.Group();
+    group.name = `GhostShrine_${spec.stationId}`;
+    group.position.set(spec.anchorX, 0, spec.anchorZ);
+
+    const beaconMat = new THREE.MeshStandardMaterial({
+      color: 0x7aaee6,
+      emissive: 0x3b6ca3,
+      emissiveIntensity: 0.35,
+      roughness: 0.25,
+      metalness: 0.35,
+    });
+
+    const ringRadius = spec.stationId === 'station_reliquary' ? 2.15 : 0.92;
+    const beaconRing = new THREE.Mesh(
+      new THREE.RingGeometry(ringRadius - 0.11, ringRadius, 32),
+      beaconMat
+    );
+    beaconRing.rotation.x = -Math.PI / 2;
+    beaconRing.position.y = 0.025;
+    group.add(beaconRing);
+
+    const focusMeshes: THREE.Object3D[] = [];
+    const baseY: number[] = [];
+
+    if (spec.stationId === 'station_manuscript') {
+      // Archivist's Lectern: stepped base, pedestal, slanted desk, open tome, floating rune halo
+      const plinth = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.2, 0.75), shrineStoneMat))
+      );
+      plinth.position.y = 0.1;
+      group.add(plinth);
+
+      const post = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.2, 0.92, 6), shrineStoneMat))
+      );
+      post.position.y = 0.66;
+      group.add(post);
+
+      const desk = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.09, 0.56), trimSilverMat))
+      );
+      desk.position.set(0, 1.15, 0.02);
+      desk.rotation.x = 0.34;
+      group.add(desk);
+
+      const tome = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.07, 0.38), parchmentMat);
+      tome.position.set(0, 1.21, 0.02);
+      tome.rotation.x = 0.34;
+      group.add(tome);
+
+      const halo = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.028, 8, 24), beaconMat);
+      halo.position.set(0, 1.72, 0);
+      group.add(halo);
+      focusMeshes.push(halo);
+      baseY.push(1.72);
+    } else if (spec.stationId === 'station_sigil') {
+      // Astral Astrolabe: octagonal pedestal, cradle, 3 concentric rotating silver rings
+      const base = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.66, 0.35, 8), shrineStoneMat))
+      );
+      base.position.y = 0.175;
+      group.add(base);
+
+      const column = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 0.78, 8), shrineStoneMat))
+      );
+      column.position.y = 0.74;
+      group.add(column);
+
+      const outerRing = new THREE.Mesh(new THREE.TorusGeometry(0.52, 0.032, 8, 28), trimSilverMat);
+      outerRing.position.y = 1.68;
+      group.add(outerRing);
+
+      const midRing = new THREE.Mesh(new THREE.TorusGeometry(0.37, 0.026, 8, 24), beaconMat);
+      midRing.position.y = 1.68;
+      midRing.rotation.y = Math.PI / 3;
+      group.add(midRing);
+
+      const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.13, 0), beaconMat);
+      core.position.y = 1.68;
+      group.add(core);
+
+      focusMeshes.push(outerRing, midRing, core);
+      baseY.push(1.68, 1.68, 1.68);
+    } else if (spec.stationId === 'station_reliquary') {
+      // Sunken Reliquary: 3 floating crystal shards orbiting above the existing central basin
+      for (let i = 0; i < 3; i++) {
+        const angle = (i * Math.PI * 2) / 3;
+        const shard = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), beaconMat);
+        shard.position.set(Math.cos(angle) * 0.68, 1.72 + (i % 2) * 0.12, Math.sin(angle) * 0.68);
+        group.add(shard);
+        focusMeshes.push(shard);
+        baseY.push(1.72 + (i % 2) * 0.12);
+      }
+    } else if (spec.stationId === 'station_memory') {
+      // Echoing Mirror: gothic stone frame arch with luminous silver-blue reflective pane
+      const base = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.28, 0.56), shrineStoneMat))
+      );
+      base.position.y = 0.14;
+      group.add(base);
+
+      const leftPillar = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.95, 0.28), shrineStoneMat))
+      );
+      leftPillar.position.set(-0.46, 1.25, 0);
+      group.add(leftPillar);
+
+      const rightPillar = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.95, 0.28), shrineStoneMat))
+      );
+      rightPillar.position.set(0.46, 1.25, 0);
+      group.add(rightPillar);
+
+      const lintel = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.24, 0.32), trimSilverMat))
+      );
+      lintel.position.set(0, 2.28, 0);
+      group.add(lintel);
+
+      const glass = new THREE.Mesh(new THREE.PlaneGeometry(0.74, 1.84), mirrorGlassMat);
+      glass.position.set(0, 1.24, 0.02);
+      glass.rotation.y = -Math.PI / 2;
+      group.add(glass);
+
+      const crest = new THREE.Mesh(new THREE.OctahedronGeometry(0.12, 0), beaconMat);
+      crest.position.set(0, 2.58, 0);
+      group.add(crest);
+
+      focusMeshes.push(crest);
+      baseY.push(2.58);
+    } else {
+      // Vigil Brazier: iron tripod legs, hammered bowl, glowing ember core
+      for (let i = 0; i < 3; i++) {
+        const angle = (i * Math.PI * 2) / 3;
+        const leg = trackCast(
+          trackReceive(new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.055, 0.96, 6), ironMat))
+        );
+        leg.position.set(Math.cos(angle) * 0.28, 0.45, Math.sin(angle) * 0.28);
+        leg.rotation.z = Math.cos(angle) * 0.26;
+        leg.rotation.x = -Math.sin(angle) * 0.26;
+        group.add(leg);
+      }
+
+      const bowl = trackCast(
+        trackReceive(new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.24, 0.26, 8), ironMat))
+      );
+      bowl.position.y = 0.92;
+      group.add(bowl);
+
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.032, 6, 20), trimSilverMat);
+      rim.rotation.x = Math.PI / 2;
+      rim.position.y = 1.05;
+      group.add(rim);
+
+      const ember = new THREE.Mesh(new THREE.OctahedronGeometry(0.18, 0), beaconMat);
+      ember.position.y = 1.32;
+      group.add(ember);
+
+      focusMeshes.push(ember);
+      baseY.push(1.32);
+    }
+
+    root.add(group);
+    shrines.push({
+      stationId: spec.stationId,
+      root: group,
+      beaconMat,
+      beaconRing,
+      focusMeshes,
+      baseY,
+    });
+  }
+
+  // GC-free shrine animation & active task beacon updater (uniform neutral palette, zero faction leaks)
+  const updateShrines = (
+    activeStationIds: ReadonlySet<GhostStationId>,
+    elapsedSec: number,
+    reducedMotion: boolean
+  ): void => {
+    for (let i = 0; i < shrines.length; i++) {
+      const s = shrines[i];
+      const isActive = activeStationIds.has(s.stationId);
+      const pulse = reducedMotion ? 1 : 0.85 + Math.sin(elapsedSec * 2.8 + i * 1.1) * 0.15;
+      s.beaconMat.emissiveIntensity = isActive ? 1.15 * pulse : 0.28;
+      s.beaconRing.visible = isActive;
+
+      if (!reducedMotion) {
+        if (s.stationId === 'station_reliquary') {
+          for (let j = 0; j < s.focusMeshes.length; j++) {
+            const ang = elapsedSec * 0.65 + (j * Math.PI * 2) / 3;
+            const mesh = s.focusMeshes[j];
+            mesh.position.x = Math.cos(ang) * 0.68;
+            mesh.position.z = Math.sin(ang) * 0.68;
+            mesh.position.y = s.baseY[j] + Math.sin(elapsedSec * 1.9 + j) * 0.08;
+            mesh.rotation.y = ang;
+          }
+        } else if (s.stationId === 'station_sigil') {
+          if (s.focusMeshes[0]) s.focusMeshes[0].rotation.y = elapsedSec * 0.35;
+          if (s.focusMeshes[1]) s.focusMeshes[1].rotation.x = elapsedSec * 0.55;
+          if (s.focusMeshes[2]) s.focusMeshes[2].rotation.y = -elapsedSec * 0.8;
+        } else if (s.focusMeshes[0]) {
+          s.focusMeshes[0].rotation.y = elapsedSec * 0.6 + i;
+          s.focusMeshes[0].position.y = s.baseY[0] + Math.sin(elapsedSec * 1.8 + i) * 0.06;
+        }
+      }
+    }
+  };
+
+  // 5. Strictly 3 real-time lights (<= 4 limit)
   const hemiLight = new THREE.HemisphereLight(0x4d6b99, 0x101522, 0.68);
   root.add(hemiLight);
 
@@ -310,6 +564,8 @@ export function buildProceduralGhostRealm(options: {
     basinGlowLight,
     wispMat,
     flames,
+    shrines,
+    updateShrines,
     setShadowsEnabled,
   };
 }

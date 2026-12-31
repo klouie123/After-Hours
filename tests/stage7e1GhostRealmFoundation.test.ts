@@ -551,7 +551,7 @@ export function registerStage7e1GhostRealmFoundationTests(test: TestFn): void {
     const botResumed = mm.getActorState(room.id, anyBot.id)!;
     assert.ok(Math.hypot(botResumed.x - botPaused.x, botResumed.z - botPaused.z) < 0.6);
 
-    // 3. ProceduralGhostRealm lighting budget & zero Stage 7E-2 evidence tasks
+    // 3. ProceduralGhostRealm lighting budget & 5 Stage 7E-3 evidence shrines
     const realm = buildProceduralGhostRealm({ shadowsEnabled: false, shadowMapSize: 512 });
     let lightCount = 0;
     let evidenceObjects = 0;
@@ -560,7 +560,7 @@ export function registerStage7e1GhostRealmFoundationTests(test: TestFn): void {
       if (/evidence|shrine|clue|task/i.test(obj.name)) evidenceObjects += 1;
     });
     assert.ok(lightCount >= 2 && lightCount <= 4, `Expected 2-4 Ghost Realm lights, got ${lightCount}`);
-    assert.equal(evidenceObjects, 0, 'Stage 7E-1 must contain zero Stage 7E-2 evidence shrines/tasks');
+    assert.equal(evidenceObjects, 5, 'Ghost Realm must mount the 5 Stage 7E-2/7E-3 evidence shrines');
     const ghostLighting = resolveZoneLightingPreset('ghost_realm', 'DISCUSSION', false);
     assert.ok(ghostLighting.fogDensity > 0);
 

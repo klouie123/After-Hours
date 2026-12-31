@@ -439,6 +439,12 @@ const movementInputSchema = z.object({
   dz: z.number().finite().min(-1).max(1),
 });
 
+const ghostTaskPayloadSchema = z.object({
+  taskId: z.string().min(1).max(128),
+  answer: z.array(z.number().int().min(0).max(10)).min(1).max(8),
+  idempotencyKey: z.string().max(128).optional(),
+});
+
 const MOVEMENT_INPUT_MIN_INTERVAL_MS = 38;
 
 // Track connected WebSockets strictly scoped per room & session
@@ -1109,6 +1115,32 @@ app.post('/api/game/vote', (req, res) => {
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });
 
+app.post('/api/game/ghost-task', (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (
+    !checkSessionRateLimit(
+      res,
+      rateLimits.gameAction,
+      `ghost:${session.player?.id ?? getClientIp(req)}`,
+      'Too many ghost task submissions. Please wait a moment.'
+    )
+  ) {
+    return;
+  }
+  const parsed = ghostTaskPayloadSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid ghost task payload.' });
+
+  const result = manager.submitGhostTask(session, parsed.data);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.json({
+    ok: true,
+    alreadyProcessed: result.alreadyProcessed,
+    clueUnlocked: result.clueUnlocked,
+    state: manager.buildClientState(session.room, session.player, session.isDisplayMode),
+  });
+});
+
 app.post('/api/game/pause', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
@@ -1429,6 +1461,35 @@ wss.on('connection', (ws, req) => {
         });
         if (snap && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(snap));
+        }
+      } else if (msg.type === 'ghost:task_submit') {
+        if (!activeClient || activeClient.isDisplayMode || !activeClient.playerId) {
+          ws.send(JSON.stringify({ type: 'ghost:task_result', ok: false, error: 'Unauthorized ghost task submission.' }));
+          return;
+        }
+        const parsed = ghostTaskPayloadSchema.safeParse(msg);
+        if (!parsed.success) {
+          ws.send(JSON.stringify({ type: 'ghost:task_result', ok: false, error: 'Invalid ghost task payload.' }));
+          return;
+        }
+        const room = manager.getRoomById(activeClient.roomId);
+        const player = room?.players.get(activeClient.playerId);
+        if (!room || !player || room.settings.gameMode !== '3d') {
+          ws.send(JSON.stringify({ type: 'ghost:task_result', ok: false, error: 'Ghost tasks unavailable.' }));
+          return;
+        }
+        const result = manager.submitGhostTask({ room, player, isDisplayMode: false }, parsed.data);
+        if (!result.ok) {
+          ws.send(JSON.stringify({ type: 'ghost:task_result', ok: false, status: result.status, error: result.error }));
+          return;
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: 'ghost:task_result',
+            ok: true,
+            alreadyProcessed: result.alreadyProcessed,
+            clueUnlocked: result.clueUnlocked,
+          }));
         }
       }
     } catch {

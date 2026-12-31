@@ -544,6 +544,25 @@ export const gameApi = {
     return apiFetch('/api/game/vote', { method: 'POST', body: JSON.stringify({ targetId }) });
   },
 
+  async submitGhostTask(params: {
+    taskId: string;
+    answer: number[];
+    idempotencyKey?: string;
+  }): Promise<{ ok: boolean; alreadyProcessed?: boolean; clueUnlocked?: boolean; state: ClientGameState }> {
+    const idempotencyKey =
+      typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim().length > 0
+        ? params.idempotencyKey.trim()
+        : createIdempotencyKey('gt');
+    return apiFetch('/api/game/ghost-task', {
+      method: 'POST',
+      body: JSON.stringify({
+        taskId: params.taskId,
+        answer: params.answer,
+        idempotencyKey,
+      }),
+    });
+  },
+
   async pauseGame(expectedPauseVersion?: number): Promise<{ state: ClientGameState }> {
     return apiFetch('/api/game/pause', {
       method: 'POST',

@@ -90,6 +90,7 @@ export class SupabasePersistenceStore implements PersistenceRepository {
     delete persistedSettings.qa_bot_match;
     delete persistedSettings.qa_bot_language;
     delete persistedSettings._ghost_realm_state;
+    delete persistedSettings._ghost_evidence_state;
     if (
       snapshot.phase !== 'LOBBY' &&
       snapshot.ghostRealmState &&
@@ -99,6 +100,9 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         matchId: snapshot.ghostRealmState.matchId,
         ghostPlayerIds: [...snapshot.ghostRealmState.ghostPlayerIds],
       };
+    }
+    if (snapshot.phase !== 'LOBBY' && snapshot.ghostEvidenceState) {
+      persistedSettings._ghost_evidence_state = snapshot.ghostEvidenceState;
     }
     if (hasBots) {
       const qaBots: Record<
@@ -556,11 +560,16 @@ export class SupabasePersistenceStore implements PersistenceRepository {
                 .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
             }
           : undefined;
+      const rawGhostEvidence =
+        rawSettings._ghost_evidence_state && typeof rawSettings._ghost_evidence_state === 'object'
+          ? (rawSettings._ghost_evidence_state as PersistedRoomSnapshot['ghostEvidenceState'])
+          : undefined;
       const cleanSettings: Record<string, unknown> = { ...rawSettings };
       delete cleanSettings.qa_bots;
       delete cleanSettings.qa_bot_match;
       delete cleanSettings.qa_bot_language;
       delete cleanSettings._ghost_realm_state;
+      delete cleanSettings._ghost_evidence_state;
       cleanSettings.gameMode = normalizeGameMode(rawSettings.gameMode);
 
       const seenPlayerIds = new Set<string>();
@@ -767,6 +776,7 @@ export class SupabasePersistenceStore implements PersistenceRepository {
         hostDisconnectedAt: toMs(sess.host_disconnected_at),
         pendingAdvanceAfterSubmitTimer: toMs(sess.pending_advance_after_submit_at),
         ...(ghostRealmState ? { ghostRealmState } : {}),
+        ...(rawGhostEvidence ? { ghostEvidenceState: rawGhostEvidence } : {}),
       });
     }
 

@@ -400,3 +400,17 @@
 | 2D Entry Bundle Isolation | `grep -qIE 'proceduralGhostRealm\|GhostRealm\|ManorEngine\|THREE\.WebGLRenderer\|WebGLRenderer' dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE`** | `VERIFIED` | Zero Three.js / Ghost Realm runtime imports in `dist/assets/index-*.js`; `GamePage.tsx` and `LobbyPage.tsx` untouched |
 | Real Bug Caught & Fixed | `SupabasePersistenceStore.loadActiveRoomSnapshots()` + `server/gameManager.ts` + `tests/stage7e1GhostRealmFoundation.test.ts` | **Fixed** | `VERIFIED` | Returned hydrated `ghostRealmState` in `loadActiveRoomSnapshots()`; fixed `snapshot.settings` strict cast; aligned Stage 7E-1 test calls (`roomCode`, `submitNightAction`, `buildClientState`, `sendChatMessage`, `flushPendingWrites`, `recoverFromPersistence`, `pauseGame`/`resumeGame`, `updatePlayers`/`animateIdle`/`getAvatarRigs`, `data-virtual-joystick="true"`) and added deterministic night-kill helper |
 | Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, live PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT begin Stage 7E-2 / 7E-3 without explicit human approval** |
+
+---
+
+## Stages 7E-2 + 7E-3 + 7F Consolidated Completion Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 271 test suites passed** | `VERIFIED` | `264` baseline + `7` new suites in `tests/stage7e2e3fCompletion.test.ts` (updated obsolete pre-7E-2 zero-shrine assertion in `stage7e1GhostRealmFoundation.test.ts` to assert exact count `5`) |
+| TypeScript & Applet Lint | `lint_applet` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Strict check passed cleanly across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `1.35s`, `server.js` `476.6kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-bx6aLOus.js` (`22.29 kB`), `Game3DPage-eFY3dfo8.js` (`70.63 kB`), `useHumanMovement-Bm_8ndNb.js` (`658.86 kB`); `index-CY4x1GWA.js` (`1,102.04 kB`) |
+| 2D Entry Bundle Isolation | Symbol scan on `dist/assets/index-CY4x1GWA.js` | **`CLEAN_2D_BUNDLE`** | `VERIFIED` | 0 matches for `proceduralGhostRealm`, `GhostRealm`, `ManorEngine`, `WebGLRenderer`, `GhostEvidencePanel`, `ghostEvidenceManager` |
+| Client Secret Scan | `grep -rnIE "SUPABASE_SECRET_KEY\|SUPABASE_SERVICE_ROLE_KEY" src/` | **`SECRET_CHECK_CLEAN`** | `VERIFIED` | Zero privileged keys in client code |
+| Real Defects Caught & Fixed | `shared/ghostEvidence.ts` + `src/3d/manorEngine.ts` | **Fixed** | `VERIFIED` | (1) Repositioned `station_manuscript` `(0, -5.75)`, `station_sigil` `(-6.35, 0)`, and `station_memory` `(6.35, 0)` outside `GHOST_REALM_OBSTACLES`; (2) Added `bedroom` and `ghostRealm` `setShadowsEnabled()` inside `ManorEngine.handleResize()` |
+| Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, hosted PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT push, deploy, or alter production data without explicit approval** |

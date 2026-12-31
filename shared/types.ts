@@ -1,3 +1,5 @@
+import type { ForgottenEvidenceClientDTO } from './ghostEvidence.ts';
+
 export type Faction = 'crew' | 'imposter' | 'independent';
 
 export type RoleId =
@@ -417,6 +419,8 @@ export interface ClientGameState {
   voteStatus: VoteStatusDTO | null;
   /** Strictly public Stage 7D voting verdict & manor exile timeline state (3D rooms in EXECUTION) */
   judgment?: JudgmentStateDTO | null;
+  /** Stage 7E-2 Forgotten Evidence projection (3D mode only; living/Display receive unlockedClues only) */
+  forgottenEvidence?: ForgottenEvidenceClientDTO | null;
   allowedChatChannels: ChatChannel[];
   chat: Record<ChatChannel, ChatMessageDTO[]>;
   victory: VictorySummaryDTO | null;

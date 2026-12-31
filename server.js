@@ -1015,6 +1015,32 @@ var MovementManager = class {
     const actor = this.rooms.get(roomId)?.actors.get(actorId);
     return actor ? toPublicActor(actor) : null;
   }
+  setGhostBotTargetWaypoint(room, botId, destinationNodeId, now = Date.now()) {
+    if (room.settings.gameMode !== "3d" || room.pause.isPaused) return false;
+    const player = room.players.get(botId);
+    if (!player || !player.isBot || player.isAlive) return false;
+    const state = this.ensureRoomState(room, now);
+    const actor = state.actors.get(botId);
+    if (!actor || actor.zone !== "ghost_realm") return false;
+    if (!isValidWaypointId(state.ghostRealmGraph, destinationNodeId)) return false;
+    if (actor.nodeId === destinationNodeId && !actor.targetNodeId && actor.pathQueue.length === 0) {
+      return true;
+    }
+    const currentDest = actor.pathQueue.length > 0 ? actor.pathQueue[actor.pathQueue.length - 1] : actor.targetNodeId;
+    if (currentDest === destinationNodeId) {
+      return true;
+    }
+    const path2 = findShortestWaypointPath(state.ghostRealmGraph, actor.nodeId, destinationNodeId);
+    if (path2.length <= 1) {
+      return actor.nodeId === destinationNodeId;
+    }
+    actor.pathQueue = path2.slice(1);
+    actor.targetNodeId = actor.pathQueue[0];
+    actor.pose = "walking";
+    actor.speed = BOT_WALK_SPEED_MPS;
+    actor.updatedAt = now;
+    return true;
+  }
   getGraph(roomId, zone) {
     const state = this.rooms.get(roomId);
     if (!state) return null;
@@ -2432,6 +2458,1391 @@ var MovementManager = class {
     return false;
   }
 };
+
+// shared/ghostEvidence.ts
+var GHOST_EVIDENCE_STATIONS = [
+  {
+    stationId: "station_manuscript",
+    category: "restore",
+    label: "Archivist's Lectern",
+    shortLabel: "Lectern",
+    taskTitle: "Restore the Ledger",
+    instruction: "Order the 3 torn parchment fragments chronologically.",
+    anchorX: 0,
+    anchorZ: -5.75,
+    waypointId: "ghost_north_arc",
+    interactionRadius: 2.95,
+    minDwellMs: 1800
+  },
+  {
+    stationId: "station_sigil",
+    category: "manuscript",
+    label: "Astral Astrolabe",
+    shortLabel: "Astrolabe",
+    taskTitle: "Align the Cipher Rings",
+    instruction: "Turn the 3 brass-silver rings to match the reference cipher.",
+    anchorX: -6.35,
+    anchorZ: 0,
+    waypointId: "ghost_outer_w",
+    interactionRadius: 2.95,
+    minDwellMs: 1800
+  },
+  {
+    stationId: "station_reliquary",
+    category: "symbols",
+    label: "Sunken Reliquary",
+    shortLabel: "Reliquary",
+    taskTitle: "Seal the Scattered Shards",
+    instruction: "Activate the 3 carved relic symbols in the engraved order.",
+    anchorX: 0,
+    anchorZ: 0,
+    waypointId: "ghost_south",
+    interactionRadius: 3.65,
+    minDwellMs: 1800
+  },
+  {
+    stationId: "station_memory",
+    category: "memories",
+    label: "Echoing Mirror",
+    shortLabel: "Mirror",
+    taskTitle: "Recall the Manor Echo",
+    instruction: "Repeat the 4-tone mirror echo sequence in order.",
+    anchorX: 6.35,
+    anchorZ: 0,
+    waypointId: "ghost_outer_e",
+    interactionRadius: 2.95,
+    minDwellMs: 1800
+  },
+  {
+    stationId: "station_lantern",
+    category: "puzzles",
+    label: "Vigil Brazier",
+    shortLabel: "Brazier",
+    taskTitle: "Kindle the Vigil Ember",
+    instruction: "Set the twin wick dials to the quiet resonance marks.",
+    anchorX: 0,
+    anchorZ: 6.55,
+    waypointId: "ghost_south_deep",
+    interactionRadius: 2.95,
+    minDwellMs: 1800
+  }
+];
+var GHOST_STATION_BY_ID = Object.fromEntries(GHOST_EVIDENCE_STATIONS.map((s) => [s.stationId, s]));
+var MAX_EVIDENCE_CLUES = 3;
+var MAX_ACTIVE_TASKS_PER_GHOST = 3;
+var GHOST_TASK_COOLDOWN_MS = 4e3;
+var GHOST_TASK_MIN_DWELL_MS = 1800;
+function computeEvidenceQuota(initialPlayerCount) {
+  const n = Math.max(6, Math.min(20, Math.round(initialPlayerCount)));
+  const milestoneUnitSize = Math.max(4, Math.min(12, Math.round(n * 0.6)));
+  const maxClues = MAX_EVIDENCE_CLUES;
+  const maxUnits = milestoneUnitSize * maxClues;
+  const perGhostCap = Math.max(4, Math.min(8, Math.ceil(milestoneUnitSize * 1)));
+  return { milestoneUnitSize, maxUnits, perGhostCap, maxClues };
+}
+function isWithinGhostStationRange(stationId, x, z2, padding = 0) {
+  const spec = GHOST_STATION_BY_ID[stationId];
+  if (!spec || !Number.isFinite(x) || !Number.isFinite(z2)) return false;
+  return Math.hypot(x - spec.anchorX, z2 - spec.anchorZ) <= spec.interactionRadius + padding;
+}
+function hashEvidenceSeed(input) {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function nextEvidenceRand(state) {
+  let t = state + 1831565813 >>> 0;
+  let r = Math.imul(t ^ t >>> 15, 1 | t);
+  r = r + Math.imul(r ^ r >>> 7, 61 | r) ^ r;
+  return {
+    value: ((r ^ r >>> 14) >>> 0) / 4294967296,
+    next: t
+  };
+}
+var FRAGMENT_SETS = [
+  ["I. Dusk Seal", "II. Hall Entry", "III. Last Entry"],
+  ["I. Wax Stamp", "II. Ink Ledger", "III. Closed Page"],
+  ["I. Door Chime", "II. Lamp Lit", "III. Bell Tolls"],
+  ["I. Key Taken", "II. Lock Turned", "III. Key Returned"]
+];
+var SHARD_GLYPHS = ["Moon", "Key", "Bell", "Quill"];
+var ECHO_TONES = ["Low", "Mid", "High", "Chime"];
+function generateGhostTaskChallenge(seedInput, category) {
+  let rng = hashEvidenceSeed(seedInput);
+  const drawInt = (maxExclusive) => {
+    const r = nextEvidenceRand(rng);
+    rng = r.next;
+    return Math.floor(r.value * maxExclusive);
+  };
+  if (category === "restore") {
+    const set = FRAGMENT_SETS[drawInt(FRAGMENT_SETS.length)];
+    const displayOrder = [0, 1, 2];
+    for (let i = displayOrder.length - 1; i > 0; i--) {
+      const j = drawInt(i + 1);
+      const tmp = displayOrder[i];
+      displayOrder[i] = displayOrder[j];
+      displayOrder[j] = tmp;
+    }
+    if (displayOrder[0] === 0 && displayOrder[1] === 1 && displayOrder[2] === 2) {
+      displayOrder[0] = 1;
+      displayOrder[1] = 0;
+    }
+    const tokens = displayOrder.map((origIdx) => set[origIdx]);
+    const solution = [0, 1, 2].map((origIdx) => displayOrder.indexOf(origIdx));
+    return {
+      challenge: {
+        category,
+        tokens,
+        pattern: [0, 1, 2],
+        expectedLength: 3,
+        maxValue: 2
+      },
+      solution
+    };
+  }
+  if (category === "manuscript") {
+    const pattern2 = [drawInt(4), drawInt(4), drawInt(4)];
+    return {
+      challenge: {
+        category,
+        tokens: ["Outer", "Middle", "Inner"],
+        pattern: pattern2,
+        expectedLength: 3,
+        maxValue: 3
+      },
+      solution: pattern2.slice()
+    };
+  }
+  if (category === "symbols") {
+    const pool = [0, 1, 2, 3];
+    const pattern2 = [];
+    for (let i = 0; i < 3; i++) {
+      const pickIdx = drawInt(pool.length);
+      pattern2.push(pool[pickIdx]);
+      pool.splice(pickIdx, 1);
+    }
+    return {
+      challenge: {
+        category,
+        tokens: [...SHARD_GLYPHS],
+        pattern: pattern2,
+        expectedLength: 3,
+        maxValue: 3
+      },
+      solution: pattern2.slice()
+    };
+  }
+  if (category === "memories") {
+    const pattern2 = [drawInt(4), drawInt(4), drawInt(4), drawInt(4)];
+    return {
+      challenge: {
+        category,
+        tokens: [...ECHO_TONES],
+        pattern: pattern2,
+        expectedLength: 4,
+        maxValue: 3
+      },
+      solution: pattern2.slice()
+    };
+  }
+  const pattern = [drawInt(4), drawInt(4)];
+  return {
+    challenge: {
+      category,
+      tokens: ["Left Wick", "Right Wick"],
+      pattern,
+      expectedLength: 2,
+      maxValue: 3
+    },
+    solution: pattern.slice()
+  };
+}
+function verifyGhostTaskAnswer(challenge, solution, submittedAnswer) {
+  if (!Array.isArray(submittedAnswer)) return false;
+  if (submittedAnswer.length !== challenge.expectedLength || submittedAnswer.length !== solution.length) {
+    return false;
+  }
+  for (let i = 0; i < solution.length; i++) {
+    const val = submittedAnswer[i];
+    if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > challenge.maxValue) {
+      return false;
+    }
+    if (val !== solution[i]) return false;
+  }
+  return true;
+}
+
+// game/roles/roleRegistry.ts
+var ROLE_REGISTRY = {
+  assassin: {
+    id: "assassin",
+    name: "The Assassin",
+    faction: "imposter",
+    summary: "Commands the shadow syndicate and chooses the sole night target.",
+    description: "You lead the Imposter faction. While the town sleeps, you alone decide who will not wake at dawn.",
+    abilityName: "Final Verdict",
+    abilityDescription: "Choose one living player to eliminate during the night. Only one faction kill occurs per night.",
+    winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
+    specialInstructions: "Coordinate quietly in Imposter chat. If you are eliminated, the Crew wins immediately even if your allies survive.",
+    actsAtNight: true,
+    nightPriority: 10,
+    leadershipPriority: 100,
+    canTargetSelf: false,
+    targetRequirement: "alive_other",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: true,
+    isMvpCore: true
+  },
+  manipulator: {
+    id: "manipulator",
+    name: "The Manipulator",
+    faction: "imposter",
+    summary: "Corrupts nighttime investigations to cast false suspicion.",
+    description: "You thrive on broken evidence. You plant misleading traces so investigators chase shadows.",
+    abilityName: "False Trail",
+    abilityDescription: "Select one living player. Any investigation targeting that player tonight returns inverted results.",
+    winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
+    specialInstructions: "You do not have an independent kill. Support the Assassin and coordinate through Imposter chat.",
+    actsAtNight: true,
+    nightPriority: 20,
+    leadershipPriority: 80,
+    canTargetSelf: true,
+    targetRequirement: "alive_any",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: true,
+    isMvpCore: false
+  },
+  silencer: {
+    id: "silencer",
+    name: "The Silencer",
+    faction: "imposter",
+    summary: "Blocks a chosen player from executing their night ability.",
+    description: "You cut the wires before the alarm sounds. One key witness loses their power for the night.",
+    abilityName: "Quiet Hour",
+    abilityDescription: "Select one living player to block their nighttime ability for tonight.",
+    winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
+    specialInstructions: "Targeting the right investigator or protector can turn the entire match.",
+    actsAtNight: true,
+    nightPriority: 30,
+    leadershipPriority: 60,
+    canTargetSelf: false,
+    targetRequirement: "alive_other",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: true,
+    isMvpCore: false
+  },
+  accomplice: {
+    id: "accomplice",
+    name: "The Accomplice",
+    faction: "imposter",
+    summary: "A concealed operative who appears innocent under scrutiny.",
+    description: "You blend effortlessly among the guests. Even the Sheriff finds nothing out of place.",
+    abilityName: "Alibi",
+    abilityDescription: "Passive concealment. You appear clean to the Sheriff. Protect the Assassin\u2014if the Assassin falls, the Crew wins immediately.",
+    winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
+    specialInstructions: "Steer daytime suspicion away from your allies without exposing your connection.",
+    actsAtNight: false,
+    nightPriority: 999,
+    leadershipPriority: 40,
+    canTargetSelf: false,
+    targetRequirement: "none",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: false
+  },
+  detective: {
+    id: "detective",
+    name: "The Detective",
+    faction: "crew",
+    summary: "Investigates one player each night to uncover their faction.",
+    description: "You read what others hide. Each night, examine one guest and receive a private report.",
+    abilityName: "Night Inquiry",
+    abilityDescription: "Investigate one living player to learn whether they belong to the Imposter faction or not.",
+    winCondition: "Eliminate every Imposter from the gathering.",
+    specialInstructions: "Your results arrive privately at dawn. Be cautious\u2014Manipulators can distort evidence.",
+    actsAtNight: true,
+    nightPriority: 40,
+    canTargetSelf: false,
+    targetRequirement: "alive_other",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: true
+  },
+  sheriff: {
+    id: "sheriff",
+    name: "The Sheriff",
+    faction: "crew",
+    summary: "Checks whether a guest appears suspicious every other night.",
+    description: "Trained to spot deceit, you periodically sweep the guest list for signs of guilt.",
+    abilityName: "Suspicion Check",
+    abilityDescription: "Every other night, check whether a living player appears suspicious or clean.",
+    winCondition: "Eliminate every Imposter from the gathering.",
+    specialInstructions: "Some concealed operatives can mask their aura from your check.",
+    actsAtNight: true,
+    nightPriority: 50,
+    canTargetSelf: false,
+    cooldownNights: 1,
+    targetRequirement: "alive_other",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: false
+  },
+  doctor: {
+    id: "doctor",
+    name: "The Doctor",
+    faction: "crew",
+    summary: "Shields one player each night from a lethal attack.",
+    description: "When morning comes, your quiet intervention may be the only reason someone still breathes.",
+    abilityName: "Emergency Care",
+    abilityDescription: "Protect one living player from tonight\u2019s attack. You cannot protect the same player two nights in a row.",
+    winCondition: "Eliminate every Imposter from the gathering.",
+    specialInstructions: "You may protect yourself once, then must choose someone else the following night.",
+    actsAtNight: true,
+    nightPriority: 60,
+    canTargetSelf: true,
+    noConsecutiveRepeat: true,
+    targetRequirement: "alive_any",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: true
+  },
+  bodyguard: {
+    id: "bodyguard",
+    name: "The Bodyguard",
+    faction: "crew",
+    summary: "Steps in front of a lethal attack once per match.",
+    description: "Sworn to protect one guest at all costs, you take the blade meant for another.",
+    abilityName: "Final Intercept",
+    abilityDescription: "Once per match, guard a player. If they are attacked tonight, you intercept the strike in their place.",
+    winCondition: "Eliminate every Imposter from the gathering.",
+    specialInstructions: "Save your guard for a critical moment\u2014it can only be used once.",
+    actsAtNight: true,
+    nightPriority: 70,
+    canTargetSelf: false,
+    usesPerMatch: 1,
+    targetRequirement: "alive_other",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: false
+  },
+  tracker: {
+    id: "tracker",
+    name: "The Tracker",
+    faction: "crew",
+    summary: "Observes whether a player left their room during the night.",
+    description: "You watch the hallways and cobblestones for footsteps after midnight.",
+    abilityName: "Hallway Watch",
+    abilityDescription: "Choose a player to learn whether they visited someone during the night.",
+    winCondition: "Eliminate every Imposter from the gathering.",
+    specialInstructions: "You learn whether they acted\u2014not necessarily who they visited or why.",
+    actsAtNight: true,
+    nightPriority: 80,
+    canTargetSelf: false,
+    targetRequirement: "alive_other",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: false
+  },
+  psychic: {
+    id: "psychic",
+    name: "The Psychic",
+    faction: "crew",
+    summary: "Receives one private clue about an eliminated guest.",
+    description: "When silence settles over the hall, faint echoes remain behind those who have fallen.",
+    abilityName: "Lingering Echo",
+    abilityDescription: "Once per match, select an eliminated player to receive a private clue linked to their departure.",
+    winCondition: "Eliminate every Imposter from the gathering.",
+    specialInstructions: "Available once at least one player has been eliminated.",
+    actsAtNight: true,
+    nightPriority: 90,
+    canTargetSelf: false,
+    usesPerMatch: 1,
+    targetRequirement: "dead_any",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: false
+  },
+  mayor: {
+    id: "mayor",
+    name: "The Mayor",
+    faction: "crew",
+    summary: "Wields double weight during every daytime elimination vote.",
+    description: "Your standing carries uncommon authority. When the council gathers, your ballot counts twice.",
+    abilityName: "Decisive Ballot",
+    abilityDescription: "Your secret daytime vote automatically counts as two votes.",
+    winCondition: "Eliminate every Imposter from the gathering.",
+    specialInstructions: "Reveal your office carefully\u2014influence invites danger after dark.",
+    actsAtNight: false,
+    nightPriority: 999,
+    canTargetSelf: false,
+    targetRequirement: "none",
+    voteWeight: 2,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: false
+  },
+  crew_member: {
+    id: "crew_member",
+    name: "Guest",
+    faction: "crew",
+    summary: "Member of the Crew carrying one limited-use Instinct Card.",
+    description: "No sworn office shields you tonight, yet your sharp instincts may tip the balance when it counts.",
+    abilityName: "Instinct Card",
+    abilityDescription: "You are dealt one random single-use Instinct Card to deploy during a quiet hour.",
+    winCondition: "Eliminate every Imposter from the gathering.",
+    specialInstructions: "Listen closely, challenge contradictions, and vote with discipline.",
+    actsAtNight: true,
+    nightPriority: 120,
+    canTargetSelf: false,
+    targetRequirement: "none",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: true
+  },
+  joker: {
+    id: "joker",
+    name: "The Joker",
+    faction: "independent",
+    summary: "Wins independently if voted out during daytime execution.",
+    description: "You care little for who governs the manor. You thrive only when the council condemns you by its own hand.",
+    abilityName: "Last Laugh",
+    abilityDescription: "No night action. If the room votes you out during the day, you claim an independent victory.",
+    winCondition: "Be eliminated by daytime vote. If killed at night, your objective fails.",
+    specialInstructions: "Draw suspicion delicately without making yourself an obvious target for the Assassin.",
+    actsAtNight: false,
+    nightPriority: 999,
+    canTargetSelf: false,
+    targetRequirement: "none",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: true,
+    isMvpCore: true
+  },
+  survivor: {
+    id: "survivor",
+    name: "The Survivor",
+    faction: "independent",
+    summary: "Wins independently simply by remaining alive when the match ends.",
+    description: "Loyalties shift like fog. Your sole ambition is to step through the iron gate breathing when the night ends.",
+    abilityName: "Self-Preservation",
+    abilityDescription: "Stay alive until the main conflict resolves between Crew and Imposters.",
+    winCondition: "Be alive when the match ends.",
+    specialInstructions: "Avoid drawing attention from either side and align with whoever keeps you standing.",
+    actsAtNight: false,
+    nightPriority: 999,
+    canTargetSelf: false,
+    targetRequirement: "none",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: false
+  },
+  executioner: {
+    id: "executioner",
+    name: "The Executioner",
+    faction: "independent",
+    summary: "Assigned a secret quota of marks; wins immediately while alive once voted out.",
+    description: "Cold grudges bind you to specific guests in this room. Condemn your full quota in daylight while keeping yourself breathing.",
+    abilityName: "Marked Ledger",
+    abilityDescription: "Your targets scale by room size (2 in 6\u20138, 3 in 9\u201315, 4 in 16\u201320). Only daytime vote eliminations advance your ledger.",
+    winCondition: "Complete your assigned quota of daytime-voted marks while you remain alive.",
+    specialInstructions: "If an active mark falls at night or via bodyguard sacrifice, a living replacement mark is assigned automatically.",
+    actsAtNight: false,
+    nightPriority: 999,
+    canTargetSelf: false,
+    targetRequirement: "none",
+    voteWeight: 1,
+    appearsSuspiciousToSheriff: false,
+    isMvpCore: false
+  }
+};
+var INSTINCT_CARD_REGISTRY = {
+  last_witness: {
+    id: "last_witness",
+    name: "Last Witness",
+    description: "Receive a quiet clue about the previous night\u2019s incident.",
+    usageLimit: 1,
+    requiresTarget: false,
+    targetRequirement: "none"
+  },
+  self_defense: {
+    id: "self_defense",
+    name: "Self Defense",
+    description: "Guard yourself for one night against a lethal attack.",
+    usageLimit: 1,
+    requiresTarget: false,
+    targetRequirement: "none"
+  },
+  observation: {
+    id: "observation",
+    name: "Observation",
+    description: "Check whether a living guest performed an action tonight.",
+    usageLimit: 1,
+    requiresTarget: true,
+    targetRequirement: "alive_other"
+  },
+  anonymous_tip: {
+    id: "anonymous_tip",
+    name: "Anonymous Tip",
+    description: "Deliver one unsigned note to a living guest at dawn.",
+    usageLimit: 1,
+    requiresTarget: true,
+    targetRequirement: "alive_other"
+  }
+};
+var ROLE_PRESETS = {
+  6: {
+    label: "6 Players \xB7 Intimate",
+    playerCount: 6,
+    description: "Fast parlor deduction with core MVP roles.",
+    roleCounts: {
+      assassin: 1,
+      detective: 1,
+      doctor: 1,
+      joker: 1,
+      crew_member: 2
+    }
+  },
+  8: {
+    label: "8 Players \xB7 Classic",
+    playerCount: 8,
+    description: "Two Imposters against a balanced Crew and Joker.",
+    roleCounts: {
+      assassin: 1,
+      silencer: 1,
+      detective: 1,
+      doctor: 1,
+      joker: 1,
+      crew_member: 3
+    }
+  },
+  10: {
+    label: "10 Players \xB7 Intrigue",
+    playerCount: 10,
+    description: "Adds Manipulator, Sheriff, and deeper investigation mind games.",
+    roleCounts: {
+      assassin: 1,
+      manipulator: 1,
+      detective: 1,
+      doctor: 1,
+      sheriff: 1,
+      joker: 1,
+      crew_member: 4
+    }
+  },
+  12: {
+    label: "12 Players \xB7 Council",
+    playerCount: 12,
+    description: "Three Imposters with Bodyguard, Mayor, and Survivor.",
+    roleCounts: {
+      assassin: 1,
+      manipulator: 1,
+      silencer: 1,
+      detective: 1,
+      doctor: 1,
+      bodyguard: 1,
+      mayor: 1,
+      survivor: 1,
+      crew_member: 4
+    }
+  },
+  15: {
+    label: "15 Players \xB7 Grand Gathering",
+    playerCount: 15,
+    description: "Full social web with Tracker, Psychic, and competing agendas.",
+    roleCounts: {
+      assassin: 1,
+      manipulator: 1,
+      silencer: 1,
+      detective: 1,
+      doctor: 1,
+      sheriff: 1,
+      bodyguard: 1,
+      tracker: 1,
+      psychic: 1,
+      joker: 1,
+      survivor: 1,
+      crew_member: 4
+    }
+  },
+  20: {
+    label: "20 Players \xB7 After Hours",
+    playerCount: 20,
+    description: "Experimental flagship distribution: 14 Crew, 4 Imposters, 2 Independent.",
+    roleCounts: {
+      assassin: 1,
+      manipulator: 1,
+      silencer: 1,
+      accomplice: 1,
+      detective: 1,
+      doctor: 1,
+      sheriff: 1,
+      bodyguard: 1,
+      joker: 1,
+      survivor: 1,
+      crew_member: 10
+    }
+  }
+};
+var SUPPORTED_MIN_PLAYERS = 6;
+var SUPPORTED_MAX_PLAYERS = 20;
+var BALANCED_ROLE_COMPOSITIONS = {
+  6: {
+    assassin: 1,
+    detective: 1,
+    doctor: 1,
+    joker: 1,
+    crew_member: 2
+  },
+  7: {
+    assassin: 1,
+    detective: 1,
+    doctor: 1,
+    joker: 1,
+    crew_member: 3
+  },
+  8: {
+    assassin: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    joker: 1,
+    crew_member: 3
+  },
+  9: {
+    assassin: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    bodyguard: 1,
+    joker: 1,
+    crew_member: 3
+  },
+  10: {
+    assassin: 1,
+    manipulator: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    joker: 1,
+    crew_member: 4
+  },
+  11: {
+    assassin: 1,
+    manipulator: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    joker: 1,
+    crew_member: 4
+  },
+  12: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    bodyguard: 1,
+    mayor: 1,
+    survivor: 1,
+    crew_member: 4
+  },
+  13: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    mayor: 1,
+    survivor: 1,
+    crew_member: 4
+  },
+  14: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    joker: 1,
+    crew_member: 5
+  },
+  15: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 4
+  },
+  16: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 4
+  },
+  17: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 5
+  },
+  18: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 5
+  },
+  19: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 6
+  },
+  20: {
+    assassin: 1,
+    manipulator: 1,
+    silencer: 1,
+    accomplice: 1,
+    detective: 1,
+    doctor: 1,
+    sheriff: 1,
+    bodyguard: 1,
+    tracker: 1,
+    psychic: 1,
+    mayor: 1,
+    joker: 1,
+    survivor: 1,
+    crew_member: 7
+  }
+};
+function getBalancedRoleCounts(playerCount) {
+  const clamped = Math.max(
+    SUPPORTED_MIN_PLAYERS,
+    Math.min(SUPPORTED_MAX_PLAYERS, Math.floor(playerCount))
+  );
+  return { ...BALANCED_ROLE_COMPOSITIONS[clamped] };
+}
+function createDefaultSettings(preset = 6, bounds) {
+  const minPlayers = Math.max(
+    SUPPORTED_MIN_PLAYERS,
+    Math.min(SUPPORTED_MAX_PLAYERS, Math.round(bounds?.minPlayers ?? SUPPORTED_MIN_PLAYERS))
+  );
+  const maxPlayers = Math.max(
+    minPlayers,
+    Math.min(SUPPORTED_MAX_PLAYERS, Math.round(bounds?.maxPlayers ?? SUPPORTED_MAX_PLAYERS))
+  );
+  const balanced = getBalancedRoleCounts(minPlayers);
+  const enabledRoles = Object.keys(balanced);
+  return {
+    gameMode: normalizeGameMode(bounds?.gameMode),
+    minPlayers,
+    maxPlayers,
+    preset,
+    enabledRoles,
+    roleCounts: balanced,
+    discussionDurationSec: 120,
+    votingDurationSec: 60,
+    nightActionDurationSec: 30,
+    morningDurationSec: 20,
+    executionDurationSec: 12,
+    roleRevealDurationSec: 18,
+    nightIntroDurationSec: 15,
+    narratorTextSpeed: "normal",
+    revealRoleOnElimination: true,
+    tieEliminatesNobody: true,
+    allowLateJoin: false,
+    imposterChatEnabled: true,
+    allowInstinctCards: true,
+    audioEnabled: true,
+    soundEffectsEnabled: true,
+    captionsEnabled: true
+  };
+}
+function validateRoleSetup(playerCount, roleCounts) {
+  const errors = [];
+  if (playerCount < SUPPORTED_MIN_PLAYERS || playerCount > SUPPORTED_MAX_PLAYERS) {
+    errors.push(`Player count must be between ${SUPPORTED_MIN_PLAYERS} and ${SUPPORTED_MAX_PLAYERS}.`);
+  }
+  let total = 0;
+  let imposters = 0;
+  let crew = 0;
+  let assassins = 0;
+  let investigative = 0;
+  for (const [roleId, countRaw] of Object.entries(roleCounts)) {
+    const count = countRaw ?? 0;
+    if (count < 0) {
+      errors.push(`Invalid negative count for ${roleId}.`);
+      continue;
+    }
+    if (count === 0) continue;
+    const def = ROLE_REGISTRY[roleId];
+    if (!def) {
+      errors.push(`Unknown role: ${roleId}.`);
+      continue;
+    }
+    if (roleId !== "crew_member" && count > 1) {
+      errors.push(`Unique role ${def.name} cannot appear more than once.`);
+    }
+    total += count;
+    if (def.faction === "imposter") imposters += count;
+    if (def.faction === "crew") crew += count;
+    if (roleId === "assassin") assassins += count;
+    if (roleId === "detective" || roleId === "sheriff" || roleId === "tracker" || roleId === "psychic") {
+      investigative += count;
+    }
+  }
+  if (imposters < 1) {
+    errors.push("At least 1 Imposter role is required.");
+  }
+  if (assassins < 1) {
+    errors.push("The Assassin role must be included.");
+  }
+  if (assassins > 1) {
+    errors.push("Only 1 Assassin may lead the Imposter faction.");
+  }
+  if (crew < 2) {
+    errors.push("At least 2 Crew roles are required.");
+  }
+  if (imposters >= crew) {
+    errors.push("Imposters cannot start equal to or outnumbering the Crew.");
+  }
+  if (total !== playerCount) {
+    errors.push(`Configured role slots (${total}) do not match player count (${playerCount}).`);
+  }
+  if (investigative > Math.max(2, Math.floor(playerCount / 4))) {
+    errors.push("Too many investigative roles may imbalance deduction.");
+  }
+  return { valid: errors.length === 0, errors };
+}
+function buildBalancedRolePool(playerCount, preferredCounts) {
+  const counts = preferredCounts ?? {};
+  const exact = Object.values(counts).reduce((sum, n) => sum + (n ?? 0), 0);
+  const chosen = exact === playerCount && validateRoleSetup(playerCount, counts).valid ? counts : getBalancedRoleCounts(playerCount);
+  const pool = [];
+  for (const [roleId, count] of Object.entries(chosen)) {
+    for (let i = 0; i < (count ?? 0); i++) {
+      pool.push(roleId);
+    }
+  }
+  return pool;
+}
+
+// server/ghostEvidenceManager.ts
+function emptyLedgerFacts() {
+  return {
+    anySaveOccurred: false,
+    anySilenceOccurred: false,
+    anyDeceptionOccurred: false,
+    anyMultiStrikeNight: false,
+    peacefulNightNumbers: []
+  };
+}
+function resolveMatchId2(room) {
+  return typeof room.matchId === "string" && room.matchId.trim().length > 0 ? room.matchId.trim() : "m1";
+}
+function isPlayerActivelyExiling(room, playerId) {
+  return Boolean(room.phase === "EXECUTION" && room.judgment?.exilePlayerId === playerId);
+}
+function createEmptyGhostEvidenceState(matchId, initialPlayerCount) {
+  const quota = computeEvidenceQuota(initialPlayerCount);
+  return {
+    matchId,
+    initialPlayerCount: Math.max(6, Math.min(20, Math.round(initialPlayerCount))),
+    milestoneUnitSize: quota.milestoneUnitSize,
+    maxUnits: quota.maxUnits,
+    perGhostCap: quota.perGhostCap,
+    completedUnits: 0,
+    unlockedClues: [],
+    tasksByPlayer: /* @__PURE__ */ new Map(),
+    completedTaskIds: /* @__PURE__ */ new Set(),
+    completedCountByPlayer: /* @__PURE__ */ new Map(),
+    lastCompletedAtByPlayer: /* @__PURE__ */ new Map(),
+    processedIdempotencyKeys: /* @__PURE__ */ new Set(),
+    nextTaskOrdinalByPlayer: /* @__PURE__ */ new Map(),
+    ledgerFacts: emptyLedgerFacts()
+  };
+}
+function ensureGhostEvidenceState(room) {
+  if (room.settings.gameMode !== "3d") return null;
+  const matchId = resolveMatchId2(room);
+  if (room.ghostEvidence && room.ghostEvidence.matchId === matchId) {
+    return room.ghostEvidence;
+  }
+  const created = createEmptyGhostEvidenceState(matchId, Math.max(6, room.players.size));
+  room.ghostEvidence = created;
+  return created;
+}
+function recordNightLedgerFacts(room, facts) {
+  const state = ensureGhostEvidenceState(room);
+  if (!state) return;
+  if (facts.hadSave) state.ledgerFacts.anySaveOccurred = true;
+  if (facts.hadSilence) state.ledgerFacts.anySilenceOccurred = true;
+  if (facts.hadDeception) state.ledgerFacts.anyDeceptionOccurred = true;
+  if (facts.hadMultiStrike) state.ledgerFacts.anyMultiStrikeNight = true;
+  if (facts.deathCount === 0 && facts.nightNumber >= 2 && !state.ledgerFacts.peacefulNightNumbers.includes(facts.nightNumber)) {
+    state.ledgerFacts.peacefulNightNumbers.push(facts.nightNumber);
+  }
+}
+function ensureGhostTasksAssigned(room, playerId, now = Date.now()) {
+  const state = ensureGhostEvidenceState(room);
+  if (!state) return [];
+  const player = room.players.get(playerId);
+  if (!player || player.isAlive) return [];
+  if (room.phase === "LOBBY" || room.phase === "GAME_OVER") return [];
+  if (isPlayerActivelyExiling(room, playerId)) return [];
+  const completedByPlayer = state.completedCountByPlayer.get(playerId) ?? 0;
+  const existing = state.tasksByPlayer.get(playerId) ?? [];
+  const active = existing.filter((t) => t.status === "assigned" && t.matchId === state.matchId);
+  const remainingPersonalAllowance = Math.max(0, state.perGhostCap - completedByPlayer - active.length);
+  const remainingSharedAllowance = Math.max(0, state.maxUnits - state.completedUnits - active.length);
+  const toAssign = Math.min(
+    MAX_ACTIVE_TASKS_PER_GHOST - active.length,
+    remainingPersonalAllowance,
+    remainingSharedAllowance
+  );
+  if (toAssign <= 0) {
+    state.tasksByPlayer.set(playerId, active);
+    return active;
+  }
+  const usedStationIds = new Set(active.map((t) => t.stationId));
+  let ordinal = state.nextTaskOrdinalByPlayer.get(playerId) ?? 0;
+  for (let i = 0; i < toAssign; i++) {
+    const available = GHOST_EVIDENCE_STATIONS.filter((s) => !usedStationIds.has(s.stationId));
+    const pool = available.length > 0 ? available : GHOST_EVIDENCE_STATIONS;
+    const seed = `${state.matchId}:${playerId}:task:${ordinal}`;
+    const pickIdx = hashEvidenceSeed(seed) % pool.length;
+    const spec = pool[pickIdx];
+    const { challenge, solution } = generateGhostTaskChallenge(seed, spec.category);
+    const taskId = `gt-${state.matchId}-${hashEvidenceSeed(`${seed}:id`).toString(36)}-${ordinal}`;
+    const record = {
+      taskId,
+      ownerPlayerId: playerId,
+      matchId: state.matchId,
+      stationId: spec.stationId,
+      category: spec.category,
+      status: "assigned",
+      challenge,
+      solution,
+      assignedAt: now,
+      minReadyAt: now + Math.max(GHOST_TASK_MIN_DWELL_MS, spec.minDwellMs)
+    };
+    active.push(record);
+    usedStationIds.add(spec.stationId);
+    ordinal += 1;
+  }
+  state.nextTaskOrdinalByPlayer.set(playerId, ordinal);
+  state.tasksByPlayer.set(playerId, active);
+  return active;
+}
+function shiftGhostEvidenceTimersOnResume(room, pausedDurationMs) {
+  const state = room.ghostEvidence;
+  if (!state || !Number.isFinite(pausedDurationMs) || pausedDurationMs <= 0) return;
+  for (const tasks of state.tasksByPlayer.values()) {
+    for (const t of tasks) {
+      if (t.status === "assigned") {
+        t.assignedAt += pausedDurationMs;
+        t.minReadyAt += pausedDurationMs;
+      }
+    }
+  }
+  for (const [playerId, lastAt] of state.lastCompletedAtByPlayer.entries()) {
+    state.lastCompletedAtByPlayer.set(playerId, lastAt + pausedDurationMs);
+  }
+}
+function synthesizeTruthfulClue(room, state, tier, now) {
+  const clueId = `${state.matchId}:clue:${tier}`;
+  const usedTexts = new Set(state.unlockedClues.map((c) => c.text));
+  const deadPlayers = Array.from(room.players.values()).filter((p) => !p.isAlive);
+  const deadCount = deadPlayers.length;
+  const canShareFallenFactionTally = deadCount >= 2;
+  const candidates = [];
+  if (canShareFallenFactionTally) {
+    let deadCrew = 0;
+    let deadImposter = 0;
+    let deadIndep = 0;
+    for (const p of deadPlayers) {
+      const rec = room.roles.get(p.id);
+      if (!rec) continue;
+      const faction = ROLE_REGISTRY[rec.roleId].faction;
+      if (faction === "crew") deadCrew += 1;
+      else if (faction === "imposter") deadImposter += 1;
+      else deadIndep += 1;
+    }
+    candidates.push({
+      title: "The Fallen Ledger",
+      text: `Across ${deadCount} fallen souls recorded in the manor: ${deadCrew} Crew, ${deadImposter} Shadow, and ${deadIndep} Outsider${deadIndep === 1 ? "" : "s"}.`
+    });
+    candidates.push({
+      title: "Shadow Count Among the Fallen",
+      text: `${deadImposter} of the ${deadCount} fallen belonged to the Shadow faction.`
+    });
+  }
+  if (state.ledgerFacts.anySaveOccurred) {
+    candidates.push({
+      title: "An Unseen Shield Held",
+      text: "At least once after dusk, a protective vigil prevented bloodshed before dawn."
+    });
+  }
+  if (state.ledgerFacts.anySilenceOccurred) {
+    candidates.push({
+      title: "Ink Upon a Doorway",
+      text: "Silencing ink sealed at least one voice during a past night."
+    });
+  }
+  if (state.ledgerFacts.anyDeceptionOccurred) {
+    candidates.push({
+      title: "Altered Records",
+      text: "Deception tampered with an investigative trail during a settled night."
+    });
+  }
+  if (state.ledgerFacts.anyMultiStrikeNight) {
+    candidates.push({
+      title: "Crossed Steel in Darkness",
+      text: "More than one strike echoed during a single past night."
+    });
+  }
+  if (state.ledgerFacts.peacefulNightNumbers.length > 0) {
+    const nightNum = state.ledgerFacts.peacefulNightNumbers[state.ledgerFacts.peacefulNightNumbers.length - 1];
+    candidates.push({
+      title: "A Quiet Vigil",
+      text: `No life was claimed on Night ${nightNum}: either the shadows withheld their hand or protection held.`
+    });
+  }
+  const nightFalls = deadPlayers.filter((p) => p.eliminationReason === "night_attack").length;
+  const voteFalls = deadPlayers.filter((p) => p.eliminationReason === "day_vote").length;
+  const sacrificeFalls = deadPlayers.filter((p) => p.eliminationReason === "bodyguard_sacrifice").length;
+  candidates.push({
+    title: "Echo of the Manor Log",
+    text: `So far, ${nightFalls} fell after dusk, ${voteFalls} by council verdict, and ${sacrificeFalls} through sacrifice.`
+  });
+  candidates.push({
+    title: "Living Assembly Census",
+    text: `${Array.from(room.players.values()).filter((p) => p.isAlive).length} living guests remain seated within the Council Chamber.`
+  });
+  const chosen = candidates.find((c) => !usedTexts.has(c.text)) ?? candidates[candidates.length - 1];
+  return {
+    clueId,
+    tier,
+    title: chosen.title,
+    text: chosen.text,
+    unlockedAt: now,
+    unlockedDay: room.dayNumber,
+    unlockedPhase: room.phase
+  };
+}
+function submitGhostTaskAction(room, player, params) {
+  const now = params.now ?? Date.now();
+  if (room.settings.gameMode !== "3d") {
+    return { ok: false, status: 400, error: "Ghost tasks are only active in 3D mode." };
+  }
+  if (params.isDisplayMode || !player) {
+    return { ok: false, status: 403, error: "Only eliminated participants can complete ghost tasks." };
+  }
+  if (player.isAlive) {
+    return { ok: false, status: 403, error: "Living participants cannot access Ghost Realm tasks." };
+  }
+  if (room.phase === "LOBBY" || room.phase === "GAME_OVER") {
+    return { ok: false, status: 400, error: "Ghost tasks are closed outside active matches." };
+  }
+  if (room.pause.isPaused) {
+    return { ok: false, status: 409, error: "Ghost tasks are frozen while the game is paused." };
+  }
+  if (isPlayerActivelyExiling(room, player.id)) {
+    return { ok: false, status: 409, error: "Finish the Manor Judgment before entering Ghost Realm tasks." };
+  }
+  const state = ensureGhostEvidenceState(room);
+  if (!state) {
+    return { ok: false, status: 400, error: "Forgotten Evidence is not active." };
+  }
+  const idempotencyKey = typeof params.idempotencyKey === "string" && params.idempotencyKey.trim().length > 0 ? params.idempotencyKey.trim().slice(0, 128) : null;
+  if (idempotencyKey && state.processedIdempotencyKeys.has(idempotencyKey)) {
+    return {
+      ok: true,
+      alreadyProcessed: true,
+      completedUnits: state.completedUnits,
+      maxUnits: state.maxUnits,
+      newlyUnlockedClue: null
+    };
+  }
+  if (state.completedTaskIds.has(params.taskId)) {
+    return { ok: false, status: 409, error: "This task has already been completed." };
+  }
+  const playerTasks = state.tasksByPlayer.get(player.id) ?? [];
+  const task = playerTasks.find((t) => t.taskId === params.taskId);
+  if (!task || task.ownerPlayerId !== player.id || task.matchId !== state.matchId) {
+    return { ok: false, status: 404, error: "Ghost task not found or belongs to another match/soul." };
+  }
+  if (task.status !== "assigned") {
+    return { ok: false, status: 409, error: "Ghost task is no longer active." };
+  }
+  const personalDone = state.completedCountByPlayer.get(player.id) ?? 0;
+  if (personalDone >= state.perGhostCap) {
+    return { ok: false, status: 409, error: "You have reached your personal evidence contribution cap." };
+  }
+  if (state.completedUnits >= state.maxUnits) {
+    return { ok: false, status: 409, error: "All Forgotten Evidence clues have already been unlocked." };
+  }
+  if (!params.actorPosition || params.actorPosition.zone !== "ghost_realm") {
+    return { ok: false, status: 409, error: "You must be inside the Ghost Realm to complete tasks." };
+  }
+  if (!isWithinGhostStationRange(task.stationId, params.actorPosition.x, params.actorPosition.z)) {
+    return { ok: false, status: 409, error: "Move closer to the assigned evidence shrine first." };
+  }
+  if (now < task.minReadyAt) {
+    return { ok: false, status: 429, error: "Focus on the shrine a moment longer before sealing it." };
+  }
+  const lastDoneAt = state.lastCompletedAtByPlayer.get(player.id) ?? 0;
+  if (lastDoneAt > 0 && now - lastDoneAt < GHOST_TASK_COOLDOWN_MS) {
+    return { ok: false, status: 429, error: "Allow the spectral veil to settle before your next task." };
+  }
+  if (!verifyGhostTaskAnswer(task.challenge, task.solution, params.answer)) {
+    return { ok: false, status: 400, error: "The evidence pattern does not match. Check the shrine cue and try again." };
+  }
+  task.status = "completed";
+  task.completedAt = now;
+  state.completedTaskIds.add(task.taskId);
+  if (idempotencyKey) {
+    state.processedIdempotencyKeys.add(idempotencyKey);
+    if (state.processedIdempotencyKeys.size > 400) {
+      const oldest = state.processedIdempotencyKeys.values().next().value;
+      if (oldest) state.processedIdempotencyKeys.delete(oldest);
+    }
+  }
+  state.completedCountByPlayer.set(player.id, personalDone + 1);
+  state.lastCompletedAtByPlayer.set(player.id, now);
+  state.completedUnits = Math.min(state.maxUnits, state.completedUnits + 1);
+  ensureGhostTasksAssigned(room, player.id, now);
+  let newlyUnlockedClue = null;
+  for (let tierNum = 1; tierNum <= MAX_EVIDENCE_CLUES; tierNum++) {
+    const tier = tierNum;
+    const threshold = tier * state.milestoneUnitSize;
+    const alreadyUnlocked = state.unlockedClues.some((c) => c.tier === tier);
+    if (!alreadyUnlocked && state.completedUnits >= threshold) {
+      newlyUnlockedClue = synthesizeTruthfulClue(room, state, tier, now);
+      state.unlockedClues.push(newlyUnlockedClue);
+      break;
+    }
+  }
+  return {
+    ok: true,
+    alreadyProcessed: false,
+    completedUnits: state.completedUnits,
+    maxUnits: state.maxUnits,
+    newlyUnlockedClue
+  };
+}
+function buildForgottenEvidenceClientDTO(room, player, isDisplayMode) {
+  if (room.settings.gameMode !== "3d") return null;
+  const state = room.ghostEvidence;
+  const unlockedClues = state ? state.unlockedClues.map((c) => ({ ...c })) : [];
+  const isGhostViewer = Boolean(
+    !isDisplayMode && player && !player.isAlive && !isPlayerActivelyExiling(room, player.id) && room.phase !== "LOBBY" && room.phase !== "GAME_OVER"
+  );
+  if (!isGhostViewer || !player) {
+    return {
+      enabled: true,
+      unlockedClues
+    };
+  }
+  const activeState = ensureGhostEvidenceState(room);
+  if (!activeState) {
+    return { enabled: false, unlockedClues: [] };
+  }
+  const assigned = ensureGhostTasksAssigned(room, player.id);
+  const activeTasks = assigned.map((t) => {
+    const spec = GHOST_STATION_BY_ID[t.stationId];
+    return {
+      taskId: t.taskId,
+      stationId: t.stationId,
+      category: t.category,
+      stationLabel: spec.label,
+      title: spec.taskTitle,
+      instruction: spec.instruction,
+      status: t.status,
+      challenge: {
+        category: t.challenge.category,
+        tokens: [...t.challenge.tokens],
+        pattern: [...t.challenge.pattern],
+        expectedLength: t.challenge.expectedLength,
+        maxValue: t.challenge.maxValue
+      },
+      minReadyAt: t.minReadyAt
+    };
+  });
+  const nextTier = activeState.unlockedClues.length + 1;
+  const nextThresholdUnits = nextTier <= MAX_EVIDENCE_CLUES ? nextTier * activeState.milestoneUnitSize : null;
+  const lastDoneAt = activeState.lastCompletedAtByPlayer.get(player.id) ?? 0;
+  return {
+    enabled: true,
+    unlockedClues,
+    ghostProgress: {
+      sharedCompletedUnits: activeState.completedUnits,
+      milestoneUnitSize: activeState.milestoneUnitSize,
+      maxUnits: activeState.maxUnits,
+      nextThresholdUnits,
+      cluesUnlockedCount: activeState.unlockedClues.length,
+      maxClues: MAX_EVIDENCE_CLUES,
+      personalCompletedCount: activeState.completedCountByPlayer.get(player.id) ?? 0,
+      personalCap: activeState.perGhostCap,
+      activeTasks,
+      activeStationIds: activeTasks.map((t) => t.stationId),
+      cooldownReadyAt: lastDoneAt > 0 ? lastDoneAt + GHOST_TASK_COOLDOWN_MS : 0
+    }
+  };
+}
+function getNextBotGhostTask(room, botId, now) {
+  const state = ensureGhostEvidenceState(room);
+  if (!state) return null;
+  const tasks = ensureGhostTasksAssigned(room, botId, now);
+  if (tasks.length === 0) return null;
+  const task = tasks[0];
+  const spec = GHOST_STATION_BY_ID[task.stationId];
+  const lastDoneAt = state.lastCompletedAtByPlayer.get(botId) ?? 0;
+  return {
+    task,
+    waypointId: spec.waypointId,
+    cooldownReadyAt: lastDoneAt > 0 ? lastDoneAt + GHOST_TASK_COOLDOWN_MS : 0
+  };
+}
+function serializeGhostEvidenceState(room) {
+  const state = room.ghostEvidence;
+  if (!state || room.phase === "LOBBY") return void 0;
+  const tasksByPlayer = {};
+  for (const [pid, list] of state.tasksByPlayer.entries()) {
+    tasksByPlayer[pid] = list.map((t) => ({
+      ...t,
+      challenge: {
+        ...t.challenge,
+        tokens: [...t.challenge.tokens],
+        pattern: [...t.challenge.pattern]
+      },
+      solution: [...t.solution]
+    }));
+  }
+  return {
+    matchId: state.matchId,
+    initialPlayerCount: state.initialPlayerCount,
+    milestoneUnitSize: state.milestoneUnitSize,
+    maxUnits: state.maxUnits,
+    perGhostCap: state.perGhostCap,
+    completedUnits: state.completedUnits,
+    unlockedClues: state.unlockedClues.map((c) => ({ ...c })),
+    tasksByPlayer,
+    completedTaskIds: Array.from(state.completedTaskIds),
+    completedCountByPlayer: Object.fromEntries(state.completedCountByPlayer.entries()),
+    lastCompletedAtByPlayer: Object.fromEntries(state.lastCompletedAtByPlayer.entries()),
+    processedIdempotencyKeys: Array.from(state.processedIdempotencyKeys).slice(-250),
+    nextTaskOrdinalByPlayer: Object.fromEntries(state.nextTaskOrdinalByPlayer.entries()),
+    ledgerFacts: {
+      ...state.ledgerFacts,
+      peacefulNightNumbers: [...state.ledgerFacts.peacefulNightNumbers]
+    }
+  };
+}
+function hydrateGhostEvidenceState(raw) {
+  if (!raw || typeof raw !== "object" || typeof raw.matchId !== "string") return null;
+  const quota = computeEvidenceQuota(
+    typeof raw.initialPlayerCount === "number" ? raw.initialPlayerCount : 6
+  );
+  const tasksByPlayer = /* @__PURE__ */ new Map();
+  if (raw.tasksByPlayer && typeof raw.tasksByPlayer === "object") {
+    for (const [pid, list] of Object.entries(raw.tasksByPlayer)) {
+      if (!Array.isArray(list)) continue;
+      tasksByPlayer.set(
+        pid,
+        list.filter((t) => t && typeof t.taskId === "string" && typeof t.stationId === "string").map((t) => ({
+          ...t,
+          challenge: {
+            ...t.challenge,
+            tokens: Array.isArray(t.challenge?.tokens) ? t.challenge.tokens.map(String) : [],
+            pattern: Array.isArray(t.challenge?.pattern) ? t.challenge.pattern.map(Number) : []
+          },
+          solution: Array.isArray(t.solution) ? t.solution.map(Number) : []
+        }))
+      );
+    }
+  }
+  return {
+    matchId: raw.matchId,
+    initialPlayerCount: typeof raw.initialPlayerCount === "number" ? Math.max(6, Math.min(20, raw.initialPlayerCount)) : 6,
+    milestoneUnitSize: typeof raw.milestoneUnitSize === "number" && raw.milestoneUnitSize >= 4 ? raw.milestoneUnitSize : quota.milestoneUnitSize,
+    maxUnits: typeof raw.maxUnits === "number" && raw.maxUnits >= 12 ? raw.maxUnits : quota.maxUnits,
+    perGhostCap: typeof raw.perGhostCap === "number" && raw.perGhostCap >= 4 ? raw.perGhostCap : quota.perGhostCap,
+    completedUnits: typeof raw.completedUnits === "number" ? Math.max(0, raw.completedUnits) : 0,
+    unlockedClues: Array.isArray(raw.unlockedClues) ? raw.unlockedClues.map((c) => ({ ...c })) : [],
+    tasksByPlayer,
+    completedTaskIds: new Set(Array.isArray(raw.completedTaskIds) ? raw.completedTaskIds.map(String) : []),
+    completedCountByPlayer: new Map(
+      Object.entries(raw.completedCountByPlayer ?? {}).map(([k, v]) => [k, Number(v) || 0])
+    ),
+    lastCompletedAtByPlayer: new Map(
+      Object.entries(raw.lastCompletedAtByPlayer ?? {}).map(([k, v]) => [k, Number(v) || 0])
+    ),
+    processedIdempotencyKeys: new Set(
+      Array.isArray(raw.processedIdempotencyKeys) ? raw.processedIdempotencyKeys.map(String) : []
+    ),
+    nextTaskOrdinalByPlayer: new Map(
+      Object.entries(raw.nextTaskOrdinalByPlayer ?? {}).map(([k, v]) => [k, Number(v) || 0])
+    ),
+    ledgerFacts: {
+      anySaveOccurred: Boolean(raw.ledgerFacts?.anySaveOccurred),
+      anySilenceOccurred: Boolean(raw.ledgerFacts?.anySilenceOccurred),
+      anyDeceptionOccurred: Boolean(raw.ledgerFacts?.anyDeceptionOccurred),
+      anyMultiStrikeNight: Boolean(raw.ledgerFacts?.anyMultiStrikeNight),
+      peacefulNightNumbers: Array.isArray(raw.ledgerFacts?.peacefulNightNumbers) ? raw.ledgerFacts.peacefulNightNumbers.map(Number).filter(Number.isFinite) : []
+    }
+  };
+}
 
 // server/bots/botObservation.ts
 function buildBotObservation(state) {
@@ -4449,708 +5860,6 @@ function decideBotConversation(obs, memory, rngState, now, maxBotChainLength = 2
   return { kind: "remain_silent", reason: "no_social_action_for_phase", nextRngState: state };
 }
 
-// game/roles/roleRegistry.ts
-var ROLE_REGISTRY = {
-  assassin: {
-    id: "assassin",
-    name: "The Assassin",
-    faction: "imposter",
-    summary: "Commands the shadow syndicate and chooses the sole night target.",
-    description: "You lead the Imposter faction. While the town sleeps, you alone decide who will not wake at dawn.",
-    abilityName: "Final Verdict",
-    abilityDescription: "Choose one living player to eliminate during the night. Only one faction kill occurs per night.",
-    winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
-    specialInstructions: "Coordinate quietly in Imposter chat. If you are eliminated, the Crew wins immediately even if your allies survive.",
-    actsAtNight: true,
-    nightPriority: 10,
-    leadershipPriority: 100,
-    canTargetSelf: false,
-    targetRequirement: "alive_other",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: true,
-    isMvpCore: true
-  },
-  manipulator: {
-    id: "manipulator",
-    name: "The Manipulator",
-    faction: "imposter",
-    summary: "Corrupts nighttime investigations to cast false suspicion.",
-    description: "You thrive on broken evidence. You plant misleading traces so investigators chase shadows.",
-    abilityName: "False Trail",
-    abilityDescription: "Select one living player. Any investigation targeting that player tonight returns inverted results.",
-    winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
-    specialInstructions: "You do not have an independent kill. Support the Assassin and coordinate through Imposter chat.",
-    actsAtNight: true,
-    nightPriority: 20,
-    leadershipPriority: 80,
-    canTargetSelf: true,
-    targetRequirement: "alive_any",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: true,
-    isMvpCore: false
-  },
-  silencer: {
-    id: "silencer",
-    name: "The Silencer",
-    faction: "imposter",
-    summary: "Blocks a chosen player from executing their night ability.",
-    description: "You cut the wires before the alarm sounds. One key witness loses their power for the night.",
-    abilityName: "Quiet Hour",
-    abilityDescription: "Select one living player to block their nighttime ability for tonight.",
-    winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
-    specialInstructions: "Targeting the right investigator or protector can turn the entire match.",
-    actsAtNight: true,
-    nightPriority: 30,
-    leadershipPriority: 60,
-    canTargetSelf: false,
-    targetRequirement: "alive_other",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: true,
-    isMvpCore: false
-  },
-  accomplice: {
-    id: "accomplice",
-    name: "The Accomplice",
-    faction: "imposter",
-    summary: "A concealed operative who appears innocent under scrutiny.",
-    description: "You blend effortlessly among the guests. Even the Sheriff finds nothing out of place.",
-    abilityName: "Alibi",
-    abilityDescription: "Passive concealment. You appear clean to the Sheriff. Protect the Assassin\u2014if the Assassin falls, the Crew wins immediately.",
-    winCondition: "Reach numerical parity between surviving Imposters and all other living players.",
-    specialInstructions: "Steer daytime suspicion away from your allies without exposing your connection.",
-    actsAtNight: false,
-    nightPriority: 999,
-    leadershipPriority: 40,
-    canTargetSelf: false,
-    targetRequirement: "none",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: false
-  },
-  detective: {
-    id: "detective",
-    name: "The Detective",
-    faction: "crew",
-    summary: "Investigates one player each night to uncover their faction.",
-    description: "You read what others hide. Each night, examine one guest and receive a private report.",
-    abilityName: "Night Inquiry",
-    abilityDescription: "Investigate one living player to learn whether they belong to the Imposter faction or not.",
-    winCondition: "Eliminate every Imposter from the gathering.",
-    specialInstructions: "Your results arrive privately at dawn. Be cautious\u2014Manipulators can distort evidence.",
-    actsAtNight: true,
-    nightPriority: 40,
-    canTargetSelf: false,
-    targetRequirement: "alive_other",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: true
-  },
-  sheriff: {
-    id: "sheriff",
-    name: "The Sheriff",
-    faction: "crew",
-    summary: "Checks whether a guest appears suspicious every other night.",
-    description: "Trained to spot deceit, you periodically sweep the guest list for signs of guilt.",
-    abilityName: "Suspicion Check",
-    abilityDescription: "Every other night, check whether a living player appears suspicious or clean.",
-    winCondition: "Eliminate every Imposter from the gathering.",
-    specialInstructions: "Some concealed operatives can mask their aura from your check.",
-    actsAtNight: true,
-    nightPriority: 50,
-    canTargetSelf: false,
-    cooldownNights: 1,
-    targetRequirement: "alive_other",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: false
-  },
-  doctor: {
-    id: "doctor",
-    name: "The Doctor",
-    faction: "crew",
-    summary: "Shields one player each night from a lethal attack.",
-    description: "When morning comes, your quiet intervention may be the only reason someone still breathes.",
-    abilityName: "Emergency Care",
-    abilityDescription: "Protect one living player from tonight\u2019s attack. You cannot protect the same player two nights in a row.",
-    winCondition: "Eliminate every Imposter from the gathering.",
-    specialInstructions: "You may protect yourself once, then must choose someone else the following night.",
-    actsAtNight: true,
-    nightPriority: 60,
-    canTargetSelf: true,
-    noConsecutiveRepeat: true,
-    targetRequirement: "alive_any",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: true
-  },
-  bodyguard: {
-    id: "bodyguard",
-    name: "The Bodyguard",
-    faction: "crew",
-    summary: "Steps in front of a lethal attack once per match.",
-    description: "Sworn to protect one guest at all costs, you take the blade meant for another.",
-    abilityName: "Final Intercept",
-    abilityDescription: "Once per match, guard a player. If they are attacked tonight, you intercept the strike in their place.",
-    winCondition: "Eliminate every Imposter from the gathering.",
-    specialInstructions: "Save your guard for a critical moment\u2014it can only be used once.",
-    actsAtNight: true,
-    nightPriority: 70,
-    canTargetSelf: false,
-    usesPerMatch: 1,
-    targetRequirement: "alive_other",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: false
-  },
-  tracker: {
-    id: "tracker",
-    name: "The Tracker",
-    faction: "crew",
-    summary: "Observes whether a player left their room during the night.",
-    description: "You watch the hallways and cobblestones for footsteps after midnight.",
-    abilityName: "Hallway Watch",
-    abilityDescription: "Choose a player to learn whether they visited someone during the night.",
-    winCondition: "Eliminate every Imposter from the gathering.",
-    specialInstructions: "You learn whether they acted\u2014not necessarily who they visited or why.",
-    actsAtNight: true,
-    nightPriority: 80,
-    canTargetSelf: false,
-    targetRequirement: "alive_other",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: false
-  },
-  psychic: {
-    id: "psychic",
-    name: "The Psychic",
-    faction: "crew",
-    summary: "Receives one private clue about an eliminated guest.",
-    description: "When silence settles over the hall, faint echoes remain behind those who have fallen.",
-    abilityName: "Lingering Echo",
-    abilityDescription: "Once per match, select an eliminated player to receive a private clue linked to their departure.",
-    winCondition: "Eliminate every Imposter from the gathering.",
-    specialInstructions: "Available once at least one player has been eliminated.",
-    actsAtNight: true,
-    nightPriority: 90,
-    canTargetSelf: false,
-    usesPerMatch: 1,
-    targetRequirement: "dead_any",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: false
-  },
-  mayor: {
-    id: "mayor",
-    name: "The Mayor",
-    faction: "crew",
-    summary: "Wields double weight during every daytime elimination vote.",
-    description: "Your standing carries uncommon authority. When the council gathers, your ballot counts twice.",
-    abilityName: "Decisive Ballot",
-    abilityDescription: "Your secret daytime vote automatically counts as two votes.",
-    winCondition: "Eliminate every Imposter from the gathering.",
-    specialInstructions: "Reveal your office carefully\u2014influence invites danger after dark.",
-    actsAtNight: false,
-    nightPriority: 999,
-    canTargetSelf: false,
-    targetRequirement: "none",
-    voteWeight: 2,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: false
-  },
-  crew_member: {
-    id: "crew_member",
-    name: "Guest",
-    faction: "crew",
-    summary: "Member of the Crew carrying one limited-use Instinct Card.",
-    description: "No sworn office shields you tonight, yet your sharp instincts may tip the balance when it counts.",
-    abilityName: "Instinct Card",
-    abilityDescription: "You are dealt one random single-use Instinct Card to deploy during a quiet hour.",
-    winCondition: "Eliminate every Imposter from the gathering.",
-    specialInstructions: "Listen closely, challenge contradictions, and vote with discipline.",
-    actsAtNight: true,
-    nightPriority: 120,
-    canTargetSelf: false,
-    targetRequirement: "none",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: true
-  },
-  joker: {
-    id: "joker",
-    name: "The Joker",
-    faction: "independent",
-    summary: "Wins independently if voted out during daytime execution.",
-    description: "You care little for who governs the manor. You thrive only when the council condemns you by its own hand.",
-    abilityName: "Last Laugh",
-    abilityDescription: "No night action. If the room votes you out during the day, you claim an independent victory.",
-    winCondition: "Be eliminated by daytime vote. If killed at night, your objective fails.",
-    specialInstructions: "Draw suspicion delicately without making yourself an obvious target for the Assassin.",
-    actsAtNight: false,
-    nightPriority: 999,
-    canTargetSelf: false,
-    targetRequirement: "none",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: true,
-    isMvpCore: true
-  },
-  survivor: {
-    id: "survivor",
-    name: "The Survivor",
-    faction: "independent",
-    summary: "Wins independently simply by remaining alive when the match ends.",
-    description: "Loyalties shift like fog. Your sole ambition is to step through the iron gate breathing when the night ends.",
-    abilityName: "Self-Preservation",
-    abilityDescription: "Stay alive until the main conflict resolves between Crew and Imposters.",
-    winCondition: "Be alive when the match ends.",
-    specialInstructions: "Avoid drawing attention from either side and align with whoever keeps you standing.",
-    actsAtNight: false,
-    nightPriority: 999,
-    canTargetSelf: false,
-    targetRequirement: "none",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: false
-  },
-  executioner: {
-    id: "executioner",
-    name: "The Executioner",
-    faction: "independent",
-    summary: "Assigned a secret quota of marks; wins immediately while alive once voted out.",
-    description: "Cold grudges bind you to specific guests in this room. Condemn your full quota in daylight while keeping yourself breathing.",
-    abilityName: "Marked Ledger",
-    abilityDescription: "Your targets scale by room size (2 in 6\u20138, 3 in 9\u201315, 4 in 16\u201320). Only daytime vote eliminations advance your ledger.",
-    winCondition: "Complete your assigned quota of daytime-voted marks while you remain alive.",
-    specialInstructions: "If an active mark falls at night or via bodyguard sacrifice, a living replacement mark is assigned automatically.",
-    actsAtNight: false,
-    nightPriority: 999,
-    canTargetSelf: false,
-    targetRequirement: "none",
-    voteWeight: 1,
-    appearsSuspiciousToSheriff: false,
-    isMvpCore: false
-  }
-};
-var INSTINCT_CARD_REGISTRY = {
-  last_witness: {
-    id: "last_witness",
-    name: "Last Witness",
-    description: "Receive a quiet clue about the previous night\u2019s incident.",
-    usageLimit: 1,
-    requiresTarget: false,
-    targetRequirement: "none"
-  },
-  self_defense: {
-    id: "self_defense",
-    name: "Self Defense",
-    description: "Guard yourself for one night against a lethal attack.",
-    usageLimit: 1,
-    requiresTarget: false,
-    targetRequirement: "none"
-  },
-  observation: {
-    id: "observation",
-    name: "Observation",
-    description: "Check whether a living guest performed an action tonight.",
-    usageLimit: 1,
-    requiresTarget: true,
-    targetRequirement: "alive_other"
-  },
-  anonymous_tip: {
-    id: "anonymous_tip",
-    name: "Anonymous Tip",
-    description: "Deliver one unsigned note to a living guest at dawn.",
-    usageLimit: 1,
-    requiresTarget: true,
-    targetRequirement: "alive_other"
-  }
-};
-var ROLE_PRESETS = {
-  6: {
-    label: "6 Players \xB7 Intimate",
-    playerCount: 6,
-    description: "Fast parlor deduction with core MVP roles.",
-    roleCounts: {
-      assassin: 1,
-      detective: 1,
-      doctor: 1,
-      joker: 1,
-      crew_member: 2
-    }
-  },
-  8: {
-    label: "8 Players \xB7 Classic",
-    playerCount: 8,
-    description: "Two Imposters against a balanced Crew and Joker.",
-    roleCounts: {
-      assassin: 1,
-      silencer: 1,
-      detective: 1,
-      doctor: 1,
-      joker: 1,
-      crew_member: 3
-    }
-  },
-  10: {
-    label: "10 Players \xB7 Intrigue",
-    playerCount: 10,
-    description: "Adds Manipulator, Sheriff, and deeper investigation mind games.",
-    roleCounts: {
-      assassin: 1,
-      manipulator: 1,
-      detective: 1,
-      doctor: 1,
-      sheriff: 1,
-      joker: 1,
-      crew_member: 4
-    }
-  },
-  12: {
-    label: "12 Players \xB7 Council",
-    playerCount: 12,
-    description: "Three Imposters with Bodyguard, Mayor, and Survivor.",
-    roleCounts: {
-      assassin: 1,
-      manipulator: 1,
-      silencer: 1,
-      detective: 1,
-      doctor: 1,
-      bodyguard: 1,
-      mayor: 1,
-      survivor: 1,
-      crew_member: 4
-    }
-  },
-  15: {
-    label: "15 Players \xB7 Grand Gathering",
-    playerCount: 15,
-    description: "Full social web with Tracker, Psychic, and competing agendas.",
-    roleCounts: {
-      assassin: 1,
-      manipulator: 1,
-      silencer: 1,
-      detective: 1,
-      doctor: 1,
-      sheriff: 1,
-      bodyguard: 1,
-      tracker: 1,
-      psychic: 1,
-      joker: 1,
-      survivor: 1,
-      crew_member: 4
-    }
-  },
-  20: {
-    label: "20 Players \xB7 After Hours",
-    playerCount: 20,
-    description: "Experimental flagship distribution: 14 Crew, 4 Imposters, 2 Independent.",
-    roleCounts: {
-      assassin: 1,
-      manipulator: 1,
-      silencer: 1,
-      accomplice: 1,
-      detective: 1,
-      doctor: 1,
-      sheriff: 1,
-      bodyguard: 1,
-      joker: 1,
-      survivor: 1,
-      crew_member: 10
-    }
-  }
-};
-var SUPPORTED_MIN_PLAYERS = 6;
-var SUPPORTED_MAX_PLAYERS = 20;
-var BALANCED_ROLE_COMPOSITIONS = {
-  6: {
-    assassin: 1,
-    detective: 1,
-    doctor: 1,
-    joker: 1,
-    crew_member: 2
-  },
-  7: {
-    assassin: 1,
-    detective: 1,
-    doctor: 1,
-    joker: 1,
-    crew_member: 3
-  },
-  8: {
-    assassin: 1,
-    silencer: 1,
-    detective: 1,
-    doctor: 1,
-    joker: 1,
-    crew_member: 3
-  },
-  9: {
-    assassin: 1,
-    silencer: 1,
-    detective: 1,
-    doctor: 1,
-    bodyguard: 1,
-    joker: 1,
-    crew_member: 3
-  },
-  10: {
-    assassin: 1,
-    manipulator: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    joker: 1,
-    crew_member: 4
-  },
-  11: {
-    assassin: 1,
-    manipulator: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    bodyguard: 1,
-    joker: 1,
-    crew_member: 4
-  },
-  12: {
-    assassin: 1,
-    manipulator: 1,
-    silencer: 1,
-    detective: 1,
-    doctor: 1,
-    bodyguard: 1,
-    mayor: 1,
-    survivor: 1,
-    crew_member: 4
-  },
-  13: {
-    assassin: 1,
-    manipulator: 1,
-    silencer: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    bodyguard: 1,
-    mayor: 1,
-    survivor: 1,
-    crew_member: 4
-  },
-  14: {
-    assassin: 1,
-    manipulator: 1,
-    silencer: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    bodyguard: 1,
-    tracker: 1,
-    joker: 1,
-    crew_member: 5
-  },
-  15: {
-    assassin: 1,
-    manipulator: 1,
-    silencer: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    bodyguard: 1,
-    tracker: 1,
-    mayor: 1,
-    joker: 1,
-    survivor: 1,
-    crew_member: 4
-  },
-  16: {
-    assassin: 1,
-    manipulator: 1,
-    silencer: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    bodyguard: 1,
-    tracker: 1,
-    psychic: 1,
-    mayor: 1,
-    joker: 1,
-    survivor: 1,
-    crew_member: 4
-  },
-  17: {
-    assassin: 1,
-    manipulator: 1,
-    silencer: 1,
-    accomplice: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    bodyguard: 1,
-    tracker: 1,
-    mayor: 1,
-    joker: 1,
-    survivor: 1,
-    crew_member: 5
-  },
-  18: {
-    assassin: 1,
-    manipulator: 1,
-    silencer: 1,
-    accomplice: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    bodyguard: 1,
-    tracker: 1,
-    psychic: 1,
-    mayor: 1,
-    joker: 1,
-    survivor: 1,
-    crew_member: 5
-  },
-  19: {
-    assassin: 1,
-    manipulator: 1,
-    silencer: 1,
-    accomplice: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    bodyguard: 1,
-    tracker: 1,
-    psychic: 1,
-    mayor: 1,
-    joker: 1,
-    survivor: 1,
-    crew_member: 6
-  },
-  20: {
-    assassin: 1,
-    manipulator: 1,
-    silencer: 1,
-    accomplice: 1,
-    detective: 1,
-    doctor: 1,
-    sheriff: 1,
-    bodyguard: 1,
-    tracker: 1,
-    psychic: 1,
-    mayor: 1,
-    joker: 1,
-    survivor: 1,
-    crew_member: 7
-  }
-};
-function getBalancedRoleCounts(playerCount) {
-  const clamped = Math.max(
-    SUPPORTED_MIN_PLAYERS,
-    Math.min(SUPPORTED_MAX_PLAYERS, Math.floor(playerCount))
-  );
-  return { ...BALANCED_ROLE_COMPOSITIONS[clamped] };
-}
-function createDefaultSettings(preset = 6, bounds) {
-  const minPlayers = Math.max(
-    SUPPORTED_MIN_PLAYERS,
-    Math.min(SUPPORTED_MAX_PLAYERS, Math.round(bounds?.minPlayers ?? SUPPORTED_MIN_PLAYERS))
-  );
-  const maxPlayers = Math.max(
-    minPlayers,
-    Math.min(SUPPORTED_MAX_PLAYERS, Math.round(bounds?.maxPlayers ?? SUPPORTED_MAX_PLAYERS))
-  );
-  const balanced = getBalancedRoleCounts(minPlayers);
-  const enabledRoles = Object.keys(balanced);
-  return {
-    gameMode: normalizeGameMode(bounds?.gameMode),
-    minPlayers,
-    maxPlayers,
-    preset,
-    enabledRoles,
-    roleCounts: balanced,
-    discussionDurationSec: 120,
-    votingDurationSec: 60,
-    nightActionDurationSec: 30,
-    morningDurationSec: 20,
-    executionDurationSec: 12,
-    roleRevealDurationSec: 18,
-    nightIntroDurationSec: 15,
-    narratorTextSpeed: "normal",
-    revealRoleOnElimination: true,
-    tieEliminatesNobody: true,
-    allowLateJoin: false,
-    imposterChatEnabled: true,
-    allowInstinctCards: true,
-    audioEnabled: true,
-    soundEffectsEnabled: true,
-    captionsEnabled: true
-  };
-}
-function validateRoleSetup(playerCount, roleCounts) {
-  const errors = [];
-  if (playerCount < SUPPORTED_MIN_PLAYERS || playerCount > SUPPORTED_MAX_PLAYERS) {
-    errors.push(`Player count must be between ${SUPPORTED_MIN_PLAYERS} and ${SUPPORTED_MAX_PLAYERS}.`);
-  }
-  let total = 0;
-  let imposters = 0;
-  let crew = 0;
-  let assassins = 0;
-  let investigative = 0;
-  for (const [roleId, countRaw] of Object.entries(roleCounts)) {
-    const count = countRaw ?? 0;
-    if (count < 0) {
-      errors.push(`Invalid negative count for ${roleId}.`);
-      continue;
-    }
-    if (count === 0) continue;
-    const def = ROLE_REGISTRY[roleId];
-    if (!def) {
-      errors.push(`Unknown role: ${roleId}.`);
-      continue;
-    }
-    if (roleId !== "crew_member" && count > 1) {
-      errors.push(`Unique role ${def.name} cannot appear more than once.`);
-    }
-    total += count;
-    if (def.faction === "imposter") imposters += count;
-    if (def.faction === "crew") crew += count;
-    if (roleId === "assassin") assassins += count;
-    if (roleId === "detective" || roleId === "sheriff" || roleId === "tracker" || roleId === "psychic") {
-      investigative += count;
-    }
-  }
-  if (imposters < 1) {
-    errors.push("At least 1 Imposter role is required.");
-  }
-  if (assassins < 1) {
-    errors.push("The Assassin role must be included.");
-  }
-  if (assassins > 1) {
-    errors.push("Only 1 Assassin may lead the Imposter faction.");
-  }
-  if (crew < 2) {
-    errors.push("At least 2 Crew roles are required.");
-  }
-  if (imposters >= crew) {
-    errors.push("Imposters cannot start equal to or outnumbering the Crew.");
-  }
-  if (total !== playerCount) {
-    errors.push(`Configured role slots (${total}) do not match player count (${playerCount}).`);
-  }
-  if (investigative > Math.max(2, Math.floor(playerCount / 4))) {
-    errors.push("Too many investigative roles may imbalance deduction.");
-  }
-  return { valid: errors.length === 0, errors };
-}
-function buildBalancedRolePool(playerCount, preferredCounts) {
-  const counts = preferredCounts ?? {};
-  const exact = Object.values(counts).reduce((sum, n) => sum + (n ?? 0), 0);
-  const chosen = exact === playerCount && validateRoleSetup(playerCount, counts).valid ? counts : getBalancedRoleCounts(playerCount);
-  const pool = [];
-  for (const [roleId, count] of Object.entries(chosen)) {
-    for (let i = 0; i < (count ?? 0); i++) {
-      pool.push(roleId);
-    }
-  }
-  return pool;
-}
-
 // game/engine/actionResolver.ts
 function resolveNight(params) {
   const { nightNumber, players, roles, actions, revealRoleOnElimination, now } = params;
@@ -6411,6 +7120,71 @@ var AfterHoursGameManager = class {
     const delta = this.movementManager.onPhaseTransition(room, now);
     this.emitMovement(room.id, delta);
   }
+  submitGhostTask(session, payload, now = Date.now()) {
+    const room = session.room;
+    if (session.isDisplayMode || !session.player) {
+      return { ok: false, status: 403, error: "Only eliminated participants can complete ghost tasks." };
+    }
+    const actor = this.movementManager.getActorState(room.id, session.player.id);
+    const res = submitGhostTaskAction(room, session.player, {
+      taskId: payload.taskId,
+      answer: payload.answer,
+      idempotencyKey: payload.idempotencyKey,
+      actorPosition: actor ? { x: actor.x, z: actor.z, zone: actor.zone } : null,
+      isDisplayMode: session.isDisplayMode,
+      now
+    });
+    if (!res.ok) return res;
+    if (res.newlyUnlockedClue) {
+      this.pushNarrator(room, {
+        id: this.nextId("nar"),
+        type: "system",
+        title: `The Forgotten Evidence \xB7 ${res.newlyUnlockedClue.title}`,
+        lines: [res.newlyUnlockedClue.text],
+        scene: room.phase === "MORNING_ANNOUNCEMENT" ? "morning_fog" : "voting_hall",
+        timestamp: now,
+        dayNumber: room.dayNumber,
+        phase: room.phase
+      });
+    }
+    if (!res.alreadyProcessed) {
+      this.emit(room);
+    }
+    return {
+      ok: true,
+      alreadyProcessed: res.alreadyProcessed,
+      completedUnits: res.completedUnits,
+      maxUnits: res.maxUnits,
+      clueUnlocked: Boolean(res.newlyUnlockedClue)
+    };
+  }
+  processGhostBots(room, now = Date.now()) {
+    if (room.settings.gameMode !== "3d" || room.pause.isPaused) return;
+    if (room.phase === "LOBBY" || room.phase === "GAME_OVER") return;
+    for (const p of room.players.values()) {
+      if (!p.isBot || p.isAlive) continue;
+      if (room.phase === "EXECUTION" && room.judgment?.exilePlayerId === p.id) continue;
+      const actor = this.movementManager.getActorState(room.id, p.id);
+      if (!actor || actor.zone !== "ghost_realm") continue;
+      const next = getNextBotGhostTask(room, p.id, now);
+      if (!next) continue;
+      this.movementManager.setGhostBotTargetWaypoint(room, p.id, next.waypointId, now);
+      if (now < next.task.minReadyAt || next.cooldownReadyAt > 0 && now < next.cooldownReadyAt) {
+        continue;
+      }
+      if (actor.nodeId === next.waypointId || actor.speed === 0) {
+        this.submitGhostTask(
+          { room, player: p, isDisplayMode: false },
+          {
+            taskId: next.task.taskId,
+            answer: next.task.solution,
+            idempotencyKey: `bot-gt-${next.task.taskId}`
+          },
+          now
+        );
+      }
+    }
+  }
   processMovement(room, now = Date.now()) {
     if (room.settings.gameMode !== "3d" || !this.roomsById.has(room.id)) return;
     if (room.pause.isPaused) {
@@ -6420,6 +7194,7 @@ var AfterHoursGameManager = class {
     this.lastMovementPhaseByRoom.set(room.id, room.phase);
     const delta = this.movementManager.tickRoom(room, now);
     this.emitMovement(room.id, delta);
+    this.processGhostBots(room, now);
   }
   cleanupRoom(roomId) {
     const room = this.roomsById.get(roomId);
@@ -6495,6 +7270,7 @@ var AfterHoursGameManager = class {
           ghostPlayerIds: Array.from(room.ghostEnteredPlayerIds)
         }
       } : {},
+      ...serializeGhostEvidenceState(room) ? { ghostEvidenceState: serializeGhostEvidenceState(room) } : {},
       isQaBotMatch: Boolean(room.hasBotParticipants),
       botLanguage: normalizeBotLanguage(room.botLanguage)
     };
@@ -6564,6 +7340,7 @@ var AfterHoursGameManager = class {
     const defaultSettings = createDefaultSettings();
     const rawSettings = { ...snapshot.settings ?? {} };
     delete rawSettings._ghost_realm_state;
+    delete rawSettings._ghost_evidence_state;
     delete rawSettings.qa_bots;
     delete rawSettings.qa_bot_match;
     delete rawSettings.qa_bot_language;
@@ -6653,7 +7430,8 @@ var AfterHoursGameManager = class {
       })(),
       hasBotParticipants: Boolean(snapshot.isQaBotMatch),
       botLanguage: normalizeBotLanguage(snapshot.botLanguage),
-      nightSkippedPromptIds
+      nightSkippedPromptIds,
+      ghostEvidence: snapshot.phase === "LOBBY" ? null : hydrateGhostEvidenceState(snapshot.ghostEvidenceState)
     };
   }
   /**
@@ -7636,6 +8414,7 @@ var AfterHoursGameManager = class {
     room.matchId = this.nextId("match");
     room.ghostEnteredMatchId = room.matchId;
     room.ghostEnteredPlayerIds = /* @__PURE__ */ new Set();
+    room.ghostEvidence = null;
     this.movementManager.resetMatchBedrooms(room.id, room.matchId);
     assertTransition(room.phase, "ROLE_ASSIGNMENT");
     room.phase = "ROLE_ASSIGNMENT";
@@ -7674,6 +8453,7 @@ var AfterHoursGameManager = class {
     room.matchId = this.nextId("match");
     room.ghostEnteredMatchId = room.matchId;
     room.ghostEnteredPlayerIds = /* @__PURE__ */ new Set();
+    room.ghostEvidence = null;
     this.movementManager.resetMatchBedrooms(room.id, room.matchId);
     this.clearBotSchedulesForRoom(room.id);
     for (const p of room.players.values()) {
@@ -7785,15 +8565,18 @@ var AfterHoursGameManager = class {
     room.pause = res.next;
     room.phaseDeadlineAt = res.restoredPhaseDeadlineAt;
     room.nightStepDeadlineAt = res.restoredNightStepDeadlineAt;
-    if (room.phase === "EXECUTION" && room.judgment && pausedAt !== null) {
+    if (pausedAt !== null) {
       const shiftMs = Math.max(0, now - pausedAt);
-      room.judgment = {
-        ...room.judgment,
-        resultsStartedAt: room.judgment.resultsStartedAt + shiftMs,
-        resultsEndsAt: room.judgment.resultsEndsAt + shiftMs,
-        exileStartsAt: room.judgment.exileStartsAt !== null ? room.judgment.exileStartsAt + shiftMs : null,
-        exileEndsAt: room.judgment.exileEndsAt !== null ? room.judgment.exileEndsAt + shiftMs : null
-      };
+      if (room.phase === "EXECUTION" && room.judgment) {
+        room.judgment = {
+          ...room.judgment,
+          resultsStartedAt: room.judgment.resultsStartedAt + shiftMs,
+          resultsEndsAt: room.judgment.resultsEndsAt + shiftMs,
+          exileStartsAt: room.judgment.exileStartsAt !== null ? room.judgment.exileStartsAt + shiftMs : null,
+          exileEndsAt: room.judgment.exileEndsAt !== null ? room.judgment.exileEndsAt + shiftMs : null
+        };
+      }
+      shiftGhostEvidenceTimersOnResume(room, shiftMs);
     }
     this.movementManager.onPauseChanged(room, now);
     if (room.phase === "NIGHT_ACTIONS") {
@@ -8841,6 +9624,20 @@ var AfterHoursGameManager = class {
     }
     room.lastNightSummaryClue = resolution.lastNightSummaryClue;
     room.nightSilenceIds = resolution.silencedPlayerIds;
+    const assassinKillTargets = currentNightActions.filter(
+      (a) => !a.skipped && !resolution.silencedPlayerIds.has(a.actorId) && a.actionType === "role_ability" && a.roleId === "assassin" && a.targetId !== null
+    );
+    const hadDoctorOrGuardSave = resolution.bodyguardInterceptedActorIds.size > 0 || room.dayNumber >= 2 && assassinKillTargets.some(
+      (a) => a.targetId !== null && !resolution.deaths.some((d) => d.playerId === a.targetId)
+    );
+    recordNightLedgerFacts(room, {
+      nightNumber: room.dayNumber,
+      hadSave: hadDoctorOrGuardSave,
+      hadSilence: resolution.silencedPlayerIds.size > 0,
+      hadDeception: resolution.manipulatedPlayerIds.size > 0,
+      hadMultiStrike: assassinKillTargets.length >= 2,
+      deathCount: resolution.deaths.length
+    });
     const nightDeadIds = /* @__PURE__ */ new Set();
     if (!room.ghostEnteredPlayerIds) room.ghostEnteredPlayerIds = /* @__PURE__ */ new Set();
     for (const d of resolution.deaths) {
@@ -8856,6 +9653,9 @@ var AfterHoursGameManager = class {
         target.revealedRole = rec.roleId;
         target.revealedFaction = ROLE_REGISTRY[rec.roleId].faction;
       }
+    }
+    for (const deadId of nightDeadIds) {
+      ensureGhostTasksAssigned(room, deadId, now);
     }
     if (nightDeadIds.size > 0) {
       const replacements = replaceFallenExecutionerTargets({
@@ -9090,6 +9890,7 @@ var AfterHoursGameManager = class {
     for (const p of room.players.values()) {
       if (!p.isAlive) {
         room.ghostEnteredPlayerIds.add(p.id);
+        ensureGhostTasksAssigned(room, p.id, now);
       }
     }
     room.lastVoteSummary = void 0;
@@ -9373,6 +10174,7 @@ var AfterHoursGameManager = class {
       settings: (() => {
         const clean = { ...room.settings };
         delete clean._ghost_realm_state;
+        delete clean._ghost_evidence_state;
         delete clean.qa_bots;
         delete clean.qa_bot_match;
         delete clean.qa_bot_language;
@@ -9391,6 +10193,7 @@ var AfterHoursGameManager = class {
       privateEvents: player && !isDisplayMode ? room.privateEvents.get(player.id) ?? [] : [],
       voteStatus,
       judgment: room.phase === "EXECUTION" && room.settings.gameMode === "3d" && room.judgment ? { ...room.judgment } : null,
+      forgottenEvidence: buildForgottenEvidenceClientDTO(room, player, isDisplayMode),
       allowedChatChannels,
       chat,
       victory: room.phase === "GAME_OVER" ? room.victory : null,
@@ -9467,11 +10270,15 @@ var SupabasePersistenceStore = class {
     delete persistedSettings.qa_bot_match;
     delete persistedSettings.qa_bot_language;
     delete persistedSettings._ghost_realm_state;
+    delete persistedSettings._ghost_evidence_state;
     if (snapshot.phase !== "LOBBY" && snapshot.ghostRealmState && snapshot.ghostRealmState.ghostPlayerIds.length > 0) {
       persistedSettings._ghost_realm_state = {
         matchId: snapshot.ghostRealmState.matchId,
         ghostPlayerIds: [...snapshot.ghostRealmState.ghostPlayerIds]
       };
+    }
+    if (snapshot.phase !== "LOBBY" && snapshot.ghostEvidenceState) {
+      persistedSettings._ghost_evidence_state = snapshot.ghostEvidenceState;
     }
     if (hasBots) {
       const qaBots = {};
@@ -9799,11 +10606,13 @@ var SupabasePersistenceStore = class {
         matchId: rawGhostState.matchId,
         ghostPlayerIds: rawGhostState.ghostPlayerIds.filter((id) => typeof id === "string" && id.trim().length > 0)
       } : void 0;
+      const rawGhostEvidence = rawSettings._ghost_evidence_state && typeof rawSettings._ghost_evidence_state === "object" ? rawSettings._ghost_evidence_state : void 0;
       const cleanSettings = { ...rawSettings };
       delete cleanSettings.qa_bots;
       delete cleanSettings.qa_bot_match;
       delete cleanSettings.qa_bot_language;
       delete cleanSettings._ghost_realm_state;
+      delete cleanSettings._ghost_evidence_state;
       cleanSettings.gameMode = normalizeGameMode(rawSettings.gameMode);
       const seenPlayerIds = /* @__PURE__ */ new Set();
       const players = [];
@@ -9966,7 +10775,8 @@ var SupabasePersistenceStore = class {
         idempotencyKeys: Array.isArray(sess.idempotency_keys) ? sess.idempotency_keys.map(String) : [],
         hostDisconnectedAt: toMs(sess.host_disconnected_at),
         pendingAdvanceAfterSubmitTimer: toMs(sess.pending_advance_after_submit_at),
-        ...ghostRealmState ? { ghostRealmState } : {}
+        ...ghostRealmState ? { ghostRealmState } : {},
+        ...rawGhostEvidence ? { ghostEvidenceState: rawGhostEvidence } : {}
       });
     }
     return snapshots;
@@ -10821,6 +11631,11 @@ var movementInputSchema = z.object({
   dx: z.number().finite().min(-1).max(1),
   dz: z.number().finite().min(-1).max(1)
 });
+var ghostTaskPayloadSchema = z.object({
+  taskId: z.string().min(1).max(128),
+  answer: z.array(z.number().int().min(0).max(10)).min(1).max(8),
+  idempotencyKey: z.string().max(128).optional()
+});
 var MOVEMENT_INPUT_MIN_INTERVAL_MS = 38;
 var clients = /* @__PURE__ */ new Set();
 function computeViewerMovementZoneKey(room, playerId, isDisplayMode) {
@@ -11382,6 +12197,28 @@ app.post("/api/game/vote", (req, res) => {
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });
+app.post("/api/game/ghost-task", (req, res) => {
+  const session = requireAuth(req, res);
+  if (!session) return;
+  if (!checkSessionRateLimit(
+    res,
+    rateLimits.gameAction,
+    `ghost:${session.player?.id ?? getClientIp(req)}`,
+    "Too many ghost task submissions. Please wait a moment."
+  )) {
+    return;
+  }
+  const parsed = ghostTaskPayloadSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Invalid ghost task payload." });
+  const result = manager.submitGhostTask(session, parsed.data);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.json({
+    ok: true,
+    alreadyProcessed: result.alreadyProcessed,
+    clueUnlocked: result.clueUnlocked,
+    state: manager.buildClientState(session.room, session.player, session.isDisplayMode)
+  });
+});
 app.post("/api/game/pause", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
@@ -11654,6 +12491,35 @@ wss.on("connection", (ws, req) => {
         });
         if (snap && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(snap));
+        }
+      } else if (msg.type === "ghost:task_submit") {
+        if (!activeClient || activeClient.isDisplayMode || !activeClient.playerId) {
+          ws.send(JSON.stringify({ type: "ghost:task_result", ok: false, error: "Unauthorized ghost task submission." }));
+          return;
+        }
+        const parsed = ghostTaskPayloadSchema.safeParse(msg);
+        if (!parsed.success) {
+          ws.send(JSON.stringify({ type: "ghost:task_result", ok: false, error: "Invalid ghost task payload." }));
+          return;
+        }
+        const room = manager.getRoomById(activeClient.roomId);
+        const player = room?.players.get(activeClient.playerId);
+        if (!room || !player || room.settings.gameMode !== "3d") {
+          ws.send(JSON.stringify({ type: "ghost:task_result", ok: false, error: "Ghost tasks unavailable." }));
+          return;
+        }
+        const result = manager.submitGhostTask({ room, player, isDisplayMode: false }, parsed.data);
+        if (!result.ok) {
+          ws.send(JSON.stringify({ type: "ghost:task_result", ok: false, status: result.status, error: result.error }));
+          return;
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: "ghost:task_result",
+            ok: true,
+            alreadyProcessed: result.alreadyProcessed,
+            clueUnlocked: result.clueUnlocked
+          }));
         }
       }
     } catch {

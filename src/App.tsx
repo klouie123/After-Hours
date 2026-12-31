@@ -922,6 +922,18 @@ function AfterHoursApp() {
                 {...matchProps}
                 registerMovementHandler={registerMovementHandler}
                 onSendMovementInput={sendMovementInput}
+                onSubmitGhostTask={async (taskId, answer) => {
+                  try {
+                    const res = await gameApi.submitGhostTask({ taskId, answer });
+                    if (res.state) applyAuthoritativeState(res.state);
+                    return { ok: Boolean(res.ok) };
+                  } catch (err) {
+                    return {
+                      ok: false,
+                      error: err instanceof Error ? err.message : 'Unable to complete shrine task.',
+                    };
+                  }
+                }}
               />
             </Suspense>
           </ErrorBoundary>

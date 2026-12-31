@@ -30,6 +30,11 @@ import {
   type ExileTimelineFrame,
   type MovementServerMessage,
 } from '../../shared/manorMovement.ts';
+import {
+  findNearbyGhostStation,
+  getGhostStationSpec,
+  type GhostStationId,
+} from '../../shared/ghostEvidence.ts';
 
 export interface ManorRendererLike {
   domElement: HTMLCanvasElement;
@@ -119,6 +124,7 @@ export function disposeSceneResources(scene: THREE.Scene): void {
 export class ManorEngine {
   private readonly container: HTMLElement;
   private readonly onStatusChange?: (info: ManorEngineStatusInfo) => void;
+  private readonly onNearbyGhostStationChange?: (stationId: GhostStationId | null) => void;
   private readonly deps: ManorEngineDependencies;
 
   public readonly scene: THREE.Scene;
@@ -146,6 +152,8 @@ export class ManorEngine {
   private activeExileFrame: ExileTimelineFrame | null = null;
   private frozenExileProgress: number | null = null;
   private activeExileEventId: string | null = null;
+  private readonly activeGhostStationIds = new Set<GhostStationId>();
+  private nearbyGhostStationId: GhostStationId | null = null;
 
   private frameId = 0;
   private softwareTimerId = 0;
@@ -166,11 +174,13 @@ export class ManorEngine {
     container: HTMLElement;
     initialInput: ManorSceneInput;
     onStatusChange?: (info: ManorEngineStatusInfo) => void;
+    onNearbyGhostStationChange?: (stationId: GhostStationId | null) => void;
     deps?: ManorEngineDependencies;
   }) {
     this.container = options.container;
     this.sceneInput = options.initialInput;
     this.onStatusChange = options.onStatusChange;
+    this.onNearbyGhostStationChange = options.onNearbyGhostStationChange;
     this.deps = options.deps ?? {};
 
     this.prefersReducedMotion = this.readReducedMotion();
@@ -235,6 +245,43 @@ export class ManorEngine {
     this.characters.triggerLocalSkillPulse(kind);
     if (this.statusInfo.status === 'ready') {
       this.renderFrame();
+    }
+  }
+
+  public setActiveGhostStationIds(ids: readonly string[] | undefined): void {
+    if (this.disposed) return;
+    this.activeGhostStationIds.clear();
+    if (ids) {
+      for (let i = 0; i < ids.length; i++) {
+        const spec = getGhostStationSpec(ids[i]);
+        if (spec) this.activeGhostStationIds.add(spec.stationId);
+      }
+    }
+    this.ghostRealm.updateShrines(
+      this.activeGhostStationIds,
+      this.elapsedSec,
+      this.prefersReducedMotion
+    );
+    this.syncNearbyGhostStation();
+  }
+
+  private syncNearbyGhostStation(): void {
+    if (!this.onNearbyGhostStationChange) return;
+    let nextId: GhostStationId | null = null;
+    if (
+      this.activeZone === 'ghost_realm' &&
+      !this.sceneInput.isDisplayMode &&
+      this.sceneInput.localPlayerId
+    ) {
+      const pos = this.characters.getAvatarPosition(this.sceneInput.localPlayerId);
+      if (pos) {
+        const station = findNearbyGhostStation(pos.x, pos.z);
+        nextId = station ? station.stationId : null;
+      }
+    }
+    if (nextId !== this.nearbyGhostStationId) {
+      this.nearbyGhostStationId = nextId;
+      this.onNearbyGhostStationChange(nextId);
     }
   }
 
@@ -406,6 +453,8 @@ export class ManorEngine {
     this.quality = this.computeQualityProfile(this.quality.isSoftwareGl);
     this.manor.setShadowsEnabled(this.quality.shadowsEnabled);
     this.foyer.setShadowsEnabled(this.quality.shadowsEnabled);
+    this.bedroom.setShadowsEnabled(this.quality.shadowsEnabled);
+    this.ghostRealm.setShadowsEnabled(this.quality.shadowsEnabled);
     this.characters.setShadowsEnabled(this.quality.shadowsEnabled);
 
     this.currentPixelRatio = Math.min(this.currentPixelRatio, this.quality.maxPixelRatio);
@@ -943,10 +992,18 @@ export class ManorEngine {
         this.bedroom.hearthLight.intensity = 1.45 + Math.sin(this.elapsedSec * 6.8 + 0.9) * 0.14;
       } else if (this.activeZone === 'ghost_realm') {
         this.ghostRealm.basinGlowLight.intensity = 1.9 + Math.sin(this.elapsedSec * 2.4) * 0.14;
+        this.ghostRealm.updateShrines(this.activeGhostStationIds, this.elapsedSec, false);
       }
       this.characters.animateMovement(dtSec, this.elapsedSec, false, false);
     } else if (this.prefersReducedMotion) {
+      if (this.activeZone === 'ghost_realm') {
+        this.ghostRealm.updateShrines(this.activeGhostStationIds, this.elapsedSec, true);
+      }
       this.characters.animateMovement(0, this.elapsedSec, false, true);
+    }
+
+    if (this.activeZone === 'ghost_realm' || this.nearbyGhostStationId !== null) {
+      this.syncNearbyGhostStation();
     }
 
     // Smoothly damp lighting toward active phase mood (snap immediately only under reduced motion)
