@@ -5,7 +5,7 @@ import crypto4 from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
 import { WebSocketServer, WebSocket } from "ws";
-import { z } from "zod";
+import { z as z2 } from "zod";
 import "dotenv/config";
 
 // server/gameManager.ts
@@ -279,8 +279,8 @@ function roundCoord(value) {
 function computeManorSeatRadius(playerCount) {
   return clamp(3.25 + Math.max(0, playerCount - 6) * 0.048, 3.25, 3.92);
 }
-function computeSeatYaw(x, z2) {
-  return Math.atan2(-x, -z2);
+function computeSeatYaw(x, z3) {
+  return Math.atan2(-x, -z3);
 }
 function computeDirectionYaw(dx, dz) {
   return Math.atan2(dx, dz);
@@ -300,13 +300,13 @@ function computeFoyerSpawnPosition(slotIndex, _playerCount) {
     yaw: roundCoord(slot.yaw)
   };
 }
-function isValidFoyerPosition(x, z2, radius = FOYER_ACTOR_RADIUS) {
-  if (!Number.isFinite(x) || !Number.isFinite(z2)) return false;
-  if (x < FOYER_WALKABLE_BOUNDS.minX || x > FOYER_WALKABLE_BOUNDS.maxX || z2 < FOYER_WALKABLE_BOUNDS.minZ || z2 > FOYER_WALKABLE_BOUNDS.maxZ) {
+function isValidFoyerPosition(x, z3, radius = FOYER_ACTOR_RADIUS) {
+  if (!Number.isFinite(x) || !Number.isFinite(z3)) return false;
+  if (x < FOYER_WALKABLE_BOUNDS.minX || x > FOYER_WALKABLE_BOUNDS.maxX || z3 < FOYER_WALKABLE_BOUNDS.minZ || z3 > FOYER_WALKABLE_BOUNDS.maxZ) {
     return false;
   }
   for (const obs of FOYER_OBSTACLES) {
-    if (x > obs.minX - radius && x < obs.maxX + radius && z2 > obs.minZ - radius && z2 < obs.maxZ + radius) {
+    if (x > obs.minX - radius && x < obs.maxX + radius && z3 > obs.minZ - radius && z3 < obs.maxZ + radius) {
       return false;
     }
   }
@@ -333,14 +333,14 @@ function connectBidirectional(nodes, aId, bId) {
   if (!a.neighbors.includes(bId)) a.neighbors.push(bId);
   if (!b.neighbors.includes(aId)) b.neighbors.push(aId);
 }
-function findNearestWaypointId(nodes, candidateIds, x, z2) {
+function findNearestWaypointId(nodes, candidateIds, x, z3) {
   let bestId = null;
   let bestDistSq = Infinity;
   for (const id of candidateIds) {
     const n = nodes[id];
     if (!n) continue;
     const dx = n.x - x;
-    const dz = n.z - z2;
+    const dz = n.z - z3;
     const dSq = dx * dx + dz * dz;
     if (dSq < bestDistSq) {
       bestDistSq = dSq;
@@ -402,14 +402,14 @@ function buildManorWaypointGraph(playerCount) {
   for (let j = 0; j < MANOR_PROMENADE_RING_COUNT; j++) {
     const theta = j / MANOR_PROMENADE_RING_COUNT * Math.PI * 2;
     const x = roundCoord(Math.sin(theta) * MANOR_PROMENADE_RING_RADIUS);
-    const z2 = roundCoord(Math.cos(theta) * MANOR_PROMENADE_RING_RADIUS);
+    const z3 = roundCoord(Math.cos(theta) * MANOR_PROMENADE_RING_RADIUS);
     const id = `ring_${j}`;
     nodes[id] = {
       id,
       kind: "ring",
       x,
-      z: z2,
-      yaw: roundCoord(computeSeatYaw(x, z2)),
+      z: z3,
+      yaw: roundCoord(computeSeatYaw(x, z3)),
       neighbors: []
     };
     ringNodeIds.push(id);
@@ -419,18 +419,18 @@ function buildManorWaypointGraph(playerCount) {
   }
   ALCOVE_ANGLES.forEach((theta, k) => {
     const x = roundCoord(Math.sin(theta) * MANOR_ALCOVE_RADIUS);
-    const z2 = roundCoord(Math.cos(theta) * MANOR_ALCOVE_RADIUS);
+    const z3 = roundCoord(Math.cos(theta) * MANOR_ALCOVE_RADIUS);
     const id = `alcove_${k}`;
     nodes[id] = {
       id,
       kind: "alcove",
       x,
-      z: z2,
-      yaw: roundCoord(computeSeatYaw(x, z2)),
+      z: z3,
+      yaw: roundCoord(computeSeatYaw(x, z3)),
       neighbors: []
     };
     alcoveNodeIds.push(id);
-    const nearestRing = findNearestWaypointId(nodes, ringNodeIds, x, z2);
+    const nearestRing = findNearestWaypointId(nodes, ringNodeIds, x, z3);
     if (nearestRing) connectBidirectional(nodes, id, nearestRing);
   });
   const slotTotal = Math.max(count, 6);
@@ -485,18 +485,18 @@ function buildManorWaypointGraph(playerCount) {
 function isValidWaypointId(graph, nodeId) {
   return typeof nodeId === "string" && Object.prototype.hasOwnProperty.call(graph.nodes, nodeId);
 }
-function isValidManorPosition(graph, x, z2, options) {
-  if (!Number.isFinite(x) || !Number.isFinite(z2)) return false;
+function isValidManorPosition(graph, x, z3, options) {
+  if (!Number.isFinite(x) || !Number.isFinite(z3)) return false;
   if (graph.zone === "foyer") {
-    return isValidFoyerPosition(x, z2);
+    return isValidFoyerPosition(x, z3);
   }
   if (graph.zone === "ghost_realm") {
-    return isValidGhostRealmPosition(x, z2);
+    return isValidGhostRealmPosition(x, z3);
   }
   if (isBedroomZone(graph.zone)) {
-    return isValidBedroomPosition(x, z2);
+    return isValidBedroomPosition(x, z3);
   }
-  const r = Math.hypot(x, z2);
+  const r = Math.hypot(x, z3);
   if (r > graph.outerWallRadius - 1.1) return false;
   if (r < graph.tableRadius + 0.12) return false;
   for (let i = 0; i < 8; i++) {
@@ -504,7 +504,7 @@ function isValidManorPosition(graph, x, z2, options) {
     const angle = i / 8 * Math.PI * 2;
     const px = Math.sin(angle) * graph.pillarRingRadius;
     const pz = Math.cos(angle) * graph.pillarRingRadius;
-    if (Math.hypot(x - px, z2 - pz) < MANOR_PILLAR_CLEARANCE_RADIUS) {
+    if (Math.hypot(x - px, z3 - pz) < MANOR_PILLAR_CLEARANCE_RADIUS) {
       return false;
     }
   }
@@ -514,7 +514,7 @@ function isValidManorPosition(graph, x, z2, options) {
     if (options?.allowSeatSlotIndex !== void 0 && seatNode.seatIndex === options.allowSeatSlotIndex) {
       continue;
     }
-    if (Math.hypot(x - seatNode.x, z2 - seatNode.z) < MANOR_SEAT_CLEARANCE_RADIUS) {
+    if (Math.hypot(x - seatNode.x, z3 - seatNode.z) < MANOR_SEAT_CLEARANCE_RADIUS) {
       return false;
     }
   }
@@ -630,13 +630,13 @@ function buildBedroomWaypointGraph() {
     alcoveNodeIds: []
   };
 }
-function isValidBedroomPosition(x, z2) {
-  if (!Number.isFinite(x) || !Number.isFinite(z2)) return false;
-  if (x < BEDROOM_WALKABLE_BOUNDS.minX || x > BEDROOM_WALKABLE_BOUNDS.maxX || z2 < BEDROOM_WALKABLE_BOUNDS.minZ || z2 > BEDROOM_WALKABLE_BOUNDS.maxZ) {
+function isValidBedroomPosition(x, z3) {
+  if (!Number.isFinite(x) || !Number.isFinite(z3)) return false;
+  if (x < BEDROOM_WALKABLE_BOUNDS.minX || x > BEDROOM_WALKABLE_BOUNDS.maxX || z3 < BEDROOM_WALKABLE_BOUNDS.minZ || z3 > BEDROOM_WALKABLE_BOUNDS.maxZ) {
     return false;
   }
   for (const obs of BEDROOM_OBSTACLES) {
-    if (x > obs.minX - BEDROOM_ACTOR_RADIUS && x < obs.maxX + BEDROOM_ACTOR_RADIUS && z2 > obs.minZ - BEDROOM_ACTOR_RADIUS && z2 < obs.maxZ + BEDROOM_ACTOR_RADIUS) {
+    if (x > obs.minX - BEDROOM_ACTOR_RADIUS && x < obs.maxX + BEDROOM_ACTOR_RADIUS && z3 > obs.minZ - BEDROOM_ACTOR_RADIUS && z3 < obs.maxZ + BEDROOM_ACTOR_RADIUS) {
       return false;
     }
   }
@@ -758,14 +758,14 @@ function evaluateExileTimeline(rawProgress, seatIndex, playerCount, councilGraph
   if (progress < 0.88) {
     const u = (progress - 0.42) / 0.46;
     const startZ = -4;
-    const z2 = roundCoord(startZ + (EXILE_DOOR_EXIT_Z - startZ) * u);
+    const z3 = roundCoord(startZ + (EXILE_DOOR_EXIT_Z - startZ) * u);
     return {
       progress,
       zone: "foyer",
       pose: "walking",
-      nodeId: z2 < -2 ? "foyer_passage" : z2 < 3 ? "foyer_center" : "foyer_entry",
+      nodeId: z3 < -2 ? "foyer_passage" : z3 < 3 ? "foyer_center" : "foyer_entry",
       x: 0,
-      z: z2,
+      z: z3,
       yaw: 0,
       speed: 2.8,
       passageDoorOpen: 1,
@@ -853,13 +853,13 @@ function buildGhostRealmWaypointGraph() {
     alcoveNodeIds: GHOST_REALM_WAYPOINTS.filter((n) => n.kind === "ghost_alcove").map((n) => n.id)
   };
 }
-function isValidGhostRealmPosition(x, z2, radius = GHOST_REALM_ACTOR_RADIUS) {
-  if (!Number.isFinite(x) || !Number.isFinite(z2)) return false;
-  if (x < GHOST_REALM_WALKABLE_BOUNDS.minX || x > GHOST_REALM_WALKABLE_BOUNDS.maxX || z2 < GHOST_REALM_WALKABLE_BOUNDS.minZ || z2 > GHOST_REALM_WALKABLE_BOUNDS.maxZ) {
+function isValidGhostRealmPosition(x, z3, radius = GHOST_REALM_ACTOR_RADIUS) {
+  if (!Number.isFinite(x) || !Number.isFinite(z3)) return false;
+  if (x < GHOST_REALM_WALKABLE_BOUNDS.minX || x > GHOST_REALM_WALKABLE_BOUNDS.maxX || z3 < GHOST_REALM_WALKABLE_BOUNDS.minZ || z3 > GHOST_REALM_WALKABLE_BOUNDS.maxZ) {
     return false;
   }
   for (const obs of GHOST_REALM_OBSTACLES) {
-    if (x > obs.minX - radius && x < obs.maxX + radius && z2 > obs.minZ - radius && z2 < obs.maxZ + radius) {
+    if (x > obs.minX - radius && x < obs.maxX + radius && z3 > obs.minZ - radius && z3 < obs.maxZ + radius) {
       return false;
     }
   }
@@ -2459,6 +2459,167 @@ var MovementManager = class {
   }
 };
 
+// server/ghostEvidenceManager.ts
+import { z } from "zod";
+
+// server/rateLimiter.ts
+var FixedWindowRateLimiter = class {
+  constructor(options) {
+    this.buckets = /* @__PURE__ */ new Map();
+    this.cleanupTimer = null;
+    this.windowMs = Math.max(100, options.windowMs);
+    this.max = Math.max(1, options.max);
+    this.maxEntries = Math.max(100, options.maxEntries ?? 1e4);
+    this.nowFn = options.nowFn ?? (() => Date.now());
+    const cleanupIntervalMs = options.cleanupIntervalMs ?? 6e4;
+    if (cleanupIntervalMs > 0) {
+      this.cleanupTimer = setInterval(() => this.pruneExpired(), cleanupIntervalMs);
+      this.cleanupTimer.unref?.();
+    }
+  }
+  check(key) {
+    const now = this.nowFn();
+    const safeKey = key || "unknown";
+    const existing = this.buckets.get(safeKey);
+    if (!existing || now >= existing.resetAt) {
+      if (!existing && this.buckets.size >= this.maxEntries) {
+        this.pruneExpired(now);
+        if (this.buckets.size >= this.maxEntries) {
+          const oldestKey = this.buckets.keys().next().value;
+          if (oldestKey !== void 0) {
+            this.buckets.delete(oldestKey);
+          }
+        }
+      }
+      const resetAt = now + this.windowMs;
+      this.buckets.set(safeKey, { count: 1, resetAt });
+      return {
+        allowed: true,
+        remaining: Math.max(0, this.max - 1),
+        retryAfterSec: 0,
+        resetAt
+      };
+    }
+    if (existing.count >= this.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1e3));
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSec,
+        resetAt: existing.resetAt
+      };
+    }
+    existing.count += 1;
+    this.buckets.delete(safeKey);
+    this.buckets.set(safeKey, existing);
+    return {
+      allowed: true,
+      remaining: Math.max(0, this.max - existing.count),
+      retryAfterSec: 0,
+      resetAt: existing.resetAt
+    };
+  }
+  pruneExpired(now = this.nowFn()) {
+    for (const [k, entry] of this.buckets.entries()) {
+      if (now >= entry.resetAt) {
+        this.buckets.delete(k);
+      }
+    }
+  }
+  deleteByPrefix(prefix) {
+    if (!prefix) return 0;
+    let deleted = 0;
+    for (const k of this.buckets.keys()) {
+      if (k.startsWith(prefix)) {
+        this.buckets.delete(k);
+        deleted += 1;
+      }
+    }
+    return deleted;
+  }
+  size() {
+    return this.buckets.size;
+  }
+  dispose() {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+    this.buckets.clear();
+  }
+};
+function getClientIp(req) {
+  const ip = typeof req.ip === "string" && req.ip.trim() ? req.ip.trim() : "";
+  if (ip) return ip;
+  const remote = req.socket?.remoteAddress;
+  return typeof remote === "string" && remote.trim() ? remote.trim() : "unknown";
+}
+function createRateLimitMiddleware(params) {
+  const message = params.message ?? "Too many requests. Please slow down and try again.";
+  return (req, res, next) => {
+    const result = params.limiter.check(params.keyFn(req));
+    res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+    if (!result.allowed) {
+      res.setHeader("Retry-After", String(result.retryAfterSec));
+      res.status(429).json({
+        error: message,
+        retryAfterSec: result.retryAfterSec
+      });
+      return;
+    }
+    next();
+  };
+}
+var GHOST_TASK_RATE_LIMIT_MESSAGE = "Too many ghost task submissions. Please wait a moment.";
+function buildGhostTaskRateLimitKey(roomId, playerId) {
+  return `ghost:${roomId}:${playerId}`;
+}
+function createDefaultRateLimitSuite() {
+  const roomCreate = new FixedWindowRateLimiter({ windowMs: 15 * 6e4, max: 20 });
+  const roomJoin = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 60 });
+  const roomDisplay = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 30 });
+  const roomLeave = new FixedWindowRateLimiter({ windowMs: 6e4, max: 30 });
+  const reconnect = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 120 });
+  const chatPerPlayer = new FixedWindowRateLimiter({ windowMs: 1e4, max: 10 });
+  const chatPerRoom = new FixedWindowRateLimiter({ windowMs: 1e4, max: 80 });
+  const gameAction = new FixedWindowRateLimiter({ windowMs: 1e4, max: 20 });
+  const gameVote = new FixedWindowRateLimiter({ windowMs: 1e4, max: 20 });
+  const gameMutation = new FixedWindowRateLimiter({ windowMs: 3e4, max: 30 });
+  const gameState = new FixedWindowRateLimiter({ windowMs: 6e4, max: 120 });
+  const ghostTask = new FixedWindowRateLimiter({ windowMs: 1e4, max: 8 });
+  const archive = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 30 });
+  return {
+    roomCreate,
+    roomJoin,
+    roomDisplay,
+    roomLeave,
+    reconnect,
+    chatPerPlayer,
+    chatPerRoom,
+    gameAction,
+    gameVote,
+    gameMutation,
+    gameState,
+    ghostTask,
+    archive,
+    disposeAll: () => {
+      roomCreate.dispose();
+      roomJoin.dispose();
+      roomDisplay.dispose();
+      roomLeave.dispose();
+      reconnect.dispose();
+      chatPerPlayer.dispose();
+      chatPerRoom.dispose();
+      gameAction.dispose();
+      gameVote.dispose();
+      gameMutation.dispose();
+      gameState.dispose();
+      ghostTask.dispose();
+      archive.dispose();
+    }
+  };
+}
+
 // shared/ghostEvidence.ts
 var GHOST_EVIDENCE_STATIONS = [
   {
@@ -2540,10 +2701,10 @@ function computeEvidenceQuota(initialPlayerCount) {
   const perGhostCap = Math.max(4, Math.min(8, Math.ceil(milestoneUnitSize * 1)));
   return { milestoneUnitSize, maxUnits, perGhostCap, maxClues };
 }
-function isWithinGhostStationRange(stationId, x, z2, padding = 0) {
+function isWithinGhostStationRange(stationId, x, z3, padding = 0) {
   const spec = GHOST_STATION_BY_ID[stationId];
-  if (!spec || !Number.isFinite(x) || !Number.isFinite(z2)) return false;
-  return Math.hypot(x - spec.anchorX, z2 - spec.anchorZ) <= spec.interactionRadius + padding;
+  if (!spec || !Number.isFinite(x) || !Number.isFinite(z3)) return false;
+  return Math.hypot(x - spec.anchorX, z3 - spec.anchorZ) <= spec.interactionRadius + padding;
 }
 function hashEvidenceSeed(input) {
   let h = 2166136261;
@@ -3565,9 +3726,10 @@ function synthesizeTruthfulClue(room, state, tier, now) {
     title: "Echo of the Manor Log",
     text: `So far, ${nightFalls} fell after dusk, ${voteFalls} by council verdict, and ${sacrificeFalls} through sacrifice.`
   });
+  const aliveCount = Array.from(room.players.values()).filter((p) => p.isAlive).length;
   candidates.push({
     title: "Living Assembly Census",
-    text: `${Array.from(room.players.values()).filter((p) => p.isAlive).length} living guests remain seated within the Council Chamber.`
+    text: `${aliveCount} living ${aliveCount === 1 ? "guest remains" : "guests remain"} in the manor.`
   });
   const chosen = candidates.find((c) => !usedTexts.has(c.text)) ?? candidates[candidates.length - 1];
   return {
@@ -3841,6 +4003,65 @@ function hydrateGhostEvidenceState(raw) {
       anyMultiStrikeNight: Boolean(raw.ledgerFacts?.anyMultiStrikeNight),
       peacefulNightNumbers: Array.isArray(raw.ledgerFacts?.peacefulNightNumbers) ? raw.ledgerFacts.peacefulNightNumbers.map(Number).filter(Number.isFinite) : []
     }
+  };
+}
+var ghostTaskPayloadSchema = z.object({
+  taskId: z.string().min(1).max(128),
+  answer: z.array(z.number().int().min(0).max(10)).min(1).max(8),
+  idempotencyKey: z.string().max(128).optional()
+});
+function processGhostTaskWsSubmission(params) {
+  const { client, rawMessage, limiter, resolveRoomAndPlayer, submitGhostTask } = params;
+  if (!client || client.isDisplayMode || !client.playerId || !client.roomId) {
+    return {
+      type: "ghost:task_result",
+      ok: false,
+      status: 401,
+      error: "Unauthorized ghost task submission."
+    };
+  }
+  const rateResult = limiter.check(buildGhostTaskRateLimitKey(client.roomId, client.playerId));
+  if (!rateResult.allowed) {
+    return {
+      type: "ghost:task_result",
+      ok: false,
+      status: 429,
+      error: GHOST_TASK_RATE_LIMIT_MESSAGE,
+      retryAfterSec: rateResult.retryAfterSec
+    };
+  }
+  const parsed = ghostTaskPayloadSchema.safeParse(rawMessage);
+  if (!parsed.success) {
+    return {
+      type: "ghost:task_result",
+      ok: false,
+      status: 400,
+      error: "Invalid ghost task payload."
+    };
+  }
+  const resolved = resolveRoomAndPlayer(client.roomId, client.playerId);
+  if (!resolved || resolved.room.settings.gameMode !== "3d") {
+    return {
+      type: "ghost:task_result",
+      ok: false,
+      status: 404,
+      error: "Ghost tasks unavailable."
+    };
+  }
+  const result = submitGhostTask(resolved.room, resolved.player, parsed.data);
+  if (!result.ok) {
+    return {
+      type: "ghost:task_result",
+      ok: false,
+      status: result.status,
+      error: result.error
+    };
+  }
+  return {
+    type: "ghost:task_result",
+    ok: true,
+    alreadyProcessed: result.alreadyProcessed,
+    clueUnlocked: result.clueUnlocked
   };
 }
 
@@ -11141,146 +11362,6 @@ var InMemoryPersistenceStore = class {
   }
 };
 
-// server/rateLimiter.ts
-var FixedWindowRateLimiter = class {
-  constructor(options) {
-    this.buckets = /* @__PURE__ */ new Map();
-    this.cleanupTimer = null;
-    this.windowMs = Math.max(100, options.windowMs);
-    this.max = Math.max(1, options.max);
-    this.maxEntries = Math.max(100, options.maxEntries ?? 1e4);
-    this.nowFn = options.nowFn ?? (() => Date.now());
-    const cleanupIntervalMs = options.cleanupIntervalMs ?? 6e4;
-    if (cleanupIntervalMs > 0) {
-      this.cleanupTimer = setInterval(() => this.pruneExpired(), cleanupIntervalMs);
-      this.cleanupTimer.unref?.();
-    }
-  }
-  check(key) {
-    const now = this.nowFn();
-    const safeKey = key || "unknown";
-    const existing = this.buckets.get(safeKey);
-    if (!existing || now >= existing.resetAt) {
-      if (!existing && this.buckets.size >= this.maxEntries) {
-        this.pruneExpired(now);
-        if (this.buckets.size >= this.maxEntries) {
-          const oldestKey = this.buckets.keys().next().value;
-          if (oldestKey !== void 0) {
-            this.buckets.delete(oldestKey);
-          }
-        }
-      }
-      const resetAt = now + this.windowMs;
-      this.buckets.set(safeKey, { count: 1, resetAt });
-      return {
-        allowed: true,
-        remaining: Math.max(0, this.max - 1),
-        retryAfterSec: 0,
-        resetAt
-      };
-    }
-    if (existing.count >= this.max) {
-      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1e3));
-      return {
-        allowed: false,
-        remaining: 0,
-        retryAfterSec,
-        resetAt: existing.resetAt
-      };
-    }
-    existing.count += 1;
-    this.buckets.delete(safeKey);
-    this.buckets.set(safeKey, existing);
-    return {
-      allowed: true,
-      remaining: Math.max(0, this.max - existing.count),
-      retryAfterSec: 0,
-      resetAt: existing.resetAt
-    };
-  }
-  pruneExpired(now = this.nowFn()) {
-    for (const [k, entry] of this.buckets.entries()) {
-      if (now >= entry.resetAt) {
-        this.buckets.delete(k);
-      }
-    }
-  }
-  size() {
-    return this.buckets.size;
-  }
-  dispose() {
-    if (this.cleanupTimer) {
-      clearInterval(this.cleanupTimer);
-      this.cleanupTimer = null;
-    }
-    this.buckets.clear();
-  }
-};
-function getClientIp(req) {
-  const ip = typeof req.ip === "string" && req.ip.trim() ? req.ip.trim() : "";
-  if (ip) return ip;
-  const remote = req.socket?.remoteAddress;
-  return typeof remote === "string" && remote.trim() ? remote.trim() : "unknown";
-}
-function createRateLimitMiddleware(params) {
-  const message = params.message ?? "Too many requests. Please slow down and try again.";
-  return (req, res, next) => {
-    const result = params.limiter.check(params.keyFn(req));
-    res.setHeader("X-RateLimit-Remaining", String(result.remaining));
-    if (!result.allowed) {
-      res.setHeader("Retry-After", String(result.retryAfterSec));
-      res.status(429).json({
-        error: message,
-        retryAfterSec: result.retryAfterSec
-      });
-      return;
-    }
-    next();
-  };
-}
-function createDefaultRateLimitSuite() {
-  const roomCreate = new FixedWindowRateLimiter({ windowMs: 15 * 6e4, max: 20 });
-  const roomJoin = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 60 });
-  const roomDisplay = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 30 });
-  const roomLeave = new FixedWindowRateLimiter({ windowMs: 6e4, max: 30 });
-  const reconnect = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 120 });
-  const chatPerPlayer = new FixedWindowRateLimiter({ windowMs: 1e4, max: 10 });
-  const chatPerRoom = new FixedWindowRateLimiter({ windowMs: 1e4, max: 80 });
-  const gameAction = new FixedWindowRateLimiter({ windowMs: 1e4, max: 20 });
-  const gameVote = new FixedWindowRateLimiter({ windowMs: 1e4, max: 20 });
-  const gameMutation = new FixedWindowRateLimiter({ windowMs: 3e4, max: 30 });
-  const gameState = new FixedWindowRateLimiter({ windowMs: 6e4, max: 120 });
-  const archive = new FixedWindowRateLimiter({ windowMs: 5 * 6e4, max: 30 });
-  return {
-    roomCreate,
-    roomJoin,
-    roomDisplay,
-    roomLeave,
-    reconnect,
-    chatPerPlayer,
-    chatPerRoom,
-    gameAction,
-    gameVote,
-    gameMutation,
-    gameState,
-    archive,
-    disposeAll: () => {
-      roomCreate.dispose();
-      roomJoin.dispose();
-      roomDisplay.dispose();
-      roomLeave.dispose();
-      reconnect.dispose();
-      chatPerPlayer.dispose();
-      chatPerRoom.dispose();
-      gameAction.dispose();
-      gameVote.dispose();
-      gameMutation.dispose();
-      gameState.dispose();
-      archive.dispose();
-    }
-  };
-}
-
 // server.ts
 var PORT = Number(process.env.PORT ?? 3e3);
 var IS_PROD = process.env.NODE_ENV === "production";
@@ -11517,19 +11598,19 @@ var AVATARS = [
   "spectacles",
   "seal"
 ];
-var createRoomSchema = z.object({
-  hostName: z.string().trim().min(1).max(24),
-  hostAvatar: z.enum(AVATARS).default("lantern"),
-  minPlayers: z.number().int().min(6).max(20).optional(),
-  maxPlayers: z.number().int().min(6).max(20).optional(),
-  gameMode: z.enum(["2d", "3d"]).optional().default("2d"),
-  preset: z.union([
-    z.literal(6),
-    z.literal(8),
-    z.literal(10),
-    z.literal(12),
-    z.literal(15),
-    z.literal(20)
+var createRoomSchema = z2.object({
+  hostName: z2.string().trim().min(1).max(24),
+  hostAvatar: z2.enum(AVATARS).default("lantern"),
+  minPlayers: z2.number().int().min(6).max(20).optional(),
+  maxPlayers: z2.number().int().min(6).max(20).optional(),
+  gameMode: z2.enum(["2d", "3d"]).optional().default("2d"),
+  preset: z2.union([
+    z2.literal(6),
+    z2.literal(8),
+    z2.literal(10),
+    z2.literal(12),
+    z2.literal(15),
+    z2.literal(20)
   ]).optional()
 }).refine(
   (data) => {
@@ -11539,42 +11620,42 @@ var createRoomSchema = z.object({
   },
   { message: "Minimum players cannot exceed maximum players." }
 );
-var updateSettingsSchema = z.object({
-  preset: z.union([
-    z.literal(6),
-    z.literal(8),
-    z.literal(10),
-    z.literal(12),
-    z.literal(15),
-    z.literal(20)
+var updateSettingsSchema = z2.object({
+  preset: z2.union([
+    z2.literal(6),
+    z2.literal(8),
+    z2.literal(10),
+    z2.literal(12),
+    z2.literal(15),
+    z2.literal(20)
   ]).optional(),
-  minPlayers: z.number().optional(),
-  maxPlayers: z.number().optional(),
-  discussionDurationSec: z.number().optional(),
-  votingDurationSec: z.number().optional(),
-  nightActionDurationSec: z.number().optional(),
-  morningDurationSec: z.number().optional(),
-  executionDurationSec: z.number().optional(),
-  roleRevealDurationSec: z.number().optional(),
-  nightIntroDurationSec: z.number().optional(),
-  narratorTextSpeed: z.enum(["slow", "normal", "instant"]).optional(),
-  revealRoleOnElimination: z.boolean().optional(),
-  tieEliminatesNobody: z.boolean().optional(),
-  imposterChatEnabled: z.boolean().optional(),
-  allowInstinctCards: z.boolean().optional(),
-  audioEnabled: z.boolean().optional(),
-  soundEffectsEnabled: z.boolean().optional(),
-  captionsEnabled: z.boolean().optional()
+  minPlayers: z2.number().optional(),
+  maxPlayers: z2.number().optional(),
+  discussionDurationSec: z2.number().optional(),
+  votingDurationSec: z2.number().optional(),
+  nightActionDurationSec: z2.number().optional(),
+  morningDurationSec: z2.number().optional(),
+  executionDurationSec: z2.number().optional(),
+  roleRevealDurationSec: z2.number().optional(),
+  nightIntroDurationSec: z2.number().optional(),
+  narratorTextSpeed: z2.enum(["slow", "normal", "instant"]).optional(),
+  revealRoleOnElimination: z2.boolean().optional(),
+  tieEliminatesNobody: z2.boolean().optional(),
+  imposterChatEnabled: z2.boolean().optional(),
+  allowInstinctCards: z2.boolean().optional(),
+  audioEnabled: z2.boolean().optional(),
+  soundEffectsEnabled: z2.boolean().optional(),
+  captionsEnabled: z2.boolean().optional()
 }).strip();
-var joinRoomSchema = z.object({
-  roomCode: z.string().trim().min(4).max(10),
-  name: z.string().trim().min(1).max(24),
-  avatar: z.enum(AVATARS).default("mask")
+var joinRoomSchema = z2.object({
+  roomCode: z2.string().trim().min(4).max(10),
+  name: z2.string().trim().min(1).max(24),
+  avatar: z2.enum(AVATARS).default("mask")
 });
-var archiveSaveSchema = z.object({
-  roomCode: z.string().trim().min(4).max(8).regex(/^[A-Za-z0-9]+$/),
-  displayName: z.string().trim().min(1).max(24).optional(),
-  preferredAvatar: z.enum(AVATARS).default("lantern")
+var archiveSaveSchema = z2.object({
+  roomCode: z2.string().trim().min(4).max(8).regex(/^[A-Za-z0-9]+$/),
+  displayName: z2.string().trim().min(1).max(24).optional(),
+  preferredAvatar: z2.enum(AVATARS).default("lantern")
 }).strip();
 async function resolveVerifiedCompletedMatch(roomCode, playerToken) {
   const normalizedCode = roomCode.trim().toUpperCase();
@@ -11625,16 +11706,11 @@ async function resolveVerifiedCompletedMatch(roomCode, playerToken) {
     match: persisted.match
   };
 }
-var movementInputSchema = z.object({
-  type: z.literal("movement:input"),
-  seq: z.number().int().min(0).max(1e9),
-  dx: z.number().finite().min(-1).max(1),
-  dz: z.number().finite().min(-1).max(1)
-});
-var ghostTaskPayloadSchema = z.object({
-  taskId: z.string().min(1).max(128),
-  answer: z.array(z.number().int().min(0).max(10)).min(1).max(8),
-  idempotencyKey: z.string().max(128).optional()
+var movementInputSchema = z2.object({
+  type: z2.literal("movement:input"),
+  seq: z2.number().int().min(0).max(1e9),
+  dx: z2.number().finite().min(-1).max(1),
+  dz: z2.number().finite().min(-1).max(1)
 });
 var MOVEMENT_INPUT_MIN_INTERVAL_MS = 38;
 var clients = /* @__PURE__ */ new Set();
@@ -11873,7 +11949,7 @@ app.post("/api/rooms/display", rlRoomDisplay, (req, res) => {
   if (!isOriginAllowed(req)) {
     return res.status(403).json({ error: "Cross-origin request rejected." });
   }
-  const schema = z.object({ roomCode: z.string().trim().min(4).max(10) });
+  const schema = z2.object({ roomCode: z2.string().trim().min(4).max(10) });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "Enter a valid room code." });
@@ -11922,7 +11998,7 @@ app.post("/api/rooms/ready", (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({ ready: z.boolean() }).safeParse(req.body);
+  const parsed = z2.object({ ready: z2.boolean() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid ready flag." });
   const result = manager.setReady(session, parsed.data.ready);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
@@ -11958,15 +12034,15 @@ app.post("/api/rooms/transfer-host", (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({ targetPlayerId: z.string().min(1).max(128) }).safeParse(req.body);
+  const parsed = z2.object({ targetPlayerId: z2.string().min(1).max(128) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid target player." });
   const result = manager.transferHost(session, parsed.data.targetPlayerId);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ state: manager.buildClientState(session.room, session.player, session.isDisplayMode) });
 });
-var botProfileSchema = z.enum(["random", "defensive", "aggressive"]);
-var botDifficultySchema = z.enum(["EASY", "NORMAL", "HARD"]);
-var botPersonalitySchema = z.enum([
+var botProfileSchema = z2.enum(["random", "defensive", "aggressive"]);
+var botDifficultySchema = z2.enum(["EASY", "NORMAL", "HARD"]);
+var botPersonalitySchema = z2.enum([
   "QUIET",
   "TALKATIVE",
   "SUSPICIOUS",
@@ -11976,7 +12052,7 @@ var botPersonalitySchema = z.enum([
   "FRIENDLY",
   "UNPREDICTABLE"
 ]);
-var botLanguageSchema = z.enum(["ENGLISH", "FILIPINO"]);
+var botLanguageSchema = z2.enum(["ENGLISH", "FILIPINO"]);
 app.post("/api/rooms/bots/add", async (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
@@ -11991,11 +12067,11 @@ app.post("/api/rooms/bots/add", async (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({
+  const parsed = z2.object({
     profile: botProfileSchema.optional(),
     difficulty: botDifficultySchema.optional(),
     personality: botPersonalitySchema.optional(),
-    count: z.number().int().min(1).max(20).optional()
+    count: z2.number().int().min(1).max(20).optional()
   }).safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: "Invalid bot request." });
   const result = await manager.addBots(session, parsed.data);
@@ -12019,7 +12095,7 @@ app.post("/api/rooms/bots/fill", async (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({
+  const parsed = z2.object({
     profile: botProfileSchema.optional(),
     difficulty: botDifficultySchema.optional(),
     personality: botPersonalitySchema.optional()
@@ -12046,8 +12122,8 @@ app.post("/api/rooms/bots/update", async (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({
-    playerId: z.string().min(1).max(128),
+  const parsed = z2.object({
+    playerId: z2.string().min(1).max(128),
     profile: botProfileSchema.optional(),
     difficulty: botDifficultySchema.optional(),
     personality: botPersonalitySchema.optional()
@@ -12078,7 +12154,7 @@ app.post("/api/rooms/bots/language", async (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({ language: botLanguageSchema }).safeParse(req.body ?? {});
+  const parsed = z2.object({ language: botLanguageSchema }).safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: "Invalid bot language preference." });
   const result = await manager.updateBotLanguage(session, parsed.data.language);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
@@ -12098,7 +12174,7 @@ app.post("/api/rooms/bots/remove", async (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({ playerId: z.string().min(1).max(128) }).safeParse(req.body ?? {});
+  const parsed = z2.object({ playerId: z2.string().min(1).max(128) }).safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: "Invalid bot removal request." });
   const result = await manager.removeBot(session, parsed.data.playerId);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
@@ -12167,12 +12243,12 @@ app.post("/api/game/action", (req, res) => {
   )) {
     return;
   }
-  const schema = z.object({
-    promptId: z.string().min(1).max(128),
-    targetId: z.string().min(1).max(128).nullable(),
-    message: z.string().max(180).optional(),
-    skip: z.boolean().optional(),
-    idempotencyKey: z.string().max(128).optional()
+  const schema = z2.object({
+    promptId: z2.string().min(1).max(128),
+    targetId: z2.string().min(1).max(128).nullable(),
+    message: z2.string().max(180).optional(),
+    skip: z2.boolean().optional(),
+    idempotencyKey: z2.string().max(128).optional()
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid action payload." });
@@ -12191,7 +12267,7 @@ app.post("/api/game/vote", (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({ targetId: z.string().min(1).max(128).nullable() }).safeParse(req.body);
+  const parsed = z2.object({ targetId: z2.string().min(1).max(128).nullable() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid vote payload." });
   const result = manager.submitVote(session, parsed.data.targetId);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
@@ -12200,11 +12276,12 @@ app.post("/api/game/vote", (req, res) => {
 app.post("/api/game/ghost-task", (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  const ghostRateKey = session.player ? buildGhostTaskRateLimitKey(session.room.id, session.player.id) : `ghost:ip:${getClientIp(req)}`;
   if (!checkSessionRateLimit(
     res,
-    rateLimits.gameAction,
-    `ghost:${session.player?.id ?? getClientIp(req)}`,
-    "Too many ghost task submissions. Please wait a moment."
+    rateLimits.ghostTask,
+    ghostRateKey,
+    GHOST_TASK_RATE_LIMIT_MESSAGE
   )) {
     return;
   }
@@ -12230,9 +12307,9 @@ app.post("/api/game/pause", (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({
-    expectedPauseVersion: z.number().int().min(0).optional(),
-    idempotencyKey: z.string().max(128).optional()
+  const parsed = z2.object({
+    expectedPauseVersion: z2.number().int().min(0).optional(),
+    idempotencyKey: z2.string().max(128).optional()
   }).safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: "Invalid pause payload." });
   const result = manager.pauseGame(session, parsed.data);
@@ -12250,9 +12327,9 @@ app.post("/api/game/resume", (req, res) => {
   )) {
     return;
   }
-  const parsed = z.object({
-    expectedPauseVersion: z.number().int().min(0).optional(),
-    idempotencyKey: z.string().max(128).optional()
+  const parsed = z2.object({
+    expectedPauseVersion: z2.number().int().min(0).optional(),
+    idempotencyKey: z2.string().max(128).optional()
   }).safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: "Invalid resume payload." });
   const result = manager.resumeGame(session, parsed.data);
@@ -12309,9 +12386,9 @@ app.post("/api/chat/send", (req, res) => {
   )) {
     return;
   }
-  const schema = z.object({
-    channel: z.enum(["lobby", "public", "imposter", "ghost"]),
-    body: z.string().trim().min(1).max(400)
+  const schema = z2.object({
+    channel: z2.enum(["lobby", "public", "imposter", "ghost"]),
+    body: z2.string().trim().min(1).max(400)
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Please enter a valid message." });
@@ -12493,33 +12570,20 @@ wss.on("connection", (ws, req) => {
           ws.send(JSON.stringify(snap));
         }
       } else if (msg.type === "ghost:task_submit") {
-        if (!activeClient || activeClient.isDisplayMode || !activeClient.playerId) {
-          ws.send(JSON.stringify({ type: "ghost:task_result", ok: false, error: "Unauthorized ghost task submission." }));
-          return;
-        }
-        const parsed = ghostTaskPayloadSchema.safeParse(msg);
-        if (!parsed.success) {
-          ws.send(JSON.stringify({ type: "ghost:task_result", ok: false, error: "Invalid ghost task payload." }));
-          return;
-        }
-        const room = manager.getRoomById(activeClient.roomId);
-        const player = room?.players.get(activeClient.playerId);
-        if (!room || !player || room.settings.gameMode !== "3d") {
-          ws.send(JSON.stringify({ type: "ghost:task_result", ok: false, error: "Ghost tasks unavailable." }));
-          return;
-        }
-        const result = manager.submitGhostTask({ room, player, isDisplayMode: false }, parsed.data);
-        if (!result.ok) {
-          ws.send(JSON.stringify({ type: "ghost:task_result", ok: false, status: result.status, error: result.error }));
-          return;
-        }
+        const response = processGhostTaskWsSubmission({
+          client: activeClient,
+          rawMessage: msg,
+          limiter: rateLimits.ghostTask,
+          resolveRoomAndPlayer: (roomId, playerId) => {
+            const room = manager.getRoomById(roomId);
+            const player = room?.players.get(playerId);
+            if (!room || !player) return null;
+            return { room, player };
+          },
+          submitGhostTask: (room, player, payload) => manager.submitGhostTask({ room, player, isDisplayMode: false }, payload)
+        });
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({
-            type: "ghost:task_result",
-            ok: true,
-            alreadyProcessed: result.alreadyProcessed,
-            clueUnlocked: result.clueUnlocked
-          }));
+          ws.send(JSON.stringify(response));
         }
       }
     } catch {

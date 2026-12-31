@@ -101,6 +101,18 @@ export class FixedWindowRateLimiter {
     }
   }
 
+  public deleteByPrefix(prefix: string): number {
+    if (!prefix) return 0;
+    let deleted = 0;
+    for (const k of this.buckets.keys()) {
+      if (k.startsWith(prefix)) {
+        this.buckets.delete(k);
+        deleted += 1;
+      }
+    }
+    return deleted;
+  }
+
   public size(): number {
     return this.buckets.size;
   }
@@ -147,6 +159,13 @@ export function createRateLimitMiddleware(params: {
   };
 }
 
+export const GHOST_TASK_RATE_LIMIT_MESSAGE =
+  'Too many ghost task submissions. Please wait a moment.';
+
+export function buildGhostTaskRateLimitKey(roomId: string, playerId: string): string {
+  return `ghost:${roomId}:${playerId}`;
+}
+
 export interface RateLimitSuite {
   roomCreate: FixedWindowRateLimiter;
   roomJoin: FixedWindowRateLimiter;
@@ -159,6 +178,7 @@ export interface RateLimitSuite {
   gameVote: FixedWindowRateLimiter;
   gameMutation: FixedWindowRateLimiter;
   gameState: FixedWindowRateLimiter;
+  ghostTask: FixedWindowRateLimiter;
   archive: FixedWindowRateLimiter;
   disposeAll: () => void;
 }
@@ -179,6 +199,8 @@ export function createDefaultRateLimitSuite(): RateLimitSuite {
   const gameVote = new FixedWindowRateLimiter({ windowMs: 10_000, max: 20 });
   const gameMutation = new FixedWindowRateLimiter({ windowMs: 30_000, max: 30 });
   const gameState = new FixedWindowRateLimiter({ windowMs: 60_000, max: 120 });
+  // Shared HTTP + WebSocket per-(roomId, playerId) throttle for Ghost Realm task submissions
+  const ghostTask = new FixedWindowRateLimiter({ windowMs: 10_000, max: 8 });
   const archive = new FixedWindowRateLimiter({ windowMs: 5 * 60_000, max: 30 });
 
   return {
@@ -193,6 +215,7 @@ export function createDefaultRateLimitSuite(): RateLimitSuite {
     gameVote,
     gameMutation,
     gameState,
+    ghostTask,
     archive,
     disposeAll: () => {
       roomCreate.dispose();
@@ -206,6 +229,7 @@ export function createDefaultRateLimitSuite(): RateLimitSuite {
       gameVote.dispose();
       gameMutation.dispose();
       gameState.dispose();
+      ghostTask.dispose();
       archive.dispose();
     },
   };

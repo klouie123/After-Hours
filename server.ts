@@ -15,10 +15,16 @@ import type {
   VerifiedCompletedMatch,
 } from './server/persistence/repository.ts';
 import {
+  GHOST_TASK_RATE_LIMIT_MESSAGE,
+  buildGhostTaskRateLimitKey,
   createDefaultRateLimitSuite,
   createRateLimitMiddleware,
   getClientIp,
 } from './server/rateLimiter.ts';
+import {
+  ghostTaskPayloadSchema,
+  processGhostTaskWsSubmission,
+} from './server/ghostEvidenceManager.ts';
 import type { AvatarId, ChatChannel, PresetKey } from './shared/types.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -437,12 +443,6 @@ const movementInputSchema = z.object({
   seq: z.number().int().min(0).max(1_000_000_000),
   dx: z.number().finite().min(-1).max(1),
   dz: z.number().finite().min(-1).max(1),
-});
-
-const ghostTaskPayloadSchema = z.object({
-  taskId: z.string().min(1).max(128),
-  answer: z.array(z.number().int().min(0).max(10)).min(1).max(8),
-  idempotencyKey: z.string().max(128).optional(),
 });
 
 const MOVEMENT_INPUT_MIN_INTERVAL_MS = 38;
@@ -1118,12 +1118,15 @@ app.post('/api/game/vote', (req, res) => {
 app.post('/api/game/ghost-task', (req, res) => {
   const session = requireAuth(req, res);
   if (!session) return;
+  const ghostRateKey = session.player
+    ? buildGhostTaskRateLimitKey(session.room.id, session.player.id)
+    : `ghost:ip:${getClientIp(req)}`;
   if (
     !checkSessionRateLimit(
       res,
-      rateLimits.gameAction,
-      `ghost:${session.player?.id ?? getClientIp(req)}`,
-      'Too many ghost task submissions. Please wait a moment.'
+      rateLimits.ghostTask,
+      ghostRateKey,
+      GHOST_TASK_RATE_LIMIT_MESSAGE
     )
   ) {
     return;
@@ -1463,33 +1466,21 @@ wss.on('connection', (ws, req) => {
           ws.send(JSON.stringify(snap));
         }
       } else if (msg.type === 'ghost:task_submit') {
-        if (!activeClient || activeClient.isDisplayMode || !activeClient.playerId) {
-          ws.send(JSON.stringify({ type: 'ghost:task_result', ok: false, error: 'Unauthorized ghost task submission.' }));
-          return;
-        }
-        const parsed = ghostTaskPayloadSchema.safeParse(msg);
-        if (!parsed.success) {
-          ws.send(JSON.stringify({ type: 'ghost:task_result', ok: false, error: 'Invalid ghost task payload.' }));
-          return;
-        }
-        const room = manager.getRoomById(activeClient.roomId);
-        const player = room?.players.get(activeClient.playerId);
-        if (!room || !player || room.settings.gameMode !== '3d') {
-          ws.send(JSON.stringify({ type: 'ghost:task_result', ok: false, error: 'Ghost tasks unavailable.' }));
-          return;
-        }
-        const result = manager.submitGhostTask({ room, player, isDisplayMode: false }, parsed.data);
-        if (!result.ok) {
-          ws.send(JSON.stringify({ type: 'ghost:task_result', ok: false, status: result.status, error: result.error }));
-          return;
-        }
+        const response = processGhostTaskWsSubmission({
+          client: activeClient,
+          rawMessage: msg,
+          limiter: rateLimits.ghostTask,
+          resolveRoomAndPlayer: (roomId, playerId) => {
+            const room = manager.getRoomById(roomId);
+            const player = room?.players.get(playerId);
+            if (!room || !player) return null;
+            return { room, player };
+          },
+          submitGhostTask: (room, player, payload) =>
+            manager.submitGhostTask({ room, player, isDisplayMode: false }, payload),
+        });
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({
-            type: 'ghost:task_result',
-            ok: true,
-            alreadyProcessed: result.alreadyProcessed,
-            clueUnlocked: result.clueUnlocked,
-          }));
+          ws.send(JSON.stringify(response));
         }
       }
     } catch {

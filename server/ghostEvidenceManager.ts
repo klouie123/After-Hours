@@ -1,4 +1,10 @@
+import { z } from 'zod';
 import type { GamePhase } from '../shared/types.ts';
+import {
+  GHOST_TASK_RATE_LIMIT_MESSAGE,
+  buildGhostTaskRateLimitKey,
+  type RateLimitResult,
+} from './rateLimiter.ts';
 import {
   GHOST_EVIDENCE_STATIONS,
   GHOST_STATION_BY_ID,
@@ -341,9 +347,10 @@ export function synthesizeTruthfulClue(
     title: 'Echo of the Manor Log',
     text: `So far, ${nightFalls} fell after dusk, ${voteFalls} by council verdict, and ${sacrificeFalls} through sacrifice.`,
   });
+  const aliveCount = Array.from(room.players.values()).filter((p) => p.isAlive).length;
   candidates.push({
     title: 'Living Assembly Census',
-    text: `${Array.from(room.players.values()).filter((p) => p.isAlive).length} living guests remain seated within the Council Chamber.`,
+    text: `${aliveCount} living ${aliveCount === 1 ? 'guest remains' : 'guests remain'} in the manor.`,
   });
 
   const chosen = candidates.find((c) => !usedTexts.has(c.text)) ?? candidates[candidates.length - 1];
@@ -705,5 +712,119 @@ export function hydrateGhostEvidenceState(
         ? raw.ledgerFacts.peacefulNightNumbers.map(Number).filter(Number.isFinite)
         : [],
     },
+  };
+}
+
+/** Shared HTTP + WebSocket validation schema for Ghost Realm task submissions. */
+export const ghostTaskPayloadSchema = z.object({
+  taskId: z.string().min(1).max(128),
+  answer: z.array(z.number().int().min(0).max(10)).min(1).max(8),
+  idempotencyKey: z.string().max(128).optional(),
+});
+
+export type GhostTaskPayload = z.infer<typeof ghostTaskPayloadSchema>;
+
+export interface GhostTaskWsClientIdentity {
+  roomId: string;
+  playerId: string | null;
+  isDisplayMode: boolean;
+}
+
+export type GhostTaskWsResponse =
+  | {
+      type: 'ghost:task_result';
+      ok: true;
+      alreadyProcessed: boolean;
+      clueUnlocked: boolean;
+    }
+  | {
+      type: 'ghost:task_result';
+      ok: false;
+      status: number;
+      error: string;
+      retryAfterSec?: number;
+    };
+
+/**
+ * Shared WebSocket `ghost:task_submit` processor ensuring identical auth,
+ * per-authenticated-(roomId, playerId) rate limiting, payload validation, and
+ * `submitGhostTask()` authority as HTTP `POST /api/game/ghost-task`.
+ */
+export function processGhostTaskWsSubmission<
+  TRoom extends GhostEvidenceRoomLike,
+  TPlayer extends { id: string; isAlive: boolean; isBot?: boolean },
+>(params: {
+  client: GhostTaskWsClientIdentity | null;
+  rawMessage: unknown;
+  limiter: { check: (key: string) => RateLimitResult };
+  resolveRoomAndPlayer: (
+    roomId: string,
+    playerId: string
+  ) => { room: TRoom; player: TPlayer } | null;
+  submitGhostTask: (
+    room: TRoom,
+    player: TPlayer,
+    payload: GhostTaskPayload
+  ) =>
+    | { ok: true; alreadyProcessed: boolean; clueUnlocked: boolean }
+    | { ok: false; status: number; error: string };
+}): GhostTaskWsResponse {
+  const { client, rawMessage, limiter, resolveRoomAndPlayer, submitGhostTask } = params;
+  if (!client || client.isDisplayMode || !client.playerId || !client.roomId) {
+    return {
+      type: 'ghost:task_result',
+      ok: false,
+      status: 401,
+      error: 'Unauthorized ghost task submission.',
+    };
+  }
+
+  // Always throttle by server-authenticated (roomId, playerId), never client-supplied identity
+  const rateResult = limiter.check(buildGhostTaskRateLimitKey(client.roomId, client.playerId));
+  if (!rateResult.allowed) {
+    return {
+      type: 'ghost:task_result',
+      ok: false,
+      status: 429,
+      error: GHOST_TASK_RATE_LIMIT_MESSAGE,
+      retryAfterSec: rateResult.retryAfterSec,
+    };
+  }
+
+  const parsed = ghostTaskPayloadSchema.safeParse(rawMessage);
+  if (!parsed.success) {
+    return {
+      type: 'ghost:task_result',
+      ok: false,
+      status: 400,
+      error: 'Invalid ghost task payload.',
+    };
+  }
+
+  const resolved = resolveRoomAndPlayer(client.roomId, client.playerId);
+  if (!resolved || resolved.room.settings.gameMode !== '3d') {
+    return {
+      type: 'ghost:task_result',
+      ok: false,
+      status: 404,
+      error: 'Ghost tasks unavailable.',
+    };
+  }
+
+  const result = submitGhostTask(resolved.room, resolved.player, parsed.data);
+  if (!result.ok) {
+    return {
+      type: 'ghost:task_result',
+      ok: false,
+      status: result.status,
+      error: result.error,
+    };
+  }
+
+  return {
+    type: 'ghost:task_result',
+    ok: true,
+    alreadyProcessed: result.alreadyProcessed,
+    clueUnlocked: result.clueUnlocked,
   };
 }

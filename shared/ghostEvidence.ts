@@ -120,6 +120,34 @@ export const MAX_EVIDENCE_CLUES = 3;
 export const MAX_ACTIVE_TASKS_PER_GHOST = 3;
 export const GHOST_TASK_COOLDOWN_MS = 4000;
 export const GHOST_TASK_MIN_DWELL_MS = 1800;
+export const GHOST_OBSERVE_REPEEK_COOLDOWN_MS = 4000;
+
+const RECALL_DIAL_LABELS = ['I', 'II', 'III', 'IV'] as const;
+
+export function doesGhostTaskRequireRecall(category: GhostTaskCategory): boolean {
+  return category !== 'restore';
+}
+
+/**
+ * Calm, non-reaction-speed reading window scaled to sequence length.
+ * Client UX pacing only — server authority always verifies against `task.solution`.
+ */
+export function getGhostObservationDurationMs(challenge: GhostTaskChallengeDTO): number {
+  if (!doesGhostTaskRequireRecall(challenge.category)) return 0;
+  if (challenge.expectedLength <= 2) return 5000;
+  if (challenge.expectedLength === 3) return 6000;
+  return 7500;
+}
+
+export function formatGhostPatternStepLabels(challenge: GhostTaskChallengeDTO): string[] {
+  if (!doesGhostTaskRequireRecall(challenge.category)) return [];
+  if (challenge.category === 'manuscript' || challenge.category === 'puzzles') {
+    return challenge.pattern.map(
+      (v, i) => `${challenge.tokens[i] ?? `Dial ${i + 1}`} ${RECALL_DIAL_LABELS[v] ?? String(v)}`
+    );
+  }
+  return challenge.pattern.map((idx) => challenge.tokens[idx] ?? String(idx));
+}
 
 export function computeEvidenceQuota(initialPlayerCount: number): {
   milestoneUnitSize: number;

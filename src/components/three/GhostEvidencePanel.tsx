@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { BookOpen, Check, Compass, Lock, RotateCcw, Sparkles, X } from 'lucide-react';
-import type {
-  ForgottenEvidenceClientDTO,
-  GhostStationId,
-  GhostTaskClientDTO,
+import { BookOpen, Check, Compass, Eye, Lock, RotateCcw, Sparkles, X } from 'lucide-react';
+import {
+  GHOST_OBSERVE_REPEEK_COOLDOWN_MS,
+  doesGhostTaskRequireRecall,
+  formatGhostPatternStepLabels,
+  getGhostObservationDurationMs,
+  type ForgottenEvidenceClientDTO,
+  type GhostStationId,
+  type GhostTaskClientDTO,
 } from '../../../shared/ghostEvidence.ts';
 
 interface GhostEvidencePanelProps {
@@ -21,6 +25,8 @@ interface GhostEvidencePanelProps {
 
 const DIAL_LABELS = ['I', 'II', 'III', 'IV'] as const;
 
+export type GhostPuzzleStage = 'observe' | 'recall';
+
 function getRemainingSec(targetMs: number, nowMs: number): number {
   return Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
 }
@@ -32,8 +38,273 @@ function buildInitialDraft(task: GhostTaskClientDTO): number[] {
   return Array.from({ length: task.challenge.expectedLength }, () => 0);
 }
 
+export interface GhostTaskModalContentProps {
+  task: GhostTaskClientDTO;
+  stage: GhostPuzzleStage;
+  draft: number[];
+  nearbyStationId: GhostStationId | null;
+  isPaused: boolean;
+  submitting: boolean;
+  cooldownSec: number;
+  taskDwellSec: number;
+  observeSec: number;
+  repeekCooldownSec: number;
+  feedback: { tone: 'error' | 'success'; text: string } | null;
+  onStartRecall: () => void;
+  onRepeek: () => void;
+  onToggleSequenceValue: (value: number, maxLen: number) => void;
+  onCycleDial: (idx: number, maxVal: number) => void;
+  onReset: () => void;
+  onSubmit: () => void;
+}
+
 /**
- * Stage 7E-3: Compact 3D-only Ghost Evidence HUD & Interactive Shrine Tasks.
+ * Pure interactive body for Ghost Realm shrine tasks.
+ * - `restore` shows shuffled parchment fragments for chronological ordering (never reveals solution).
+ * - `manuscript`, `puzzles`, `symbols`, and `memories` separate Observe and Recall stages so the
+ *   reference pattern is never rendered beside the input controls.
+ */
+export function GhostTaskModalContent({
+  task,
+  stage,
+  draft,
+  nearbyStationId,
+  isPaused,
+  submitting,
+  cooldownSec,
+  taskDwellSec,
+  observeSec,
+  repeekCooldownSec,
+  feedback,
+  onStartRecall,
+  onRepeek,
+  onToggleSequenceValue,
+  onCycleDial,
+  onReset,
+  onSubmit,
+}: GhostTaskModalContentProps) {
+  const requiresRecall = doesGhostTaskRequireRecall(task.category);
+  const inObserveStage = requiresRecall && stage === 'observe';
+  const patternLabels = requiresRecall ? formatGhostPatternStepLabels(task.challenge) : [];
+  const canSubmitNow =
+    !inObserveStage &&
+    !isPaused &&
+    !submitting &&
+    nearbyStationId === task.stationId &&
+    draft.length === task.challenge.expectedLength &&
+    cooldownSec === 0 &&
+    taskDwellSec === 0;
+
+  return (
+    <div className="p-4 space-y-4">
+      <p className="text-xs sm:text-sm text-[#C6D4E8] leading-relaxed">
+        {task.instruction}
+      </p>
+
+      {nearbyStationId !== task.stationId && (
+        <div className="p-2.5 rounded-[2px] border border-[#8E6F3A] bg-[#2B2316] text-xs text-[#F0D7A6]">
+          Move closer to {task.stationLabel} inside the Ghost Realm to seal this task.
+        </div>
+      )}
+
+      {inObserveStage ? (
+        <div
+          data-ghost-pattern-observe="true"
+          className="space-y-4"
+        >
+          <div className="p-3 rounded-[2px] border-2 border-[#6E96C7] bg-[#152034] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-pixel text-[10px] uppercase tracking-wider text-[#9BD0FF] flex items-center gap-1.5">
+                <Eye className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Memorize Shrine Pattern</span>
+              </span>
+              <span
+                aria-live="polite"
+                className="font-mono text-xs text-[#DCE8FA] tabular-nums shrink-0"
+              >
+                {isPaused ? 'Paused' : `${observeSec}s`}
+              </span>
+            </div>
+
+            <ol className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {patternLabels.map((label, idx) => (
+                <li
+                  key={`${idx}-${label}`}
+                  className="min-h-[44px] px-3 py-2 rounded-[2px] border border-[#4E6C96] bg-[#101829] text-[#F2F7FF] font-mono text-sm flex items-center gap-2"
+                >
+                  <span className="text-[#9BD0FF] tabular-nums shrink-0">{idx + 1}.</span>
+                  <span>{label}</span>
+                </li>
+              ))}
+            </ol>
+
+            <p className="text-[11px] text-[#A8BAD3] leading-relaxed">
+              The inscription fades when the timer ends so you can enter it from memory.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            data-ghost-start-recall="true"
+            disabled={isPaused}
+            onClick={onStartRecall}
+            className="w-full min-h-[44px] px-4 rounded-[2px] border-2 border-[#9BD0FF] bg-[#213B5C] text-[#F1F7FF] font-pixel text-[10px] uppercase tracking-wider hover:bg-[#294970] disabled:opacity-50"
+          >
+            I&apos;m Ready — Enter Pattern
+          </button>
+        </div>
+      ) : (
+        <>
+          {/* Category-specific recall / ordering controls (reference pattern hidden) */}
+          {task.category === 'restore' && (
+            <div className="space-y-3" data-ghost-recall-controls="restore">
+              <div className="grid grid-cols-1 gap-2">
+                {task.challenge.tokens.map((tok, idx) => {
+                  const pickedOrder = draft.indexOf(idx);
+                  const isPicked = pickedOrder >= 0;
+                  return (
+                    <button
+                      key={tok}
+                      type="button"
+                      disabled={isPicked}
+                      onClick={() => onToggleSequenceValue(idx, task.challenge.expectedLength)}
+                      className={`min-h-[44px] px-3 py-2 rounded-[2px] border-2 text-left text-xs font-mono flex items-center justify-between ${
+                        isPicked
+                          ? 'border-[#5F9E78] bg-[#182B22] text-[#B9E8CA]'
+                          : 'border-[#405574] bg-[#162033] text-[#E4EEFC] hover:bg-[#1E2B44]'
+                      }`}
+                    >
+                      <span>{tok}</span>
+                      {isPicked && <span>#{pickedOrder + 1}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {(task.category === 'manuscript' || task.category === 'puzzles') && (
+            <div className="space-y-3" data-ghost-recall-controls={task.category}>
+              <p className="text-[11px] font-mono text-[#A8BAD3]">
+                Set each dial from memory, then seal the shrine.
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {task.challenge.tokens.map((tok, idx) => (
+                  <button
+                    key={tok}
+                    type="button"
+                    onClick={() => onCycleDial(idx, task.challenge.maxValue)}
+                    className="min-h-[56px] px-3 py-2 rounded-[2px] border-2 border-[#4B6386] bg-[#162033] text-[#E4EEFC] flex flex-col items-center justify-center gap-0.5 hover:bg-[#1E2B44]"
+                  >
+                    <span className="text-[10px] font-pixel uppercase text-[#9BD0FF]">
+                      {tok}
+                    </span>
+                    <span className="font-mono text-base text-[#F4F8FF]">
+                      {DIAL_LABELS[draft[idx] ?? 0] ?? draft[idx] ?? 0}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(task.category === 'symbols' || task.category === 'memories') && (
+            <div className="space-y-3" data-ghost-recall-controls={task.category}>
+              <p className="text-[11px] font-mono text-[#A8BAD3]">
+                Tap the {task.challenge.expectedLength}-step sequence from memory.
+              </p>
+              <p className="text-[11px] font-mono text-[#C6D4E8] min-h-[1rem]">
+                Entered:{' '}
+                {draft.length === 0
+                  ? '—'
+                  : draft
+                      .map((idx) => task.challenge.tokens[idx] ?? String(idx))
+                      .join(' → ')}
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {task.challenge.tokens.map((tok, idx) => (
+                  <button
+                    key={tok}
+                    type="button"
+                    onClick={() =>
+                      onToggleSequenceValue(idx, task.challenge.expectedLength)
+                    }
+                    className="min-h-[48px] px-3 py-2 rounded-[2px] border-2 border-[#4B6386] bg-[#162033] text-[#E4EEFC] font-pixel text-[11px] uppercase hover:bg-[#1E2B44]"
+                  >
+                    {tok}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {requiresRecall && (
+            <button
+              type="button"
+              data-ghost-repeek="true"
+              disabled={isPaused || repeekCooldownSec > 0}
+              onClick={onRepeek}
+              className="w-full min-h-[44px] px-3 rounded-[2px] border-2 border-[#455C7E] bg-[#141D2E] text-[#C6D9F2] font-pixel text-[10px] uppercase tracking-wider flex items-center justify-center gap-2 hover:bg-[#1B2740] disabled:opacity-55"
+            >
+              <Eye className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {repeekCooldownSec > 0
+                  ? `View Pattern Again (${repeekCooldownSec}s)`
+                  : 'View Pattern Again (Clears Entry)'}
+              </span>
+            </button>
+          )}
+
+          {feedback && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`p-2.5 rounded-[2px] border-2 text-xs ${
+                feedback.tone === 'success'
+                  ? 'border-[#5F9E78] bg-[#192D23] text-[#BCE8CC]'
+                  : 'border-[#8F353B] bg-[#311B1F] text-[#F2A7AC]'
+              }`}
+            >
+              {feedback.text}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onReset}
+              className="min-h-[44px] px-3 rounded-[2px] border-2 border-[#3C4D68] bg-[#172033] text-[#C6D4E8] font-pixel text-[10px] uppercase flex items-center gap-1.5"
+            >
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Reset</span>
+            </button>
+            <button
+              type="button"
+              data-submit-ghost-task="true"
+              disabled={!canSubmitNow}
+              onClick={onSubmit}
+              className="min-h-[44px] px-4 rounded-[2px] border-2 border-[#9BD0FF] bg-[#213B5C] text-[#F1F7FF] font-pixel text-[10px] uppercase flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Check className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                {submitting
+                  ? 'Sealing...'
+                  : cooldownSec > 0
+                    ? `Wait ${cooldownSec}s`
+                    : taskDwellSec > 0
+                      ? `Hold ${taskDwellSec}s`
+                      : 'Seal Shrine'}
+              </span>
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Stage 7E-3 / 7F.1: Compact 3D-only Ghost Evidence HUD & Interactive Shrine Tasks.
  * - Strictly zero blur filters over the WebGL canvas.
  * - Touch targets >= 44px; Escape-dismissible; honors `prefers-reduced-motion`.
  * - Living & Display viewers see ONLY unlocked public clues (zero ghost metrics/tasks/positions).
@@ -51,6 +322,9 @@ export function GhostEvidencePanel({
   const [cluesOpen, setCluesOpen] = useState(false);
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [draft, setDraft] = useState<number[]>([]);
+  const [puzzleStage, setPuzzleStage] = useState<GhostPuzzleStage>('recall');
+  const [observeEndsAt, setObserveEndsAt] = useState(0);
+  const [repeekReadyAt, setRepeekReadyAt] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'error' | 'success'; text: string } | null>(null);
   const [nowMs, setNowMs] = useState(() => serverTime);
@@ -74,14 +348,32 @@ export function GhostEvidencePanel({
     setNowMs(serverTime);
   }, [serverTime]);
 
-  // Lightweight 1s countdown ticker only while a ghost task modal or drawer is open
+  // Lightweight countdown ticker only while a ghost task modal or drawer is open
   useEffect(() => {
     if (!ghostProgress || isPaused || (!drawerOpen && !activeTaskId)) return;
     const id = window.setInterval(() => {
       setNowMs(Date.now() + clockRefOffset);
-    }, 500);
+    }, 350);
     return () => window.clearInterval(id);
   }, [ghostProgress, isPaused, drawerOpen, activeTaskId, clockRefOffset]);
+
+  // Automatically transition from Observe -> Recall once the calm reading window completes
+  useEffect(() => {
+    if (
+      !activeTask ||
+      !doesGhostTaskRequireRecall(activeTask.category) ||
+      puzzleStage !== 'observe' ||
+      isPaused ||
+      observeEndsAt <= 0
+    ) {
+      return;
+    }
+    if (nowMs >= observeEndsAt) {
+      setPuzzleStage('recall');
+      setObserveEndsAt(0);
+      setRepeekReadyAt(nowMs + GHOST_OBSERVE_REPEEK_COOLDOWN_MS);
+    }
+  }, [activeTask, puzzleStage, isPaused, observeEndsAt, nowMs]);
 
   // Escape closes dialogs cleanly
   useEffect(() => {
@@ -106,6 +398,9 @@ export function GhostEvidencePanel({
     if (activeTaskId && !activeTask) {
       setActiveTaskId(null);
       setDraft([]);
+      setPuzzleStage('recall');
+      setObserveEndsAt(0);
+      setRepeekReadyAt(0);
     }
   }, [activeTaskId, activeTask]);
 
@@ -178,11 +473,44 @@ export function GhostEvidencePanel({
   }
 
   // --- Ghost Realm Viewer ---
+  const currentNowMs = () => Date.now() + clockRefOffset;
+
   const openTask = (task: GhostTaskClientDTO) => {
+    const now = currentNowMs();
+    setNowMs(now);
     setFeedback(null);
     setActiveTaskId(task.taskId);
     setDraft(buildInitialDraft(task));
+    if (doesGhostTaskRequireRecall(task.category)) {
+      setPuzzleStage('observe');
+      setObserveEndsAt(now + getGhostObservationDurationMs(task.challenge));
+      setRepeekReadyAt(0);
+    } else {
+      setPuzzleStage('recall');
+      setObserveEndsAt(0);
+      setRepeekReadyAt(0);
+    }
     setDrawerOpen(false);
+  };
+
+  const handleStartRecall = () => {
+    if (!activeTask || isPaused) return;
+    const now = currentNowMs();
+    setNowMs(now);
+    setPuzzleStage('recall');
+    setObserveEndsAt(0);
+    setRepeekReadyAt(now + GHOST_OBSERVE_REPEEK_COOLDOWN_MS);
+  };
+
+  const handleRepeekPattern = () => {
+    if (!activeTask || isPaused) return;
+    const now = currentNowMs();
+    if (now < repeekReadyAt) return;
+    setNowMs(now);
+    setFeedback(null);
+    setDraft(buildInitialDraft(activeTask));
+    setPuzzleStage('observe');
+    setObserveEndsAt(now + getGhostObservationDurationMs(activeTask.challenge));
   };
 
   const handleToggleSequenceValue = (value: number, maxLen: number) => {
@@ -204,6 +532,7 @@ export function GhostEvidencePanel({
 
   const handleSubmitActiveTask = async () => {
     if (!activeTask || submitting || isPaused) return;
+    if (doesGhostTaskRequireRecall(activeTask.category) && puzzleStage === 'observe') return;
     if (draft.length !== activeTask.challenge.expectedLength) {
       setFeedback({ tone: 'error', text: 'Complete every step before sealing this shrine.' });
       return;
@@ -216,6 +545,9 @@ export function GhostEvidencePanel({
         setFeedback({ tone: 'success', text: 'Shrine restored — evidence seal progressed.' });
         setActiveTaskId(null);
         setDraft([]);
+        setPuzzleStage('recall');
+        setObserveEndsAt(0);
+        setRepeekReadyAt(0);
       } else {
         setFeedback({ tone: 'error', text: res.error ?? 'Could not complete shrine task.' });
       }
@@ -235,14 +567,8 @@ export function GhostEvidencePanel({
       : 0;
   const cooldownSec = getRemainingSec(ghostProgress.cooldownReadyAt, nowMs);
   const taskDwellSec = activeTask ? getRemainingSec(activeTask.minReadyAt, nowMs) : 0;
-  const canSubmitNow =
-    Boolean(activeTask) &&
-    !isPaused &&
-    !submitting &&
-    nearbyStationId === activeTask?.stationId &&
-    draft.length === activeTask?.challenge.expectedLength &&
-    cooldownSec === 0 &&
-    taskDwellSec === 0;
+  const observeSec = observeEndsAt > 0 ? getRemainingSec(observeEndsAt, nowMs) : 0;
+  const repeekCooldownSec = repeekReadyAt > 0 ? getRemainingSec(repeekReadyAt, nowMs) : 0;
 
   return (
     <>
@@ -461,150 +787,28 @@ export function GhostEvidencePanel({
               </button>
             </div>
 
-            <div className="p-4 space-y-4">
-              <p className="text-xs sm:text-sm text-[#C6D4E8] leading-relaxed">
-                {activeTask.instruction}
-              </p>
-
-              {nearbyStationId !== activeTask.stationId && (
-                <div className="p-2.5 rounded-[2px] border border-[#8E6F3A] bg-[#2B2316] text-xs text-[#F0D7A6]">
-                  Move closer to {activeTask.stationLabel} inside the Ghost Realm to seal this task.
-                </div>
-              )}
-
-              {/* Category-specific puzzle controls */}
-              {activeTask.category === 'restore' && (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-1 gap-2">
-                    {activeTask.challenge.tokens.map((tok, idx) => {
-                      const pickedOrder = draft.indexOf(idx);
-                      const isPicked = pickedOrder >= 0;
-                      return (
-                        <button
-                          key={tok}
-                          type="button"
-                          disabled={isPicked}
-                          onClick={() => handleToggleSequenceValue(idx, activeTask.challenge.expectedLength)}
-                          className={`min-h-[44px] px-3 py-2 rounded-[2px] border-2 text-left text-xs font-mono flex items-center justify-between ${
-                            isPicked
-                              ? 'border-[#5F9E78] bg-[#182B22] text-[#B9E8CA]'
-                              : 'border-[#405574] bg-[#162033] text-[#E4EEFC] hover:bg-[#1E2B44]'
-                          }`}
-                        >
-                          <span>{tok}</span>
-                          {isPicked && <span>#{pickedOrder + 1}</span>}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {(activeTask.category === 'manuscript' || activeTask.category === 'puzzles') && (
-                <div className="space-y-3">
-                  <p className="text-[11px] font-mono text-[#9BD0FF]">
-                    Reference:{' '}
-                    {activeTask.challenge.pattern
-                      .map((v, i) => `${activeTask.challenge.tokens[i]} ${DIAL_LABELS[v] ?? v}`)
-                      .join(' · ')}
-                  </p>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                    {activeTask.challenge.tokens.map((tok, idx) => (
-                      <button
-                        key={tok}
-                        type="button"
-                        onClick={() => handleCycleDial(idx, activeTask.challenge.maxValue)}
-                        className="min-h-[56px] px-3 py-2 rounded-[2px] border-2 border-[#4B6386] bg-[#162033] text-[#E4EEFC] flex flex-col items-center justify-center gap-0.5 hover:bg-[#1E2B44]"
-                      >
-                        <span className="text-[10px] font-pixel uppercase text-[#9BD0FF]">
-                          {tok}
-                        </span>
-                        <span className="font-mono text-base text-[#F4F8FF]">
-                          {DIAL_LABELS[draft[idx] ?? 0] ?? draft[idx] ?? 0}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {(activeTask.category === 'symbols' || activeTask.category === 'memories') && (
-                <div className="space-y-3">
-                  <p className="text-[11px] font-mono text-[#9BD0FF]">
-                    Sequence:{' '}
-                    {activeTask.challenge.pattern
-                      .map((idx) => activeTask.challenge.tokens[idx] ?? String(idx))
-                      .join(' → ')}
-                  </p>
-                  <p className="text-[11px] font-mono text-[#C6D4E8] min-h-[1rem]">
-                    Entered:{' '}
-                    {draft.length === 0
-                      ? '—'
-                      : draft
-                          .map((idx) => activeTask.challenge.tokens[idx] ?? String(idx))
-                          .join(' → ')}
-                  </p>
-                  <div className="grid grid-cols-2 gap-2">
-                    {activeTask.challenge.tokens.map((tok, idx) => (
-                      <button
-                        key={tok}
-                        type="button"
-                        onClick={() =>
-                          handleToggleSequenceValue(idx, activeTask.challenge.expectedLength)
-                        }
-                        className="min-h-[48px] px-3 py-2 rounded-[2px] border-2 border-[#4B6386] bg-[#162033] text-[#E4EEFC] font-pixel text-[11px] uppercase hover:bg-[#1E2B44]"
-                      >
-                        {tok}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {feedback && (
-                <div
-                  className={`p-2.5 rounded-[2px] border-2 text-xs ${
-                    feedback.tone === 'success'
-                      ? 'border-[#5F9E78] bg-[#192D23] text-[#BCE8CC]'
-                      : 'border-[#8F353B] bg-[#311B1F] text-[#F2A7AC]'
-                  }`}
-                >
-                  {feedback.text}
-                </div>
-              )}
-
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDraft(buildInitialDraft(activeTask));
-                    setFeedback(null);
-                  }}
-                  className="min-h-[44px] px-3 rounded-[2px] border-2 border-[#3C4D68] bg-[#172033] text-[#C6D4E8] font-pixel text-[10px] uppercase flex items-center gap-1.5"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Reset</span>
-                </button>
-                <button
-                  type="button"
-                  data-submit-ghost-task="true"
-                  disabled={!canSubmitNow}
-                  onClick={() => void handleSubmitActiveTask()}
-                  className="min-h-[44px] px-4 rounded-[2px] border-2 border-[#9BD0FF] bg-[#213B5C] text-[#F1F7FF] font-pixel text-[10px] uppercase flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>
-                    {submitting
-                      ? 'Sealing...'
-                      : cooldownSec > 0
-                        ? `Wait ${cooldownSec}s`
-                        : taskDwellSec > 0
-                          ? `Hold ${taskDwellSec}s`
-                          : 'Seal Shrine'}
-                  </span>
-                </button>
-              </div>
-            </div>
+            <GhostTaskModalContent
+              task={activeTask}
+              stage={puzzleStage}
+              draft={draft}
+              nearbyStationId={nearbyStationId}
+              isPaused={isPaused}
+              submitting={submitting}
+              cooldownSec={cooldownSec}
+              taskDwellSec={taskDwellSec}
+              observeSec={observeSec}
+              repeekCooldownSec={repeekCooldownSec}
+              feedback={feedback}
+              onStartRecall={handleStartRecall}
+              onRepeek={handleRepeekPattern}
+              onToggleSequenceValue={handleToggleSequenceValue}
+              onCycleDial={handleCycleDial}
+              onReset={() => {
+                setDraft(buildInitialDraft(activeTask));
+                setFeedback(null);
+              }}
+              onSubmit={() => void handleSubmitActiveTask()}
+            />
           </div>
         </div>
       )}

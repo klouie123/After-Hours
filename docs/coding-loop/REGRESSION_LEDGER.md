@@ -414,3 +414,17 @@
 | Client Secret Scan | `grep -rnIE "SUPABASE_SECRET_KEY\|SUPABASE_SERVICE_ROLE_KEY" src/` | **`SECRET_CHECK_CLEAN`** | `VERIFIED` | Zero privileged keys in client code |
 | Real Defects Caught & Fixed | `shared/ghostEvidence.ts` + `src/3d/manorEngine.ts` | **Fixed** | `VERIFIED` | (1) Repositioned `station_manuscript` `(0, -5.75)`, `station_sigil` `(-6.35, 0)`, and `station_memory` `(6.35, 0)` outside `GHOST_REALM_OBSTACLES`; (2) Added `bedroom` and `ghostRealm` `setShadowsEnabled()` inside `ManorEngine.handleResize()` |
 | Real-Device / GPU WebGL / Live WS / Live Supabase QA | Android Chrome, iOS Safari, multi-device WS, hosted PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT push, deploy, or alter production data without explicit approval** |
+
+---
+
+## Stage 7F.1 Ghost Evidence Reliability Corrections Ledger (Freshly Verified)
+
+| Check / Suite | Command / Artifact | Result | Status Tag | Notes |
+| --- | --- | --- | --- | --- |
+| Automated Test Suite | `npm test` (`tsx tests/runAllTests.ts`) | **All 278 test suites passed** | `VERIFIED` | `271` baseline + `7` new Stage 7F.1 suites (`tests/stage7f1GhostEvidenceReliability.test.ts`): valid WS submission, rapid/invalid throttling, multi-socket/reconnect shared bucket, cross-player/cross-room independence, Display 401 guard, bounded cleanup/prefix deletion, phase-independent Living Assembly Census across 6 phases & counts (`1/5/7/14`), observe-vs-recall DOM separation across all 5 categories, and server authority |
+| TypeScript & Applet Lint | `lint_applet` (`tsc --noEmit`) | **0 errors** | `VERIFIED` | Clean strict check across `shared/`, `server/`, `src/`, `game/`, and `tests/` |
+| Production & Applet Build | `compile_applet` + `npm run build` (`vite build` + `esbuild server.ts`) | **Passed** (`dist/` `3.63s`, `server.js` `478.3kb`) | `VERIFIED` | Lazy chunks: `Lobby3DPage-YIowq13B.js` (`22.29 kB`), `Game3DPage-CWOea7Zv.js` (`75.00 kB`), `useHumanMovement-DpNjb73i.js` (`659.26 kB`); `index-LoyoBT_5.js` (`1,102.05 kB`) |
+| 2D Entry Bundle Isolation | Symbol scan on `dist/assets/index-*.js` | **`CLEAN_2D_BUNDLE`** | `VERIFIED` | 0 matches for `proceduralGhostRealm`, `GhostEvidencePanel`, `THREE.`, `three.module` |
+| Client Secret Scan | `grep -rnIE "SUPABASE_SECRET_KEY\|SUPABASE_SERVICE_ROLE_KEY" src/` | **`SECRET_CHECK_CLEAN`** | `VERIFIED` | Zero privileged keys in client code |
+| Blur Filter Scan | `grep -rnE "backdrop-blur\|backdrop-filter" src/components/three/GhostEvidencePanel.tsx` | **`ZERO_BLUR_CLEAN`** | `VERIFIED` | Zero blur filter tokens in `GhostEvidencePanel.tsx` |
+| Live Browser / Mobile / Live WS / Hosted Supabase QA | Android Chrome, iOS Safari, multi-device WS, hosted PostgreSQL | **NOT RUN** | `UNKNOWN` | Headless container only; **HARD STOP — Do NOT push, deploy, or alter production data without explicit approval** |
