@@ -204,11 +204,21 @@ export function Lobby3DPage({
   }, []);
 
   useEffect(() => {
-    const unlockOnce = () => {
-      audioEngine.unlock();
+    const unlockOnGesture = () => {
+      if (audioEngine.isGestureUnlockPending() || !audioEngine.hasActiveAmbience()) {
+        audioEngine.unlock();
+      }
     };
-    window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
-    return () => window.removeEventListener('pointerdown', unlockOnce);
+    window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+    window.addEventListener('touchend', unlockOnGesture, { passive: true });
+    window.addEventListener('click', unlockOnGesture, { passive: true });
+    window.addEventListener('keydown', unlockOnGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnGesture);
+      window.removeEventListener('touchend', unlockOnGesture);
+      window.removeEventListener('click', unlockOnGesture);
+      window.removeEventListener('keydown', unlockOnGesture);
+    };
   }, []);
 
   useEffect(() => {
@@ -229,8 +239,9 @@ export function Lobby3DPage({
   }, []);
 
   useEffect(() => {
+    audioEngine.setMuted(!state.settings.audioEnabled);
     audioEngine.playNarratorEvent(state.narrator);
-  }, [state.narrator.id]);
+  }, [state.narrator.id, state.settings.audioEnabled]);
 
   const sceneInput = useMemo(() => buildPublicManorSceneInput(state), [
     state.roomCode,

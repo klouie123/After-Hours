@@ -3075,6 +3075,8 @@ import { registerStage8aLandscapeHudTests } from './stage8aLandscapeHud.test.ts'
 registerStage8aLandscapeHudTests(test);
 import { registerStage8bSmoothMovementTests } from './stage8bSmoothMovement.test.ts';
 registerStage8bSmoothMovementTests(test);
+import { registerStage8b2LocalPlaytestCorrectionsTests } from './stage8b2LocalPlaytestCorrections.test.ts';
+registerStage8b2LocalPlaytestCorrectionsTests(test);
 
 (async () => {
   for (const item of queue) {

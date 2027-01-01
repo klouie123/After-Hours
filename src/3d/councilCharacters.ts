@@ -110,6 +110,58 @@ export function computeCouncilSeatTransforms(
   });
 }
 
+export interface SupineSleepTransform {
+  x: number;
+  y: number;
+  z: number;
+  rotX: number;
+  rotY: number;
+  rotZ: number;
+  nametagX: number;
+  nametagY: number;
+  nametagZ: number;
+}
+
+/**
+ * Computes the world transform for a supine sleeping avatar aligned to `BEDROOM_BED_ANCHOR`.
+ * Under rotation order `'YXZ'` with `rotX = -Math.PI / 2`:
+ * - local `+Y` (head) points toward the bed pillow (`(-sin(yaw), 0, -cos(yaw))`, north `-Z` at `yaw = 0`),
+ * - local `+Z` (face/front) points upward (`+Y` world = supine facing ceiling),
+ * - feet (`local y = 0`) extend toward the foot of the bed (`+Z` south at `yaw = 0`),
+ * - the back of the torso (`local z = -0.25`) rests flush on `BED_MATTRESS_TOP_Y` with zero clipping.
+ */
+export function computeSupineSleepTransform(
+  anchor: {
+    x: number;
+    z: number;
+    yaw: number;
+    pillowZ?: number;
+    mattressTopY?: number;
+  } = BEDROOM_BED_ANCHOR
+): SupineSleepTransform {
+  const mattressY = anchor.mattressTopY ?? BED_MATTRESS_TOP_Y;
+  const yaw = anchor.yaw;
+  const headDirX = -Math.sin(yaw);
+  const headDirZ = -Math.cos(yaw);
+  const pillowOffset =
+    typeof anchor.pillowZ === 'number' ? Math.abs(anchor.z - anchor.pillowZ) : 0.77;
+  const pillowX = anchor.x + headDirX * pillowOffset;
+  const pillowZ = anchor.z + headDirZ * pillowOffset;
+  const headHeightLocal = 1.52;
+  const torsoBackClearance = 0.25;
+  return {
+    x: pillowX - headDirX * headHeightLocal,
+    y: mattressY + torsoBackClearance,
+    z: pillowZ - headDirZ * headHeightLocal,
+    rotX: -Math.PI / 2,
+    rotY: yaw,
+    rotZ: 0,
+    nametagX: pillowX - headDirX * 0.25,
+    nametagY: mattressY + 0.78,
+    nametagZ: pillowZ - headDirZ * 0.25,
+  };
+}
+
 export interface ChairRig {
   group: THREE.Group;
   readyFlame: THREE.Mesh | null;
@@ -318,6 +370,8 @@ export class CouncilCharacterManager {
   });
   private readonly pulseRing: THREE.Mesh;
   private pulseElapsedSec: number | null = null;
+  private nametagSprites = new Map<string, THREE.Sprite>();
+  private nametagMaterials = new Map<string, THREE.SpriteMaterial>();
 
   constructor(shadowsEnabled = false) {
     this.root.name = 'CouncilCharacters';
@@ -346,10 +400,33 @@ export class CouncilCharacterManager {
   }
 
   public setActiveZone(zone: ActiveSceneZone): void {
-    if (this.activeZone !== zone) {
+    const zoneChanged = this.activeZone !== zone;
+    if (zoneChanged) {
       this.localPredictor.reset();
     }
     this.activeZone = zone;
+    if (zoneChanged) {
+      // Re-apply latest known movement target for the new zone (or return to council seat)
+      // so rigs never remain frozen at stale previous-zone coordinates if the transition packet arrived early.
+      for (const rig of this.avatarRigs) {
+        const known = this.lastMovementByPlayerId.get(rig.playerId);
+        const matchesNewZone = known
+          ? zone === 'bedroom'
+            ? isBedroomZone(known.zone) && rig.playerId === this.localPlayerId
+            : known.zone === zone
+          : false;
+        if (matchesNewZone && known) {
+          this.applyActorTarget(rig, known, false);
+        } else if (zone === 'council') {
+          this.interpolationTracks.get(rig.playerId)?.reset();
+          rig.targetX = rig.seatX;
+          rig.targetZ = rig.seatZ;
+          rig.targetYaw = rig.seatYaw;
+          rig.pose = 'seated';
+          rig.speed = 0;
+        }
+      }
+    }
     this.refreshZoneVisibility();
     if (zone !== 'bedroom') {
       this.pulseElapsedSec = null;
@@ -458,6 +535,42 @@ export class CouncilCharacterManager {
         );
       }
     }
+    this.syncNametags();
+  }
+
+  public getNametagSprite(playerId: string): THREE.Sprite | null {
+    return this.nametagSprites.get(playerId) ?? null;
+  }
+
+  public getNametagCount(): number {
+    return this.nametagSprites.size;
+  }
+
+  private syncNametags(camera?: THREE.Camera): void {
+    const sleepPose = computeSupineSleepTransform(BEDROOM_BED_ANCHOR);
+    for (const rig of this.avatarRigs) {
+      const nametag = this.nametagSprites.get(rig.playerId);
+      if (!nametag) continue;
+      nametag.visible = rig.group.visible;
+      if (!nametag.visible) continue;
+      const isSleeping = this.activeZone === 'bedroom' && rig.pose === 'sleeping';
+      if (isSleeping) {
+        nametag.position.set(sleepPose.nametagX, sleepPose.nametagY, sleepPose.nametagZ);
+      } else {
+        const heightOffset = rig.pose === 'seated' ? 1.76 : 1.96;
+        nametag.position.set(
+          rig.group.position.x,
+          rig.group.position.y + heightOffset,
+          rig.group.position.z
+        );
+      }
+      if (camera) {
+        const dist = camera.position.distanceTo(nametag.position);
+        // Compact scaling keeps 20-player Council seating crisp and uncluttered
+        const scaleFactor = THREE.MathUtils.clamp(0.75 + dist * 0.025, 0.75, 1.35);
+        nametag.scale.set(0.78 * scaleFactor, 0.195 * scaleFactor, 1);
+      }
+    }
   }
 
   public triggerLocalSkillPulse(kind: 'primary' | 'skip' = 'primary'): void {
@@ -516,7 +629,7 @@ export class CouncilCharacterManager {
     const signature = ordered
       .map(
         (p, idx) =>
-          `${p.id}:${p.avatar}:${p.seatIndex}:${p.isAlive ? 1 : 0}:${p.isConnected ? 1 : 0}:${
+          `${p.id}:${p.name}:${p.avatar}:${p.seatIndex}:${p.isAlive ? 1 : 0}:${p.isConnected ? 1 : 0}:${
             phase === 'LOBBY' && p.isReady ? 1 : 0
           }:${transforms[idx]?.x.toFixed(2)}:${transforms[idx]?.z.toFixed(2)}`
       )
@@ -649,7 +762,8 @@ export class CouncilCharacterManager {
     dtSec: number,
     elapsedSec: number,
     paused: boolean,
-    reducedMotion: boolean
+    reducedMotion: boolean,
+    camera?: THREE.Camera
   ): void {
     if (paused) return;
 
@@ -658,6 +772,7 @@ export class CouncilCharacterManager {
         this.snapRigToTarget(rig);
         rig.headGroup.rotation.y = 0;
       }
+      this.syncNametags(camera);
       return;
     }
 
@@ -782,13 +897,10 @@ export class CouncilCharacterManager {
         rig.walkPhase = 0;
         stepWalkBlendState(rig.walkBlendState, 0, 0, 'sleeping', false, 0);
         const breath = Math.sin(elapsedSec * 1.45 + rig.phaseOffset) * 0.012;
-        rig.group.position.set(
-          BEDROOM_BED_ANCHOR.x,
-          BED_MATTRESS_TOP_Y + 0.16 + breath,
-          BEDROOM_BED_ANCHOR.z - 0.85
-        );
-        // Supine pitch so torso & head rest squarely on north pillows and feet extend south
-        rig.group.rotation.set(Math.PI / 2, 0, 0);
+        const sleepPose = computeSupineSleepTransform(BEDROOM_BED_ANCHOR);
+        rig.group.position.set(sleepPose.x, sleepPose.y + breath, sleepPose.z);
+        rig.group.rotation.order = 'YXZ';
+        rig.group.rotation.set(sleepPose.rotX, sleepPose.rotY, sleepPose.rotZ);
         this.applyPoseGeometry(rig, 'sleeping', 0);
         rig.headGroup.rotation.set(0, 0, 0);
         if (rig.readyFlame) {
@@ -894,6 +1006,8 @@ export class CouncilCharacterManager {
         this.pulseRingMat.opacity = (1 - t) * 0.78;
       }
     }
+
+    this.syncNametags(camera);
   }
 
   public animateIdle(elapsedSec: number, paused: boolean, reducedMotion: boolean): void {
@@ -942,12 +1056,10 @@ export class CouncilCharacterManager {
 
   private snapRigToTarget(rig: AvatarRig): void {
     if (this.activeZone === 'bedroom' && rig.pose === 'sleeping' && !rig.isEliminated) {
-      rig.group.position.set(
-        BEDROOM_BED_ANCHOR.x,
-        BED_MATTRESS_TOP_Y + 0.16,
-        BEDROOM_BED_ANCHOR.z - 0.85
-      );
-      rig.group.rotation.set(Math.PI / 2, 0, 0);
+      const sleepPose = computeSupineSleepTransform(BEDROOM_BED_ANCHOR);
+      rig.group.position.set(sleepPose.x, sleepPose.y, sleepPose.z);
+      rig.group.rotation.order = 'YXZ';
+      rig.group.rotation.set(sleepPose.rotX, sleepPose.rotY, sleepPose.rotZ);
       rig.walkPhase = 0;
       stepWalkBlendState(rig.walkBlendState, 0, 0, 'sleeping', false, 0);
       this.applyPoseGeometry(rig, 'sleeping', 0);
@@ -1034,9 +1146,16 @@ export class CouncilCharacterManager {
     transforms: readonly SeatTransform[],
     phase: string
   ): void {
-    // Clear previous hierarchies without disposing shared pool geometries/materials
+    // Clear previous hierarchies and nametags (do NOT dispose THREE.Sprite shared geometry)
     this.chairsRoot.clear();
     this.avatarsRoot.clear();
+    this.nametagSprites.clear();
+    for (const mat of this.nametagMaterials.values()) {
+      mat.map?.dispose();
+      mat.dispose();
+    }
+    this.nametagMaterials.clear();
+
     this.chairRigs = [];
     this.avatarRigs = [];
     this.avatarRigById.clear();
@@ -1247,6 +1366,57 @@ export class CouncilCharacterManager {
       avatarGroup.add(seatedPose, standingPose, headGroup);
       this.avatarsRoot.add(avatarGroup);
 
+      // Overhead public nametag sprite (strictly public player.name — zero role/faction leaks)
+      const displayName =
+        player.name.length > 16 ? `${player.name.slice(0, 15).trimEnd()}…` : player.name;
+      const canvas =
+        typeof document !== 'undefined' && typeof document.createElement === 'function'
+          ? document.createElement('canvas')
+          : null;
+      if (canvas) {
+        canvas.width = 256;
+        canvas.height = 64;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, 256, 64);
+          ctx.fillStyle = 'rgba(15, 16, 23, 0.88)';
+          ctx.beginPath();
+          if (typeof ctx.roundRect === 'function') {
+            ctx.roundRect(6, 6, 244, 52, 8);
+          } else {
+            ctx.rect(6, 6, 244, 52);
+          }
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(215, 178, 115, 0.65)';
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+
+          ctx.fillStyle = '#F5ECD6';
+          ctx.font = 'bold 24px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(displayName, 128, 33);
+        }
+      }
+      const texture = canvas ? new THREE.CanvasTexture(canvas) : new THREE.Texture();
+      texture.needsUpdate = true;
+      const spriteMat = new THREE.SpriteMaterial({
+        map: texture,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const nametagSprite = new THREE.Sprite(spriteMat);
+      nametagSprite.scale.set(0.78, 0.195, 1);
+      nametagSprite.position.set(seat.x, seat.y + 1.76, seat.z);
+      nametagSprite.renderOrder = 10;
+      nametagSprite.visible = false;
+      nametagSprite.name = `Nametag_${player.id}`;
+      nametagSprite.userData.publicName = player.name;
+      this.avatarsRoot.add(nametagSprite);
+      this.nametagSprites.set(player.id, nametagSprite);
+      this.nametagMaterials.set(player.id, spriteMat);
+
       const rig: AvatarRig = {
         group: avatarGroup,
         seatedPose,
@@ -1291,6 +1461,12 @@ export class CouncilCharacterManager {
   public dispose(): void {
     this.chairsRoot.clear();
     this.avatarsRoot.clear();
+    this.nametagSprites.clear();
+    for (const mat of this.nametagMaterials.values()) {
+      mat.map?.dispose();
+      mat.dispose();
+    }
+    this.nametagMaterials.clear();
     this.chairRigs = [];
     this.avatarRigs = [];
     this.avatarRigById.clear();

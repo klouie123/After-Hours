@@ -150,6 +150,9 @@ export class AfterHoursAudioEngine {
   private ambientWindFilter: BiquadFilterNode | null = null;
   private activeVoiceEl: HTMLAudioElement | null = null;
   private blockedVoiceEvent: PublicNarratorEvent | null = null;
+  private mutedDeferredEvent: PublicNarratorEvent | null = null;
+  private unlocked = false;
+  private lastPlaybackDiagnostic: string | null = null;
   private prefs: AudioPreferences = loadPrefs();
   private muted = false;
   private documentHidden = false;
@@ -160,6 +163,26 @@ export class AfterHoursAudioEngine {
   private missingAssetPaths = new Set<string>();
   private pendingCueTimers = new Set<ReturnType<typeof setTimeout>>();
   private prefListeners = new Set<(prefs: AudioPreferences) => void>();
+
+  private warnDiag(reason: string, detail?: string): void {
+    const label = detail ? `${reason}: ${detail}` : reason;
+    this.lastPlaybackDiagnostic = label;
+    const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+    if (isDev && typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[AudioDiag]', label);
+    }
+  }
+
+  public getLastPlaybackDiagnostic(): string | null {
+    return this.lastPlaybackDiagnostic;
+  }
+
+  public isGestureUnlockPending(): boolean {
+    if (this.blockedVoiceEvent !== null) return true;
+    if (!this.unlocked) return true;
+    if (this.ctx && this.ctx.state === 'suspended') return true;
+    return false;
+  }
 
   public getPreferences(): AudioPreferences {
     return { ...this.prefs };
@@ -325,7 +348,17 @@ export class AfterHoursAudioEngine {
         this.sfxBus = sfxBus;
       }
       if (this.ctx.state === 'suspended') {
-        void this.ctx.resume().catch(() => {});
+        void this.ctx
+          .resume()
+          .then(() => {
+            if (this.ctx && this.ctx.state === 'running') {
+              this.unlocked = true;
+              this.syncAmbienceIfUnlocked();
+            }
+          })
+          .catch(() => {});
+      } else if (this.ctx.state === 'running') {
+        this.unlocked = true;
       }
       return this.ctx;
     } catch {
@@ -354,11 +387,12 @@ export class AfterHoursAudioEngine {
 
   /** Legitimate user-interaction unlock hook for iOS Safari / Android Chrome autoplay policies. */
   public unlock(): void {
-    this.ensureContext();
+    const ctx = this.ensureContext();
+    this.unlocked = !ctx || ctx.state !== 'suspended';
     if (this.prefs.ambienceEnabled && !this.muted) {
       this.startAmbience();
     }
-    // Retry the first narration clip once if mobile autoplay blocked it before the first gesture
+    // Retry the latest blocked narration clip once if mobile autoplay blocked it before user gesture
     if (this.blockedVoiceEvent) {
       const retry = this.blockedVoiceEvent;
       this.blockedVoiceEvent = null;
@@ -373,6 +407,17 @@ export class AfterHoursAudioEngine {
     }
     this.syncVoiceGain();
     this.syncMixerLevels();
+  }
+
+  /**
+   * Replays the active phase's deferred narrator line when a player explicitly unmutes mid-phase.
+   */
+  public resumeDeferredNarratorAfterUnmute(): boolean {
+    if (this.muted || this.documentHidden || !this.prefs.voiceEnabled) return false;
+    const deferred = this.mutedDeferredEvent;
+    if (!deferred) return false;
+    this.mutedDeferredEvent = null;
+    return this.playNarratorEvent(deferred, { forceReplay: true });
   }
 
   public setDocumentHidden(hidden: boolean): void {
@@ -637,8 +682,25 @@ export class AfterHoursAudioEngine {
       return false;
     }
 
-    if (this.muted || this.documentHidden || !this.prefs.voiceEnabled) {
+    // Clear any stale blocked voice retry from a prior phase once a newer line takes over
+    if (this.blockedVoiceEvent && this.blockedVoiceEvent.id !== event.id) {
+      this.blockedVoiceEvent = null;
+    }
+
+    if (this.muted) {
+      this.mutedDeferredEvent = event;
       this.playedEventIds.add(event.id);
+      this.warnDiag('skipped-muted', event.audioKey ?? event.id);
+      return false;
+    }
+    if (!this.prefs.voiceEnabled) {
+      this.playedEventIds.add(event.id);
+      this.warnDiag('skipped-voice-disabled', event.audioKey ?? event.id);
+      return false;
+    }
+    if (this.documentHidden) {
+      this.playedEventIds.add(event.id);
+      this.warnDiag('skipped-hidden', event.audioKey ?? event.id);
       return false;
     }
     if (typeof window === 'undefined' || typeof Audio === 'undefined') {
@@ -648,11 +710,13 @@ export class AfterHoursAudioEngine {
     const audioKey = event.audioKey;
     if (!audioKey) {
       this.playedEventIds.add(event.id);
+      this.warnDiag('skipped-no-audioKey', event.id);
       return false;
     }
     const entry = AUDIO_ASSET_MANIFEST[audioKey];
     if (!entry) {
       this.playedEventIds.add(event.id);
+      this.warnDiag('skipped-unknown-key', audioKey);
       return false;
     }
 
@@ -660,16 +724,19 @@ export class AfterHoursAudioEngine {
     const path = this.resolveVoicePath(audioKey, lang, this.prefs.voiceSource);
     if (!path) {
       this.playedEventIds.add(event.id);
+      this.warnDiag('skipped-unready-asset', `${lang}/${this.prefs.voiceSource}/${audioKey}`);
       return false; // Missing recording (or AI clip unavailable) — stay silent with captions, never fall back to human audio
     }
 
     if (this.missingAssetPaths.has(path)) {
       this.playedEventIds.add(event.id);
+      this.warnDiag('skipped-cached-missing', path);
       return false;
     }
 
     try {
       this.stopVoice();
+      this.mutedDeferredEvent = null;
       const el = new Audio(path);
       el.preload = 'auto';
       el.volume = clamp01(this.prefs.voiceVolume, 1);
@@ -680,6 +747,7 @@ export class AfterHoursAudioEngine {
         this.missingAssetPaths.add(path);
         this.activeVoiceEl = null;
         this.syncMixerLevels();
+        this.warnDiag('audio-element-error', path);
       };
       el.onended = () => {
         if (this.activeVoiceEl !== el) return;
@@ -689,33 +757,45 @@ export class AfterHoursAudioEngine {
 
       this.playedEventIds.add(event.id);
       this.activeVoiceEl = el;
+      this.blockedVoiceEvent = null;
       this.syncMixerLevels();
       const playPromise = el.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        void playPromise.catch((err: unknown) => {
-          const isCurrent = this.activeVoiceEl === el;
-          if (isCurrent) {
-            this.activeVoiceEl = null;
-            this.syncMixerLevels();
-          }
-          const name = (err as { name?: string } | null)?.name;
-          if (name === 'AbortError' || !isCurrent) {
-            // Interrupted by stopVoice() or a newer narration clip — do not poison missingAssetPaths.
-            return;
-          }
-          if (name === 'NotAllowedError') {
-            // Do not permanently suppress the first narrator line before user interaction.
-            this.playedEventIds.delete(event.id);
-            this.blockedVoiceEvent = event;
-          } else {
-            // Invalid/unsupported/missing media — cache failure to prevent repeated retry loops.
-            this.missingAssetPaths.add(path);
-          }
-        });
+      if (playPromise && typeof playPromise.then === 'function') {
+        void playPromise
+          .then(() => {
+            if (this.activeVoiceEl === el) {
+              this.unlocked = true;
+              this.lastPlaybackDiagnostic = null;
+            }
+          })
+          .catch((err: unknown) => {
+            const isCurrent = this.activeVoiceEl === el;
+            if (isCurrent) {
+              this.activeVoiceEl = null;
+              this.syncMixerLevels();
+            }
+            const name = (err as { name?: string } | null)?.name;
+            if (name === 'AbortError' || !isCurrent) {
+              // Interrupted by stopVoice() or a newer narration clip — do not poison missingAssetPaths.
+              return;
+            }
+            if (name === 'NotAllowedError') {
+              // Preserve for next user gesture instead of dropping the line silently.
+              this.unlocked = false;
+              this.playedEventIds.delete(event.id);
+              this.blockedVoiceEvent = event;
+              this.warnDiag('autoplay-blocked', path);
+            } else {
+              // Invalid/unsupported/missing media — cache failure to prevent repeated retry loops.
+              this.missingAssetPaths.add(path);
+              this.warnDiag('play-rejected', `${name ?? 'error'} (${path})`);
+            }
+          });
       }
       return true;
-    } catch {
+    } catch (err) {
       this.playedEventIds.add(event.id);
+      this.warnDiag('play-threw', err instanceof Error ? err.message : String(err));
       return false;
     }
   }

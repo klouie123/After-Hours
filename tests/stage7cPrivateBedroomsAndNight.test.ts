@@ -348,7 +348,7 @@ export function registerStage7cPrivateBedroomsAndNightTests(test: TestFn): void 
     const hostRig = mgr.getAvatarRigs().find((r) => r.playerId === host.id)!;
     assert.equal(hostRig.pose, 'sleeping');
     assert.ok(hostRig.group.position.y >= BED_MATTRESS_TOP_Y, 'Sleeping avatar must rest on top of mattress');
-    assert.ok(Math.abs(hostRig.group.rotation.x - Math.PI / 2) < 0.01, 'Sleeping avatar must lie supine');
+    assert.ok(Math.abs(hostRig.group.rotation.x + Math.PI / 2) < 0.01, 'Sleeping avatar must lie supine with head toward north pillow');
     mgr.dispose();
 
     // Reusable procedural bedroom builds cleanly & disposes safely

@@ -1003,12 +1003,12 @@ export class ManorEngine {
         this.ghostRealm.basinGlowLight.intensity = 1.9 + Math.sin(this.elapsedSec * 2.4) * 0.14;
         this.ghostRealm.updateShrines(this.activeGhostStationIds, this.elapsedSec, false);
       }
-      this.characters.animateMovement(dtSec, this.elapsedSec, false, false);
+      this.characters.animateMovement(dtSec, this.elapsedSec, false, false, this.camera);
     } else if (this.prefersReducedMotion) {
       if (this.activeZone === 'ghost_realm') {
         this.ghostRealm.updateShrines(this.activeGhostStationIds, this.elapsedSec, true);
       }
-      this.characters.animateMovement(0, this.elapsedSec, false, true);
+      this.characters.animateMovement(0, this.elapsedSec, false, true, this.camera);
     }
 
     if (this.activeZone === 'ghost_realm' || this.nearbyGhostStationId !== null) {

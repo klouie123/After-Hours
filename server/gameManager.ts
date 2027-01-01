@@ -416,7 +416,7 @@ export class AfterHoursGameManager {
     viewer?: { playerId: string | null; isDisplayMode: boolean }
   ): MovementSnapshotMessage | null {
     if (room.settings.gameMode !== '3d' || !this.roomsById.has(room.id)) return null;
-    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    this.syncMovementPhase(room, now);
     return this.movementManager.buildSnapshot(room, now, viewer);
   }
 

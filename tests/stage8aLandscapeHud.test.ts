@@ -205,10 +205,10 @@ export function registerStage8aLandscapeHudTests(test: TestFn): void {
     assert.equal(html.includes('data-landscape-players-drawer="true"'), false);
     assert.equal(html.includes('data-landscape-settings-drawer="true"'), false);
 
-    // During active walking phases (e.g., NIGHT_INTRO), joystick mounts above card deck (no overlap)
+    // During active walking phases (e.g., NIGHT_INTRO), joystick sits cleanly at bottom-left while deck moves to bottom-right
     const walkState = make3DState({ phase: 'NIGHT_INTRO', activePrompt: null, hasNightActionPending: false });
     const walkHtml = renderToStaticMarkup(React.createElement(Game3DPage, makeGameProps(walkState)));
-    assert.equal(walkHtml.includes('data-joystick-bottom="104"'), true);
+    assert.equal(walkHtml.includes('data-joystick-bottom="16"'), true);
     assert.equal(walkHtml.includes('data-landscape-deck-trigger="true"'), true);
     assertMin44pxButtons(html, 'Game3DPage landscape HUD');
     assertMin44pxButtons(walkHtml, 'Game3DPage walking landscape HUD');

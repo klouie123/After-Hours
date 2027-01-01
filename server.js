@@ -7326,7 +7326,7 @@ var AfterHoursGameManager = class {
   }
   getMovementSnapshot(room, now = Date.now(), viewer) {
     if (room.settings.gameMode !== "3d" || !this.roomsById.has(room.id)) return null;
-    this.lastMovementPhaseByRoom.set(room.id, room.phase);
+    this.syncMovementPhase(room, now);
     return this.movementManager.buildSnapshot(room, now, viewer);
   }
   filterMovementMessageForViewer(room, message, viewerPlayerId, isDisplayMode) {

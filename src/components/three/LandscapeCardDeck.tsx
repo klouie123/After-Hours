@@ -28,10 +28,10 @@ export interface LandscapeCardDeckProps {
 }
 
 /**
- * Stage 8A Bottom-Left Interactive Card Deck for 3D Landscape HUD.
- * - Collapsed by default as a stacked dark-gothic brass-trimmed deck icon/button so the
- *   3D scene stays open and the VirtualJoystick sits cleanly above it without overlap.
- * - Tapping spreads the player's available phase/skill cards into a compact fanned hand.
+ * Stage 8A/8B.2 Bottom-Right Interactive Card Deck for 3D Landscape HUD.
+ * - Collapsed by default as a stacked dark-gothic brass-trimmed deck icon/button anchored in
+ *   the bottom-right corner, completely clear of the bottom-left VirtualJoystick.
+ * - Tapping spreads the player's available phase/skill cards leftwards into a compact fanned hand.
  * - Tapping a target-required card opens the TargetSelectionOverlay while non-target actions
  *   (Role dossier, Private Notes, Briefing Ready, Skip/Abstain confirm) resolve cleanly inline.
  */
@@ -67,8 +67,9 @@ export function LandscapeCardDeck({
   return (
     <div
       data-landscape-card-deck="true"
+      data-deck-anchor="bottom-right"
       data-deck-expanded={expanded ? 'true' : 'false'}
-      className="fixed bottom-2.5 left-3 z-30 pb-safe px-safe flex flex-col items-start gap-2 pointer-events-none"
+      className="fixed bottom-2.5 right-3 z-30 pb-safe px-safe flex flex-col items-end gap-2 pointer-events-none"
     >
       {submissionClosed && state.phase === 'NIGHT_ACTIONS' && (
         <div className="pointer-events-auto">
@@ -146,13 +147,13 @@ export function LandscapeCardDeck({
         </div>
       )}
 
-      {/* Spread / Fanned Deck Hand */}
+      {/* Spread / Fanned Deck Hand (expands leftwards from bottom-right deck, keeping joystick clear) */}
       {expanded && (
         <div
           data-landscape-deck-spread="true"
           role="region"
           aria-label="Expanded card hand"
-          className="pointer-events-auto flex items-end gap-2 max-w-[calc(100vw-2rem)] overflow-x-auto overscroll-x-contain pb-1 pt-2 px-1 transition-transform duration-150 ease-out"
+          className="pointer-events-auto flex items-end justify-end gap-2 max-w-[calc(100vw-9.75rem)] overflow-x-auto overscroll-x-contain pb-1 pt-2 px-1 transition-transform duration-150 ease-out"
         >
           {cards.map((card, idx) => {
             const isArmed = armedCardKey === card.key || Boolean(card.armed);
@@ -211,7 +212,7 @@ export function LandscapeCardDeck({
         </div>
       )}
 
-      {/* Collapsed Stacked Deck Trigger (Bottom-Left Anchor) */}
+      {/* Collapsed Stacked Deck Trigger (Bottom-Right Anchor) */}
       <div className="pointer-events-auto relative">
         {/* Stacked card-back underlayer */}
         <span

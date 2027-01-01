@@ -51,7 +51,8 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 | **Stage 7 Final Acceptance Audit (Stages 7A–7F.1)** | Strictly read-only source, security, integration, and regression audit (`docs/dual-mode-architecture/STAGE7_FINAL_ACCEPTANCE_AUDIT.md`). **0 Critical / 0 High**, **1 Medium** (`pattern` wire disclosure for owning ghost client), **4 Low** (`maxPayload`, WS/HTTP Display 401/403 asymmetry, `42px` landscape gate buttons, unused `deleteByPrefix` + bounded LRU tradeoff), **5 Informational**. Zero source/test modifications. | **COMPLETE (PASS WITH NON-BLOCKING FINDINGS)** | **Unlocked Stage 7G QA (Production Hold)** |
 | **Stage 7G — Real-Device & Live Multiplayer Acceptance Testing** | Controlled read-only QA (`docs/dual-mode-architecture/STAGE7G_REAL_WORLD_ACCEPTANCE_TEST_REPORT.md`): live local `:3000` multi-client HTTP+WS checks (foyer sync, spoof ignore, reconnect, Display isolation, cross-bedroom denial, active pause/resume, 2D coexistence, shared HTTP+WS+reconnect `429` ghost task rate limiting, `LOW-02` reproduced live), `278/278` tests, `tsc --noEmit` 0 errors, `CLEAN_2D_BUNDLE`/`CLEAN_2D_PAGES`/`SECRET_CHECK_CLEAN`/`ZERO_BLUR_CLEAN`. Physical devices, deployed Vercel/Render, and hosted Supabase **`[BLOCKED]`** in container. | **COMPLETE (LOCAL/EPHEMERAL PASS · PHYSICAL/HOSTED BLOCKED)** | **HOLD PRODUCTION RELEASE until physical device, Render WS, and hosted Supabase QA pass** |
 | **Stage 8A — 3D Landscape Game HUD Redesign** | Fixed `h-[100dvh] w-full overflow-hidden` touch landscape HUD for `Game3DPage` (`landscapeHudLayout.ts`, `LandscapeTopBar`, collapsed-by-default `LandscapeCardDeck`, mutually exclusive `LandscapeChatDrawer`/`PlayersDrawer`/`SettingsDrawer`, non-blocking `LandscapeNarratorBanner`, `VirtualJoystick` `bottomOffsetPx=104` clearance, `>=44px` hitboxes incl. `FullscreenToggleButton minTouchTarget` & `LandscapeOrientationGate` 44px fix, accessible `PrivateRoleOverlay`/`TargetSelectionOverlay`/`GhostEvidencePanel`), Display Mode isolation, zero `backdrop-blur`/`animate-pulse`, +8 Stage 8A suites | **COMPLETE (verified locally)** | **HARD STOP before Stage 8C (Bob 3D assets)** |
-| **Stage 8B — Smooth Character Movement** | Decoupled `20Hz` (`50ms`) server simulation vs `12.5Hz` (`80ms`) non-empty WS `movement:delta` cadence (`shared/manorMovement.ts`, `server/movementManager.ts`, `server/gameManager.ts`), progressive `blendActorYaw`, pause freeze & resume/hitch dt clamping, client `120ms` `ActorInterpolationTrack` (zone resets & stale rejection), visual-only `LocalPlayerPredictor` + server reconciliation, `0..1` `stepWalkBlendState` with zero stationary foot sliding (`src/3d/movementInterpolation.ts`, `councilCharacters.ts`, `useHumanMovement.ts`), +9 Stage 8B suites | **COMPLETE (verified locally · `295/295`)** | **HARD STOP — Do NOT start Stage 8C** |
+| **Stage 8B — Smooth Character Movement** | Decoupled `20Hz` (`50ms`) server simulation vs `12.5Hz` (`80ms`) non-empty WS `movement:delta` cadence (`shared/manorMovement.ts`, `server/movementManager.ts`, `server/gameManager.ts`), progressive `blendActorYaw`, pause freeze & resume/hitch dt clamping, client `120ms` `ActorInterpolationTrack` (zone resets & stale rejection), visual-only `LocalPlayerPredictor` + server reconciliation, `0..1` `stepWalkBlendState` with zero stationary foot sliding (`src/3d/movementInterpolation.ts`, `councilCharacters.ts`, `useHumanMovement.ts`), +9 Stage 8B suites | **COMPLETE (verified locally · `295/295`)** | Superseded by Stage 8B.2 |
+| **Stage 8B.2 — Local Playtest Corrections (HUD, Audio, Positioning & Sleep)** | Narrator top-level playback + multi-gesture unlock + mute deferral (`src/services/audio.ts`, `Game3DPage.tsx`, `Lobby3DPage.tsx`), unified `LandscapeChatDrawer` header (`hideChannelTabs`), bottom-right `LandscapeCardDeck` + lowered `VirtualJoystick` (`bottomOffsetPx=16`), removed stray bottom-right `NoticeOverlayLayer` + top-center landscape notice banner, `getMovementSnapshot` phase sync + `setActiveZone` anti-freeze fix, distance-scaled public `THREE.Sprite` nametags (zone-isolated), `computeSupineSleepTransform` (`-Math.PI / 2`, head on north pillow, flush on mattress), +6 Stage 8B.2 suites | **COMPLETE (verified locally · `301/301`)** | **HARD STOP — Do NOT start Stage 8C** |
 
 ---
 
@@ -63,17 +64,17 @@ External, session-resumable memory for the AFTER HOURS coding-loop workflow. Upd
 
 ---
 
-## Last Verified Snapshot (`Stage 8A + 8B — Landscape Game HUD & Smooth Movement`)
-Verified locally after all Stage 8A and Stage 8B source, test, and build edits:
-- `npm test` (`tsx tests/runAllTests.ts`): **All 295 test suites passed** (0 failed; `278` baseline + `8` Stage 8A + `9` Stage 8B).
+## Last Verified Snapshot (`Stage 8B.2 — Local Playtest Corrections`)
+Verified locally after all Stage 8B.2 source, test, and build edits:
+- `npm test` (`tsx tests/runAllTests.ts`): **All 301 test suites passed** (0 failed; `295` baseline + `6` Stage 8B.2).
 - `npm run lint` (`tsc --noEmit`): **0 errors**.
-- `npm run build`: **Passed** (`vite build` `1.41s`, `esbuild server.ts` `35ms` -> `server.js` `482.1kb`; chunks: `index-Cb9EzX_2.js` `1,102.30 kB`, `Lobby3DPage-BbEsV8xX.js` `22.33 kB`, `Game3DPage-CF9Qi5Zt.js` `120.04 kB`, `useHumanMovement-BBmIp4uS.js` `671.39 kB`).
-- 2D entry bundle check (`dist/assets/index-Cb9EzX_2.js`): **`CLEAN_2D_BUNDLE`**.
+- `npm run build`: **Passed** (`vite build` `1.41s`, `esbuild server.ts` `35ms` -> `server.js` `482.1kb`; chunks: `index-BkZq9PpO.js` `1,104.26 kB`, `Lobby3DPage-CT36SErK.js` `22.71 kB`, `Game3DPage-Ddpea--j.js` `122.83 kB`, `useHumanMovement-O0OixuHa.js` `681.92 kB`).
+- 2D entry bundle check (`dist/assets/index-*.js`): **`CLEAN_2D_BUNDLE`**.
 - 2D page import scan (`GamePage.tsx`, `LobbyPage.tsx`): **`CLEAN_2D_PAGES`**.
 - Secret check (`src/`, `shared/`): **`SECRET_CHECK_CLEAN`**.
 - Blur & pulse scan (`src/components/three/`, `src/pages/Game3DPage.tsx`, `src/pages/Lobby3DPage.tsx`): **`ZERO_BLUR_CLEAN`**.
 - `.git/` directory: **Absent (`NO_GIT_DIR`)**.
-- Real physical touch/orientation/WebGL hardware & live multi-device WAN latency QA: **`NOT RUN`** in headless container (hold production release until physical device & live WS QA pass).
+- Real physical touch/orientation/audio/WebGL hardware & live multi-device WAN latency QA: **`NOT RUN`** in headless container (hold production release until physical device & live WS QA pass).
 
 ---
 

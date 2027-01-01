@@ -260,6 +260,7 @@ export function Game3DPage({
 
   const prevPhaseRef = useRef<GamePhase>(state.phase);
   const prevPausedRef = useRef<boolean>(state.pause.isPaused);
+  const prevMutedRef = useRef<boolean>(muted);
   const prevPromptIdRef = useRef<string | null>(state.activePrompt?.promptId ?? null);
   const seededHistoryRef = useRef(false);
 
@@ -467,15 +468,36 @@ export function Game3DPage({
   }, [state.phase]);
 
   useEffect(() => {
+    const wasMuted = prevMutedRef.current;
+    prevMutedRef.current = muted;
     audioEngine.setMuted(muted);
+    if (wasMuted && !muted) {
+      audioEngine.unlock();
+      audioEngine.resumeDeferredNarratorAfterUnmute();
+    }
   }, [muted]);
 
   useEffect(() => {
-    const unlockOnce = () => {
-      audioEngine.unlock();
+    audioEngine.setMuted(muted);
+    audioEngine.playNarratorEvent(state.narrator);
+  }, [state.narrator.id]);
+
+  useEffect(() => {
+    const unlockOnGesture = () => {
+      if (audioEngine.isGestureUnlockPending() || !audioEngine.hasActiveAmbience()) {
+        audioEngine.unlock();
+      }
     };
-    window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
-    return () => window.removeEventListener('pointerdown', unlockOnce);
+    window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+    window.addEventListener('touchend', unlockOnGesture, { passive: true });
+    window.addEventListener('click', unlockOnGesture, { passive: true });
+    window.addEventListener('keydown', unlockOnGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnGesture);
+      window.removeEventListener('touchend', unlockOnGesture);
+      window.removeEventListener('click', unlockOnGesture);
+      window.removeEventListener('keydown', unlockOnGesture);
+    };
   }, []);
 
   useEffect(() => {
@@ -1533,6 +1555,9 @@ export function Game3DPage({
   const visibleOverlayNotices = rawOverlayNotices.filter(
     (n) => !dismissedNoticeIds.has(n.id)
   );
+  const landscapeOverlayNotices = visibleOverlayNotices.filter(
+    (n) => n.id !== 'assignment' && !n.id.startsWith('briefing:')
+  );
 
   const mobileNoticeOverlaySlot =
     visibleOverlayNotices.length > 0 ? (
@@ -1820,7 +1845,7 @@ export function Game3DPage({
         <VirtualJoystick
           active={movementActive}
           onMove={setJoystickVector}
-          bottomOffsetPx={showMobileInteractiveDeck ? 104 : 18}
+          bottomOffsetPx={16}
           allowWide={true}
         />
 
@@ -1853,20 +1878,44 @@ export function Game3DPage({
           />
         )}
 
-        {!fullScreenMobileNode && !isExileCinemaActive && visibleOverlayNotices.length > 0 && (
-          <div className="fixed bottom-3 right-3 z-20 max-w-xs pb-safe px-safe pointer-events-auto">
-            <NoticeOverlayLayer
-              notices={visibleOverlayNotices.slice(0, 1)}
-              onDismiss={(id) => {
-                setDismissedNoticeIds((prev) => {
-                  const next = new Set(prev);
-                  next.add(id);
-                  return next;
-                });
-              }}
-            />
-          </div>
-        )}
+        {!fullScreenMobileNode && !isExileCinemaActive && landscapeOverlayNotices.length > 0 && (() => {
+          const notice = landscapeOverlayNotices[0];
+          const toneClasses =
+            notice.tone === 'crimson'
+              ? 'bg-[#2B1B1F]/95 border-[#8F353B] text-[#F4ECDA]'
+              : notice.tone === 'info'
+                ? 'bg-[#19202B]/95 border-[#5E86B0] text-[#E8D9B7]'
+                : 'bg-[#1F1C16]/95 border-[#B58A4A] text-[#F4ECDA]';
+          return (
+            <div
+              data-landscape-notice-banner="true"
+              aria-live="polite"
+              className="fixed top-[6.85rem] left-1/2 -translate-x-1/2 z-20 max-w-sm w-[calc(100vw-2rem)] pointer-events-none flex justify-center"
+            >
+              <div
+                className={`pointer-events-auto rounded-[2px] border-2 px-3 py-1.5 flex items-center justify-between gap-2 shadow-[0_3px_0_rgba(10,11,15,0.75)] ${toneClasses}`}
+              >
+                <p className="text-[11px] leading-snug line-clamp-2">{notice.text}</p>
+                {notice.dismissible !== false && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissedNoticeIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(notice.id);
+                        return next;
+                      });
+                    }}
+                    aria-label="Dismiss notice"
+                    className="shrink-0 min-w-[44px] min-h-[44px] rounded-[2px] border border-[#464652] bg-[#101217]/80 text-[#A9A9B1] hover:text-[#F4ECDA] flex items-center justify-center"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {showMobileInteractiveDeck && (
           <LandscapeCardDeck
